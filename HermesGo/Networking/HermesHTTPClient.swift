@@ -27,12 +27,11 @@ final class HermesHTTPClient {
     private(set) var profileName: String = ""
 
     init() {
-        let config = URLSessionConfiguration.default
+        let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 20
         config.timeoutIntervalForResource = 60
         config.httpShouldSetCookies = true
         config.httpCookieAcceptPolicy = .always
-        config.httpCookieStorage = HTTPCookieStorage()
         self.session = URLSession(configuration: config)
     }
 
@@ -80,6 +79,11 @@ final class HermesHTTPClient {
         var req = URLRequest(url: url, timeoutInterval: timeout)
         req.httpMethod = method
         req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if method != "GET" && method != "HEAD" && method != "OPTIONS",
+           let base = baseURL, let scheme = base.scheme, let host = base.host {
+            let portPart = base.port.map { ":\($0)" } ?? ""
+            req.setValue("\(scheme)://\(host)\(portPart)", forHTTPHeaderField: "Origin")
+        }
         if authMode == .bearerToken && !bearerToken.isEmpty {
             req.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
             req.setValue(bearerToken, forHTTPHeaderField: "X-Hermes-Session-Token")

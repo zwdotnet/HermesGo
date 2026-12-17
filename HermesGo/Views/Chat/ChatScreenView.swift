@@ -621,7 +621,7 @@ struct ChatScreenView: View {
                             } else {
                                 Image(systemName: "arrow.up")
                                     .font(.system(size: 15, weight: .bold))
-                                    .foregroundColor(canSend ? .white : Color.white.opacity(0.55))
+                                    .foregroundColor(canSend ? .white : (theme.isDark ? Color.white.opacity(0.55) : Color.white.opacity(0.92)))
                             }
                         }
                     }
@@ -703,7 +703,8 @@ struct ChatScreenView: View {
 
     @ViewBuilder
     private var overlayPopovers: some View {
-        let bottomOffset: CGFloat = isEmptyHome ? 84 : 102
+        let aboveComposerOffset: CGFloat = isEmptyHome ? 108 : 132
+        let aboveToolbarOffset: CGFloat = isEmptyHome ? 62 : 84
         Group {
             switch store.activeOverlay {
             case .none:
@@ -714,7 +715,7 @@ struct ChatScreenView: View {
                     ModelPickerPopover(theme: theme)
                         .padding(.trailing, 12)
                 }
-                .padding(.bottom, bottomOffset)
+                .padding(.bottom, aboveComposerOffset)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             case .actions:
                 ActionsPopover(
@@ -739,7 +740,7 @@ struct ChatScreenView: View {
                     }
                 )
                 .padding(.horizontal, 12)
-                .padding(.bottom, bottomOffset - 40)
+                .padding(.bottom, aboveToolbarOffset)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             case .permissions:
                 HStack {
@@ -749,7 +750,7 @@ struct ChatScreenView: View {
                     .padding(.leading, 46)
                     Spacer()
                 }
-                .padding(.bottom, bottomOffset)
+                .padding(.bottom, aboveComposerOffset)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }

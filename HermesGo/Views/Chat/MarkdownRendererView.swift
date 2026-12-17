@@ -183,8 +183,29 @@ struct MarkdownRendererView: View {
         }
     }
 
+    private func computeColumnWidths(headers: [String], rows: [[String]], colCount: Int) -> [CGFloat] {
+        (0..<colCount).map { c in
+            var maxLen = c < headers.count ? visualLength(headers[c]) : 4
+            for row in rows {
+                if c < row.count {
+                    maxLen = max(maxLen, visualLength(row[c].replacingOccurrences(of: "<br>", with: " ")))
+                }
+            }
+            return min(210, max(82, CGFloat(maxLen) * 7.8 + 26))
+        }
+    }
+
+    private func visualLength(_ text: String) -> Int {
+        var total = 0
+        for scalar in text.unicodeScalars {
+            total += (scalar.value > 0x2E80) ? 2 : 1
+        }
+        return total
+    }
+
     private func tableGrid(headers: [String], rows: [[String]]) -> some View {
         let colCount = max(headers.count, rows.map { $0.count }.max() ?? 1)
+        let widths = computeColumnWidths(headers: headers, rows: rows, colCount: colCount)
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 0) {
                 ForEach(0..<colCount, id: \.self) { c in
@@ -192,7 +213,7 @@ struct MarkdownRendererView: View {
                     inlineText(cell)
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(theme.textSecondary)
-                        .frame(width: 148, alignment: .leading)
+                        .frame(width: widths[c], alignment: .leading)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 9)
                 }
@@ -207,7 +228,7 @@ struct MarkdownRendererView: View {
                         inlineText(cell)
                             .font(.system(size: 13.5))
                             .foregroundColor(theme.textPrimary)
-                            .frame(width: 148, alignment: .leading)
+                            .frame(width: widths[c], alignment: .leading)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 9)
                     }
@@ -218,12 +239,17 @@ struct MarkdownRendererView: View {
 
     private func inlineText(_ raw: String) -> Text {
         let cleaned = raw.replacingOccurrences(of: "<br>", with: "\n")
-        if let attr = try? AttributedString(
+        if var attr = try? AttributedString(
             markdown: cleaned,
             options: AttributedString.MarkdownParsingOptions(
                 interpretedSyntax: .inlineOnlyPreservingWhitespace
             )
         ) {
+            for run in attr.runs {
+                if let intent = run.inlinePresentationIntent, intent.contains(.code) {
+                    attr[run.range].swiftUI.backgroundColor = theme.inlineCodeBackground
+                }
+            }
             return Text(attr)
         }
         return Text(cleaned)

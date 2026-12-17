@@ -225,7 +225,7 @@ struct ActionsPopover: View {
             commandRow(icon: "clock", title: "定时任务", cmd: "/cron", subtitle: "查看或触发 NAS 定时任务") {
                 onSlashCommand("/cron")
             }
-            commandRow(icon: "square.and.arrow.up", title: "导出对话", cmd: "/export", subtitle: "分享当前会话 Markdown 文本") {
+            commandRow(icon: "square.and.arrow.up", title: "导出对话", cmd: "/export", subtitle: "分享为 Markdown") {
                 onExportChat()
             }
         }

@@ -66,6 +66,20 @@ jobs:
           path: build/HermesGo-iOS15-TrollStore.ipa
           retention-days: 30
 
+      - name: Publish GitHub Release (direct IPA download for iPhone)
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'latest' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/v') && format('HermesGo {0}', github.ref_name) || 'HermesGo Latest (TrollStore IPA)' }}
+          prerelease: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+          make_latest: ${{ startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
+          body: |
+            iOS 15.0+ 纯原生 SwiftUI Hermes Agent 客户端（免签 IPA，支持 TrollStore 巨魔直接安装）。
+            - Commit: `${{ github.sha }}`
+            - 手机 Safari 点击下方 `HermesGo-iOS15-TrollStore.ipa` 直接下载后分享到 TrollStore 安装。
+          files: build/HermesGo-iOS15-TrollStore.ipa
+
       - name: Upload build log on failure
         if: failure()
         uses: actions/upload-artifact@v4
