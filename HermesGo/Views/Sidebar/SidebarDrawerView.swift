@@ -10,27 +10,15 @@ struct SidebarDrawerView: View {
     @State private var renameDraft: String = ""
     @State private var showRenameSheet: Bool = false
 
+    private let maxVisibleSessionsPerFolder = 5
+
     private var theme: AppTheme {
         AppTheme(isDark: colorScheme == .dark)
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            // Top bar: Pinned / starred quick link (Screenshot 2)
-            HStack {
-                Text("关注会话")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundColor(theme.textSecondary)
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(theme.textTertiary)
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 10)
-            .padding(.bottom, 14)
-
-            // Tab switcher: 工作区 | 已归档 + search & refresh
+            // Tab switcher: 工作区 | 已归档 + search & cron
             HStack(spacing: 14) {
                 ForEach(SidebarTab.allCases, id: \.self) { tab in
                     Button {
@@ -39,7 +27,7 @@ struct SidebarDrawerView: View {
                         }
                     } label: {
                         Text(tab.rawValue)
-                            .font(.system(size: 15, weight: store.sidebarTab == tab ? .semibold : .regular))
+                            .font(.system(size: 15.5, weight: store.sidebarTab == tab ? .semibold : .regular))
                             .foregroundColor(store.sidebarTab == tab ? theme.accent : theme.textSecondary)
                     }
                     .buttonStyle(.plain)
@@ -78,6 +66,7 @@ struct SidebarDrawerView: View {
                 .accessibilityLabel("定时任务")
             }
             .padding(.horizontal, 16)
+            .padding(.top, 12)
             .padding(.bottom, 10)
 
             if isSearchVisible {
@@ -108,7 +97,7 @@ struct SidebarDrawerView: View {
                 .padding(.bottom, 10)
             }
 
-            // Host row with latency ms & green signal dot bar (Screenshot 2 signature detail!)
+            // Host row with live 2-second latency ms & signal dot bar
             hostStatusHeader
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
@@ -116,7 +105,7 @@ struct SidebarDrawerView: View {
             Divider()
                 .background(theme.divider)
 
-            // Scrollable workspace / session tree
+            // Scrollable workspace / session tree (max 5 sessions visible per folder by default)
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVStack(alignment: .leading, spacing: 4) {
                     if store.isLoadingSessions && store.sessions.isEmpty {
@@ -150,7 +139,7 @@ struct SidebarDrawerView: View {
             Divider()
                 .background(theme.divider)
 
-            // Bottom footer: Logo + HermesGo + collapse + theme toggle + settings gear
+            // Bottom footer: Logo + HermesGo + theme toggle + settings gear
             HStack(spacing: 10) {
                 HermesLogoMark(size: 28)
                 Text("HermesGo")
@@ -158,23 +147,6 @@ struct SidebarDrawerView: View {
                     .foregroundColor(theme.textPrimary)
 
                 Spacer()
-
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        if store.expandedWorkspaces.isEmpty {
-                            store.expandedWorkspaces = Set(store.groupedWorkspaces.map { $0.name })
-                        } else {
-                            store.expandedWorkspaces.removeAll()
-                        }
-                    }
-                } label: {
-                    Image(systemName: store.expandedWorkspaces.isEmpty ? "chevron.down.2" : "chevron.up.2")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(theme.textSecondary)
-                        .frame(width: 34, height: 34)
-                        .background(Circle().fill(theme.surfaceElevated))
-                }
-                .buttonStyle(.plain)
 
                 Button {
                     store.toggleThemeQuick()
@@ -213,7 +185,7 @@ struct SidebarDrawerView: View {
         HStack(spacing: 10) {
             Button {
                 if let server = store.activeServer, !store.isDemoMode {
-                    Task { await store.connect(to: server) }
+                    Task { await store.connect(to: server, userInitiated: true) }
                 } else {
                     store.isServerSetupPresented = true
                 }
@@ -232,25 +204,34 @@ struct SidebarDrawerView: View {
 
             Spacer()
 
-            // Latency indicator + green segmented dots
-            if store.connectionState.isConnected, let ms = store.latencyMs {
-                VStack(spacing: 2) {
-                    Text("\(ms) ms")
-                        .font(.system(size: 10, weight: .medium, design: .monospaced))
-                        .foregroundColor(theme.textSecondary)
-                    HStack(spacing: 2) {
-                        ForEach(0..<10, id: \.self) { i in
-                            let activeBars = ms < 20 ? 10 : (ms < 60 ? 8 : (ms < 150 ? 6 : 4))
-                            let color: Color = ms < 100 ? theme.onlineGreen : theme.warningAmber
-                            RoundedRectangle(cornerRadius: 1)
-                                .fill(i < activeBars ? color : theme.textTertiary.opacity(0.3))
-                                .frame(width: 2.2, height: 3.5)
+            if store.connectionState.isConnected {
+                if let ms = store.latencyMs {
+                    VStack(spacing: 2) {
+                        Text("\(ms) ms")
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundColor(theme.textSecondary)
+                        HStack(spacing: 2) {
+                            ForEach(0..<10, id: \.self) { i in
+                                let activeBars = ms < 25 ? 10 : (ms < 70 ? 8 : (ms < 160 ? 6 : 4))
+                                let color: Color = ms < 100 ? theme.onlineGreen : theme.warningAmber
+                                RoundedRectangle(cornerRadius: 1)
+                                    .fill(i < activeBars ? color : theme.textTertiary.opacity(0.3))
+                                    .frame(width: 2.2, height: 3.5)
+                            }
                         }
                     }
+                } else {
+                    Text("在线")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(theme.onlineGreen)
                 }
-            } else if case .connecting = store.connectionState {
-                ProgressView()
-                    .scaleEffect(0.7)
+            } else if store.connectionState.isConnectingOrReconnecting {
+                HStack(spacing: 5) {
+                    ProgressView().scaleEffect(0.62)
+                    Text("重连中")
+                        .font(.system(size: 11))
+                        .foregroundColor(theme.textSecondary)
+                }
             } else {
                 Text("离线")
                     .font(.system(size: 11, weight: .medium))
@@ -271,7 +252,13 @@ struct SidebarDrawerView: View {
     }
 
     private func workspaceSection(name: String, cwd: String, items: [SessionSummary]) -> some View {
-        let isExpanded = store.expandedWorkspaces.contains(name) || !store.sessionSearchText.isEmpty
+        let isSearching = !store.sessionSearchText.isEmpty
+        let isExpanded = store.expandedWorkspaces.contains(name) || isSearching
+        let isShowingAll = store.fullyExpandedWorkspaceFolders.contains(name) || isSearching
+        let hasOverflow = items.count > maxVisibleSessionsPerFolder
+        let displayedItems = (hasOverflow && !isShowingAll) ? Array(items.prefix(maxVisibleSessionsPerFolder)) : items
+        let hiddenCount = items.count - displayedItems.count
+
         return VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 8) {
                 Button {
@@ -317,8 +304,34 @@ struct SidebarDrawerView: View {
             .padding(.vertical, 9)
 
             if isExpanded {
-                ForEach(items) { session in
+                ForEach(displayedItems) { session in
                     sessionRow(session)
+                }
+
+                if hasOverflow && !isSearching {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            if isShowingAll {
+                                store.fullyExpandedWorkspaceFolders.remove(name)
+                            } else {
+                                store.fullyExpandedWorkspaceFolders.insert(name)
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Spacer()
+                            Text(isShowingAll ? "收起" : "展开其余 \(hiddenCount) 条")
+                                .font(.system(size: 12))
+                            Image(systemName: isShowingAll ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 10, weight: .semibold))
+                            Spacer()
+                        }
+                        .foregroundColor(theme.textTertiary)
+                        .padding(.vertical, 7)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("folder_toggle_\(name)")
                 }
             }
         }
@@ -409,12 +422,16 @@ struct SidebarDrawerView: View {
 
     private var renameSheetView: some View {
         NavigationView {
-            VStack(spacing: 16) {
-                TextField("输入新的会话标题", text: $renameDraft)
-                    .textFieldStyle(.roundedBorder)
-                    .padding(.horizontal)
-                    .padding(.top, 20)
-                Spacer()
+            ZStack {
+                theme.background.ignoresSafeArea()
+                VStack(spacing: 16) {
+                    TextField("输入新的会话标题", text: $renameDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .padding(.horizontal)
+                        .padding(.top, 20)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity)
             }
             .navigationTitle("重命名会话")
             .navigationBarTitleDisplayMode(.inline)

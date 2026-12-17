@@ -1,14 +1,282 @@
 import SwiftUI
+import UIKit
 
-// MARK: - Screenshot 4: Searchable Provider-Grouped Model Picker
+// MARK: - Shared Provider Icon Helper
+
+struct ProviderBadgeIcon: View {
+    let slug: String
+    let theme: AppTheme
+
+    var body: some View {
+        let lower = slug.lowercased()
+        let (symbol, tint): (String, Color) = {
+            if lower.contains("google") || lower.contains("vertex") || lower.contains("gemini") {
+                return ("sparkle", Color(hex: 0xA855F7))
+            }
+            if lower.contains("deepseek") {
+                return ("waveform.path.ecg", Color(hex: 0x3B82F6))
+            }
+            if lower.contains("openai") || lower.contains("codex") || lower.contains("gpt") {
+                return ("atom", Color(hex: 0x10B981))
+            }
+            if lower.contains("anthropic") || lower.contains("claude") {
+                return ("sun.min.fill", Color(hex: 0xF59E0B))
+            }
+            if lower.contains("router") || lower.contains("relay") || lower.contains("custom") || lower.contains("proxy") {
+                return ("bolt.fill", Color(hex: 0x8B5CF6))
+            }
+            return ("cpu", Color(hex: 0x5B8DEF))
+        }()
+
+        ZStack {
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(theme.surfaceElevated)
+            Image(systemName: symbol)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(tint)
+        }
+        .frame(width: 26, height: 26)
+    }
+}
+
+// MARK: - Stage 1 (Screenshots 10-13): Model Summary + Reasoning Effort Slider Card
+
+struct ModelSettingsPopover: View {
+    @EnvironmentObject var store: AppStore
+    let theme: AppTheme
+    let onOpenModelPicker: () -> Void
+
+    var body: some View {
+        let effort = store.reasoningEffort
+        let levels = store.supportedEffortsForCurrentModel
+        let cardBg = theme.isDark ? Color(hex: 0x24252A) : Color.white
+
+        VStack(alignment: .leading, spacing: 10) {
+            // Model selector row -> taps into Stage 2 full ModelPickerPopover
+            Button(action: onOpenModelPicker) {
+                HStack(spacing: 10) {
+                    Text("模型")
+                        .font(.system(size: 15.5, weight: .medium))
+                        .foregroundColor(theme.textPrimary)
+                    Spacer(minLength: 8)
+                    ProviderBadgeIcon(slug: store.currentProvider, theme: theme)
+                    Text(store.currentModelShortName)
+                        .font(.system(size: 14.5))
+                        .foregroundColor(theme.textSecondary)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(theme.textTertiary)
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 12)
+                .padding(.bottom, store.currentModelSupportsReasoning && levels.count > 1 ? 4 : 12)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("model_settings_open_picker")
+
+            // Reasoning effort slider block with animated gradient + starfield particles
+            if store.currentModelSupportsReasoning && levels.count > 1 {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Text("推理等级")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundColor(theme.textPrimary)
+                        Spacer()
+                        Text(effort.displayName)
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundColor(effort.accentColor)
+                            .animation(.easeInOut(duration: 0.2), value: effort)
+                    }
+
+                    ReasoningEffortSlider(
+                        levels: levels,
+                        selected: effort,
+                        theme: theme,
+                        onSelect: { newLevel in
+                            Task { await store.setReasoningEffort(newLevel) }
+                        }
+                    )
+                    .frame(height: 36)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 12)
+                .background(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(theme.isDark ? Color(hex: 0x1D1E23) : Color(hex: 0xFAFAFC))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(
+                                    effort.showsGlowBorder ? effort.accentColor.opacity(theme.isDark ? 0.55 : 0.42) : theme.border,
+                                    lineWidth: effort.showsGlowBorder ? 1.1 : 0.7
+                                )
+                        )
+                        .shadow(
+                            color: effort.particleCount >= 18 ? effort.accentColor.opacity(0.28) : .clear,
+                            radius: 10,
+                            y: 2
+                        )
+                )
+                .padding(.horizontal, 8)
+                .padding(.bottom, 8)
+                .animation(.easeInOut(duration: 0.25), value: effort)
+            }
+        }
+        .frame(width: 292)
+        .background(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(cardBg)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .stroke(theme.border, lineWidth: 0.9)
+                )
+        )
+        .shadow(color: .black.opacity(0.42), radius: 22, y: 10)
+    }
+}
+
+struct ReasoningEffortSlider: View {
+    let levels: [ReasoningEffortLevel]
+    let selected: ReasoningEffortLevel
+    let theme: AppTheme
+    let onSelect: (ReasoningEffortLevel) -> Void
+
+    @State private var dragIndex: Int?
+    private let haptic = UISelectionFeedbackGenerator()
+
+    private var activeIndex: Int {
+        if let d = dragIndex { return max(0, min(levels.count - 1, d)) }
+        return levels.firstIndex(of: selected) ?? 0
+    }
+
+    private var activeLevel: ReasoningEffortLevel {
+        levels[activeIndex]
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let trackHeight: CGFloat = 32
+            let thumbSize: CGFloat = 32
+            let totalWidth = max(thumbSize + 1, geo.size.width)
+            let usableWidth = totalWidth - thumbSize
+            let stepCount = max(1, levels.count - 1)
+            let fraction = CGFloat(activeIndex) / CGFloat(stepCount)
+            let thumbX = fraction * usableWidth
+            let fillWidth = thumbX + thumbSize * 0.52
+
+            ZStack(alignment: .leading) {
+                // Base track
+                Capsule()
+                    .fill(theme.isDark ? Color(hex: 0x2F3138) : Color(hex: 0xE6E8EE))
+                    .frame(height: trackHeight)
+
+                // Step notch dots on inactive side
+                ForEach(0..<levels.count, id: \.self) { idx in
+                    let dotX = thumbSize * 0.5 + (CGFloat(idx) / CGFloat(stepCount)) * usableWidth
+                    Circle()
+                        .fill(theme.textTertiary.opacity(idx > activeIndex ? 0.45 : 0))
+                        .frame(width: 4, height: 4)
+                        .position(x: dotX, y: geo.size.height * 0.5)
+                }
+
+                // Active gradient fill + animated starfield particles on Medium/High/Max
+                if activeLevel != .none {
+                    ZStack {
+                        LinearGradient(
+                            colors: activeLevel.trackGradientColors,
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+
+                        if activeLevel.particleCount > 0 {
+                            StarfieldParticleLayer(count: activeLevel.particleCount)
+                        }
+                    }
+                    .frame(width: min(totalWidth, fillWidth + thumbSize * 0.48), height: trackHeight)
+                    .clipShape(Capsule())
+                    .animation(.interactiveSpring(response: 0.22, dampingFraction: 0.85), value: activeIndex)
+                }
+
+                // Crisp circular white thumb
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: thumbSize - 2, height: thumbSize - 2)
+                    .shadow(color: .black.opacity(0.24), radius: 4, x: 0, y: 1.5)
+                    .offset(x: thumbX + 1)
+                    .animation(.interactiveSpring(response: 0.22, dampingFraction: 0.82), value: activeIndex)
+            }
+            .frame(height: geo.size.height)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        let clampedX = min(totalWidth, max(0, value.location.x))
+                        let ratio = clampedX / totalWidth
+                        let idx = Int((ratio * CGFloat(stepCount)).rounded())
+                        let safeIdx = max(0, min(levels.count - 1, idx))
+                        if dragIndex != safeIdx {
+                            dragIndex = safeIdx
+                            haptic.selectionChanged()
+                        }
+                    }
+                    .onEnded { value in
+                        let clampedX = min(totalWidth, max(0, value.location.x))
+                        let ratio = clampedX / totalWidth
+                        let idx = max(0, min(levels.count - 1, Int((ratio * CGFloat(stepCount)).rounded())))
+                        dragIndex = nil
+                        onSelect(levels[idx])
+                    }
+            )
+            .accessibilityIdentifier("reasoning_effort_slider")
+        }
+    }
+}
+
+private struct StarfieldParticleLayer: View {
+    let count: Int
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { timeline in
+            let t = timeline.date.timeIntervalSinceReferenceDate
+            Canvas { context, size in
+                guard size.width > 4, size.height > 4 else { return }
+                for i in 0..<count {
+                    let seed = Double(i) * 1.6180339
+                    let baseX = (seed * 73.13).truncatingRemainder(dividingBy: 1.0)
+                    let baseY = (seed * 41.77).truncatingRemainder(dividingBy: 1.0)
+                    let speed = 0.08 + (seed * 19.3).truncatingRemainder(dividingBy: 0.14)
+                    let phase = seed * 6.28318
+                    let xFrac = (baseX + t * speed).truncatingRemainder(dividingBy: 1.0)
+                    let yFrac = 0.16 + baseY * 0.68
+                    let twinkle = 0.3 + 0.7 * (0.5 + 0.5 * sin(t * (2.2 + speed * 8.0) + phase))
+                    let radius = 0.9 + (seed * 11.7).truncatingRemainder(dividingBy: 1.45)
+
+                    let rect = CGRect(
+                        x: xFrac * size.width - radius,
+                        y: yFrac * size.height - radius,
+                        width: radius * 2,
+                        height: radius * 2
+                    )
+                    context.fill(Path(ellipseIn: rect), with: .color(.white.opacity(twinkle)))
+                }
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+// MARK: - Stage 2: Searchable Provider-Grouped Model Picker (Exact provider::model matching)
 
 struct ModelPickerPopover: View {
     @EnvironmentObject var store: AppStore
     let theme: AppTheme
+    let onBack: () -> Void
 
     private var filteredGroups: [(provider: ModelProviderGroup, models: [String])] {
         let q = store.modelSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return store.modelProviders.compactMap { group in
+        let base = q.isEmpty ? store.displayModelProviders : store.modelProviders
+        return base.compactMap { group in
             let matches: [String]
             if q.isEmpty {
                 matches = group.models
@@ -23,39 +291,72 @@ struct ModelPickerPopover: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Search bar header
-            HStack(spacing: 8) {
+            // Header: back arrow + search field + eye visibility toggle + refresh
+            HStack(spacing: 10) {
+                Button(action: onBack) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(theme.textSecondary)
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+
                 TextField("搜索模型", text: $store.modelSearchText)
-                    .font(.system(size: 15))
+                    .font(.system(size: 14.5))
                     .foregroundColor(theme.textPrimary)
                     .autocapitalization(.none)
                     .disableAutocorrection(true)
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        store.showAllModels.toggle()
+                    }
+                    store.showToast(store.showAllModels ? "已显示全部模型" : "仅显示已启用模型", duration: 1.6)
+                } label: {
+                    Image(systemName: store.showAllModels ? "eye" : "eye.slash")
+                        .font(.system(size: 14))
+                        .foregroundColor(store.showAllModels ? theme.accent : theme.textSecondary)
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("model_picker_toggle_all")
+
                 if store.isLoadingModels {
-                    ProgressView().scaleEffect(0.7)
+                    ProgressView().scaleEffect(0.68).frame(width: 24, height: 24)
                 } else {
                     Button {
                         Task { await store.refreshModels(refresh: true) }
                     } label: {
                         Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 14))
+                            .font(.system(size: 13.5))
                             .foregroundColor(theme.textSecondary)
+                            .frame(width: 24, height: 24)
                     }
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 13)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 12)
 
             Divider().background(theme.divider)
 
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVStack(alignment: .leading, spacing: 14) {
                     if filteredGroups.isEmpty {
-                        Text(store.isLoadingModels ? "正在加载模型列表..." : "未找到可用模型")
-                            .font(.system(size: 13.5))
-                            .foregroundColor(theme.textTertiary)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 28)
+                        VStack(spacing: 8) {
+                            Text(store.isLoadingModels ? "正在加载模型列表..." : "未找到已启用模型")
+                                .font(.system(size: 13.5))
+                                .foregroundColor(theme.textTertiary)
+                            if !store.showAllModels && !store.modelProviders.isEmpty {
+                                Button("显示全部模型") {
+                                    store.showAllModels = true
+                                }
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundColor(theme.accent)
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 28)
                     } else {
                         ForEach(filteredGroups, id: \.provider.id) { item in
                             VStack(alignment: .leading, spacing: 6) {
@@ -65,25 +366,21 @@ struct ModelPickerPopover: View {
                                     .padding(.horizontal, 16)
 
                                 ForEach(item.models, id: \.self) { model in
-                                    let isSelected = (store.currentModel == model)
-                                    let isFeatured = item.provider.featuredModels?.contains(model) == true
+                                    let isSelected = store.isModelSelected(provider: item.provider.slug, model: model)
                                     Button {
-                                        Task { await store.selectModel(provider: item.provider.slug, model: model) }
+                                        Task {
+                                            await store.selectModel(provider: item.provider.slug, model: model)
+                                        }
+                                        withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
+                                            store.activeOverlay = .modelSettings
+                                        }
                                     } label: {
                                         HStack(spacing: 11) {
-                                            providerIcon(slug: item.provider.slug)
-                                            Text(shortModelLabel(model))
+                                            ProviderBadgeIcon(slug: item.provider.slug, theme: theme)
+                                            Text(AppStore.shortModelName(model))
                                                 .font(.system(size: 14.5, weight: isSelected ? .semibold : .regular))
                                                 .foregroundColor(isSelected ? theme.accent : theme.textPrimary)
                                                 .lineLimit(1)
-                                            if isFeatured {
-                                                Text("推荐")
-                                                    .font(.system(size: 10.5, weight: .medium))
-                                                    .foregroundColor(theme.accent)
-                                                    .padding(.horizontal, 6)
-                                                    .padding(.vertical, 2)
-                                                    .background(Capsule().fill(theme.accentSoft))
-                                            }
                                             Spacer(minLength: 4)
                                             if isSelected {
                                                 Image(systemName: "checkmark")
@@ -103,9 +400,9 @@ struct ModelPickerPopover: View {
                 }
                 .padding(.vertical, 12)
             }
-            .frame(maxHeight: 330)
+            .frame(maxHeight: 340)
         }
-        .frame(width: 292)
+        .frame(width: 300)
         .background(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .fill(theme.isDark ? Color(hex: 0x26272C) : Color.white)
@@ -116,44 +413,9 @@ struct ModelPickerPopover: View {
         )
         .shadow(color: .black.opacity(0.42), radius: 22, y: 10)
     }
-
-    private func shortModelLabel(_ model: String) -> String {
-        if let slash = model.lastIndex(of: "/") {
-            return String(model[model.index(after: slash)...])
-        }
-        return model
-    }
-
-    private func providerIcon(slug: String) -> some View {
-        let lower = slug.lowercased()
-        let (symbol, tint): (String, Color) = {
-            if lower.contains("google") || lower.contains("vertex") || lower.contains("gemini") {
-                return ("sparkle", Color(hex: 0xA855F7))
-            }
-            if lower.contains("deepseek") {
-                return ("waveform.path.ecg", Color(hex: 0x3B82F6))
-            }
-            if lower.contains("openai") || lower.contains("gpt") {
-                return ("atom", Color(hex: 0x10B981))
-            }
-            if lower.contains("anthropic") || lower.contains("claude") {
-                return ("sun.min.fill", Color(hex: 0xF59E0B))
-            }
-            return ("cpu", Color(hex: 0x5B8DEF))
-        }()
-
-        return ZStack {
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(theme.surfaceElevated)
-            Image(systemName: symbol)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundColor(tint)
-        }
-        .frame(width: 26, height: 26)
-    }
 }
 
-// MARK: - Screenshot 6: Plus Actions & Slash Commands Popover
+// MARK: - Plus Actions & Slash Commands Popover
 
 struct ActionsPopover: View {
     let theme: AppTheme
@@ -222,7 +484,7 @@ struct ActionsPopover: View {
             commandRow(icon: "info.circle", title: "状态", cmd: "/status", subtitle: "查看当前会话与服务状态") {
                 onSlashCommand("/status")
             }
-            commandRow(icon: "clock", title: "定时任务", cmd: "/cron", subtitle: "查看或触发 NAS 定时任务") {
+            commandRow(icon: "clock", title: "定时任务", cmd: "/cron", subtitle: "查看或触发定时任务") {
                 onSlashCommand("/cron")
             }
             commandRow(icon: "square.and.arrow.up", title: "导出对话", cmd: "/export", subtitle: "分享为 Markdown") {
@@ -252,33 +514,23 @@ struct ActionsPopover: View {
 
     private var qualityToggle: some View {
         HStack(spacing: 0) {
-            Button {
-                compressUpload = false
-            } label: {
+            Button { compressUpload = false } label: {
                 Text("原图")
                     .font(.system(size: 11.5, weight: !compressUpload ? .semibold : .regular))
                     .foregroundColor(!compressUpload ? theme.textPrimary : theme.textTertiary)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(!compressUpload ? theme.selectedRow : Color.clear)
-                    )
+                    .background(RoundedRectangle(cornerRadius: 6).fill(!compressUpload ? theme.selectedRow : Color.clear))
             }
             .buttonStyle(.plain)
 
-            Button {
-                compressUpload = true
-            } label: {
+            Button { compressUpload = true } label: {
                 Text("压缩")
                     .font(.system(size: 11.5, weight: compressUpload ? .semibold : .regular))
                     .foregroundColor(compressUpload ? theme.textPrimary : theme.textTertiary)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(compressUpload ? theme.selectedRow : Color.clear)
-                    )
+                    .background(RoundedRectangle(cornerRadius: 6).fill(compressUpload ? theme.selectedRow : Color.clear))
             }
             .buttonStyle(.plain)
         }
@@ -313,7 +565,7 @@ struct ActionsPopover: View {
     }
 }
 
-// MARK: - Screenshot 7: Compact Permission Mode Popover
+// MARK: - Compact Permission Mode Popover (Real Hermes approvals.mode: manual | smart | off)
 
 struct PermissionPopover: View {
     let selected: ApprovalModeOption
@@ -344,7 +596,7 @@ struct PermissionPopover: View {
                 .buttonStyle(.plain)
             }
         }
-        .frame(width: 206)
+        .frame(width: 196)
         .padding(.vertical, 6)
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)

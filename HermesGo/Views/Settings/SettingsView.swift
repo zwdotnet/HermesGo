@@ -1,6 +1,6 @@
 import SwiftUI
 
-// MARK: - Screenshot 3: Grouped Rounded-Card Settings Screen
+// MARK: - Grouped Rounded-Card Settings Screen
 
 struct SettingsView: View {
     @EnvironmentObject var store: AppStore
@@ -13,88 +13,91 @@ struct SettingsView: View {
 
     var body: some View {
         NavigationView {
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 22) {
-                    settingsGroup(title: "设备") {
-                        NavigationLink(destination: ServerManagementView()) {
-                            settingsRow(
-                                icon: "server.rack",
-                                title: "设备管理",
-                                subtitle: "\(store.servers.count) 台已保存主机 · 添加、切换与配置",
-                                showChevron: true
-                            )
-                        }
-                        .buttonStyle(.plain)
-
-                        groupDivider
-
-                        NavigationLink(destination: CronJobsContentView()) {
-                            settingsRow(
-                                icon: "clock.arrow.2.circlepath",
-                                title: "定时任务",
-                                subtitle: "查看、暂停恢复与手动触发 NAS 定时任务",
-                                showChevron: true
-                            )
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    settingsGroup(title: "外观") {
-                        HStack(spacing: 14) {
-                            iconTile("paintbrush")
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("主题模式")
-                                    .font(.system(size: 16, weight: .medium))
-                                    .foregroundColor(theme.textPrimary)
-                                Text("当前：\(store.colorSchemePreference.displayName)")
-                                    .font(.system(size: 13))
-                                    .foregroundColor(theme.textSecondary)
+            ZStack {
+                theme.background.ignoresSafeArea()
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 22) {
+                        settingsGroup(title: "设备") {
+                            NavigationLink(destination: ServerManagementView()) {
+                                settingsRow(
+                                    icon: "server.rack",
+                                    title: "设备管理",
+                                    subtitle: "\(store.servers.count) 台已保存主机 · 添加、切换与配置",
+                                    showChevron: true
+                                )
                             }
-                            Spacer()
-                            Picker("", selection: $store.colorSchemePreference) {
-                                ForEach(AppColorSchemePreference.allCases) { pref in
-                                    Text(pref.displayName).tag(pref)
+                            .buttonStyle(.plain)
+
+                            groupDivider
+
+                            NavigationLink(destination: CronJobsContentView()) {
+                                settingsRow(
+                                    icon: "clock.arrow.2.circlepath",
+                                    title: "定时任务",
+                                    subtitle: "查看、暂停恢复与手动触发定时任务",
+                                    showChevron: true
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        settingsGroup(title: "外观") {
+                            HStack(spacing: 14) {
+                                iconTile("paintbrush")
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("主题模式")
+                                        .font(.system(size: 16, weight: .medium))
+                                        .foregroundColor(theme.textPrimary)
+                                    Text("当前：\(store.colorSchemePreference.displayName)")
+                                        .font(.system(size: 13))
+                                        .foregroundColor(theme.textSecondary)
                                 }
+                                Spacer()
+                                Picker("", selection: $store.colorSchemePreference) {
+                                    ForEach(AppColorSchemePreference.allCases) { pref in
+                                        Text(pref.displayName).tag(pref)
+                                    }
+                                }
+                                .pickerStyle(.menu)
+                                .accentColor(theme.accent)
                             }
-                            .pickerStyle(.menu)
-                            .accentColor(theme.accent)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 13)
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 13)
+
+                        settingsGroup(title: "输入与屏幕") {
+                            toggleRow(
+                                icon: "sun.max",
+                                title: "屏幕常亮",
+                                subtitle: "使用时保持不自动熄屏",
+                                isOn: $store.keepScreenAwake
+                            )
+
+                            groupDivider
+
+                            toggleRow(
+                                icon: "return",
+                                title: "回车发送",
+                                subtitle: "按下键盘回车键直接发送消息",
+                                isOn: $store.enterToSend
+                            )
+                        }
+
+                        settingsGroup(title: "关于与连接") {
+                            settingsRow(
+                                icon: "info.circle",
+                                title: "HermesGo v0.1.1",
+                                subtitle: aboutSubtitle,
+                                showChevron: false
+                            )
+                        }
                     }
-
-                    settingsGroup(title: "提醒与输入") {
-                        toggleRow(
-                            icon: "sun.max",
-                            title: "屏幕常亮",
-                            subtitle: "使用时保持不自动熄屏，适合长任务盯盘",
-                            isOn: $store.keepScreenAwake
-                        )
-
-                        groupDivider
-
-                        toggleRow(
-                            icon: "return",
-                            title: "回车发送",
-                            subtitle: "按下键盘回车键直接发送消息",
-                            isOn: $store.enterToSend
-                        )
-                    }
-
-                    settingsGroup(title: "关于与连接") {
-                        settingsRow(
-                            icon: "info.circle",
-                            title: "HermesGo",
-                            subtitle: aboutSubtitle,
-                            showChevron: false
-                        )
-                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                    .padding(.bottom, 32)
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 12)
-                .padding(.bottom, 32)
             }
-            .background(theme.background.ignoresSafeArea())
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -134,6 +137,7 @@ struct SettingsView: View {
             VStack(spacing: 0) {
                 content()
             }
+            .frame(maxWidth: .infinity)
             .background(
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
                     .fill(theme.surface)
@@ -211,56 +215,62 @@ struct ServerManagementView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 12) {
-                if store.servers.isEmpty {
-                    VStack(spacing: 10) {
-                        Image(systemName: "server.rack")
-                            .font(.system(size: 36))
-                            .foregroundColor(theme.textTertiary)
-                        Text("还没有添加 Hermes 主机")
-                            .font(.system(size: 15))
-                            .foregroundColor(theme.textSecondary)
-                    }
-                    .padding(.top, 60)
-                } else {
-                    ForEach(store.servers) { server in
-                        let isActive = server.id == store.activeServerId
-                        HStack(spacing: 12) {
-                            Circle()
-                                .fill(isActive && store.connectionState.isConnected ? theme.onlineGreen : theme.textTertiary.opacity(0.4))
-                                .frame(width: 9, height: 9)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(server.name)
-                                    .font(.system(size: 16, weight: .semibold))
-                                    .foregroundColor(theme.textPrimary)
-                                Text(server.baseURLString)
-                                    .font(.system(size: 12.5, design: .monospaced))
-                                    .foregroundColor(theme.textSecondary)
-                                    .lineLimit(1)
-                            }
-                            Spacer()
-                            Button("编辑") {
-                                editingServer = server
-                            }
-                            .font(.system(size: 13))
-                            .foregroundColor(theme.accent)
-                            .buttonStyle(.plain)
+        ZStack {
+            theme.background.ignoresSafeArea()
+            ScrollView {
+                VStack(spacing: 12) {
+                    if store.servers.isEmpty {
+                        VStack(spacing: 10) {
+                            Image(systemName: "server.rack")
+                                .font(.system(size: 36))
+                                .foregroundColor(theme.textTertiary)
+                            Text("还没有添加 Hermes 主机")
+                                .font(.system(size: 15))
+                                .foregroundColor(theme.textSecondary)
                         }
-                        .padding(14)
-                        .background(RoundedRectangle(cornerRadius: 14).fill(theme.surface))
-                        .onTapGesture {
-                            if !store.isDemoMode {
-                                Task { await store.connect(to: server) }
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 80)
+                    } else {
+                        ForEach(store.servers) { server in
+                            let isActive = server.id == store.activeServerId
+                            HStack(spacing: 12) {
+                                Circle()
+                                    .fill(isActive && store.connectionState.isConnected ? theme.onlineGreen : theme.textTertiary.opacity(0.4))
+                                    .frame(width: 9, height: 9)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(server.name)
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundColor(theme.textPrimary)
+                                    Text(server.baseURLString)
+                                        .font(.system(size: 12.5, design: .monospaced))
+                                        .foregroundColor(theme.textSecondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                Button("编辑") {
+                                    editingServer = server
+                                }
+                                .font(.system(size: 13))
+                                .foregroundColor(theme.accent)
+                                .buttonStyle(.plain)
+                            }
+                            .padding(14)
+                            .frame(maxWidth: .infinity)
+                            .background(RoundedRectangle(cornerRadius: 14).fill(theme.surface))
+                            .onTapGesture {
+                                if !store.isDemoMode {
+                                    Task { await store.connect(to: server, userInitiated: true) }
+                                }
                             }
                         }
                     }
                 }
+                .frame(maxWidth: .infinity)
+                .padding(16)
             }
-            .padding(16)
         }
-        .background(theme.background.ignoresSafeArea())
         .navigationTitle("设备管理")
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
                 Button {
@@ -306,112 +316,115 @@ struct ServerSetupView: View {
 
     var body: some View {
         NavigationView {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    VStack(spacing: 10) {
-                        HermesLogoMark(size: 56)
-                        Text("连接 Hermes Gateway")
-                            .font(.system(size: 20, weight: .bold))
-                            .foregroundColor(theme.textPrimary)
-                        Text("直连局域网 / WireGuard 内网的 Hermes Web 面板端口")
-                            .font(.system(size: 13))
-                            .foregroundColor(theme.textSecondary)
-                            .multilineTextAlignment(.center)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 12)
-
-                    fieldGroup(title: "基本配置") {
-                        labeledInput("主机名称", placeholder: "例如：HomeNAS", text: $name)
-                        Divider().background(theme.divider)
-                        labeledInput("服务地址", placeholder: "http://192.168.x.x:9120", text: $baseURL, isURL: true)
-                    }
-
-                    fieldGroup(title: "身份认证") {
-                        Picker("认证方式", selection: $authMode) {
-                            ForEach(ServerAuthMode.allCases) { mode in
-                                Text(mode.displayName).tag(mode)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .padding(12)
-
-                        if authMode == .password {
-                            Divider().background(theme.divider)
-                            labeledInput("用户名", placeholder: "Dashboard 登录用户名", text: $username, isURL: true)
-                            Divider().background(theme.divider)
-                            labeledSecure("密码", placeholder: editingProfile == nil ? "Dashboard 登录密码" : "留空保持原密码", text: $secret)
-                        } else if authMode == .bearerToken {
-                            Divider().background(theme.divider)
-                            labeledSecure("Token", placeholder: "Hermes Session Token", text: $secret)
-                        }
-                    }
-
-                    fieldGroup(title: "高级（可选）") {
-                        labeledInput("Profile 名称", placeholder: "留空使用默认 profile", text: $profileName, isURL: true)
-                    }
-
-                    if let res = testResultText {
-                        HStack(spacing: 8) {
-                            Image(systemName: testSucceeded ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                .foregroundColor(testSucceeded ? theme.onlineGreen : theme.dangerRed)
-                            Text(res)
+            ZStack {
+                theme.background.ignoresSafeArea()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        VStack(spacing: 10) {
+                            HermesLogoMark(size: 56)
+                            Text("连接 Hermes Gateway")
+                                .font(.system(size: 20, weight: .bold))
+                                .foregroundColor(theme.textPrimary)
+                            Text("直连局域网 / WireGuard 内网的 Hermes Web 面板端口")
                                 .font(.system(size: 13))
-                                .foregroundColor(testSucceeded ? theme.onlineGreen : theme.dangerRed)
+                                .foregroundColor(theme.textSecondary)
+                                .multilineTextAlignment(.center)
                         }
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(RoundedRectangle(cornerRadius: 12).fill(theme.surface))
-                    }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
 
-                    HStack(spacing: 12) {
-                        Button {
-                            runTest()
-                        } label: {
-                            HStack {
-                                if isTesting { ProgressView().scaleEffect(0.8) }
-                                Text("测试连通性")
-                                    .font(.system(size: 15, weight: .semibold))
+                        fieldGroup(title: "基本配置") {
+                            labeledInput("主机名称", placeholder: "例如：HomeNAS", text: $name)
+                            Divider().background(theme.divider)
+                            labeledInput("服务地址", placeholder: "http://192.168.x.x:9120", text: $baseURL, isURL: true)
+                        }
+
+                        fieldGroup(title: "身份认证") {
+                            Picker("认证方式", selection: $authMode) {
+                                ForEach(ServerAuthMode.allCases) { mode in
+                                    Text(mode.displayName).tag(mode)
+                                }
                             }
-                            .foregroundColor(theme.textPrimary)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 13)
-                            .background(RoundedRectangle(cornerRadius: 12).fill(theme.surfaceElevated))
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(isTesting || baseURL.trimmingCharacters(in: .whitespaces).isEmpty)
+                            .pickerStyle(.segmented)
+                            .padding(12)
 
-                        Button {
-                            saveAndConnect()
-                        } label: {
-                            Text("保存并连接")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundColor(.white)
+                            if authMode == .password {
+                                Divider().background(theme.divider)
+                                labeledInput("用户名", placeholder: "Dashboard 登录用户名", text: $username, isURL: true)
+                                Divider().background(theme.divider)
+                                labeledSecure("密码", placeholder: editingProfile == nil ? "Dashboard 登录密码" : "留空保持原密码", text: $secret)
+                            } else if authMode == .bearerToken {
+                                Divider().background(theme.divider)
+                                labeledSecure("Token", placeholder: "Hermes Session Token", text: $secret)
+                            }
+                        }
+
+                        fieldGroup(title: "高级（可选）") {
+                            labeledInput("Profile 名称", placeholder: "留空使用默认 profile", text: $profileName, isURL: true)
+                        }
+
+                        if let res = testResultText {
+                            HStack(spacing: 8) {
+                                Image(systemName: testSucceeded ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                    .foregroundColor(testSucceeded ? theme.onlineGreen : theme.dangerRed)
+                                Text(res)
+                                    .font(.system(size: 13))
+                                    .foregroundColor(testSucceeded ? theme.onlineGreen : theme.dangerRed)
+                            }
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: 12).fill(theme.surface))
+                        }
+
+                        HStack(spacing: 12) {
+                            Button {
+                                runTest()
+                            } label: {
+                                HStack {
+                                    if isTesting { ProgressView().scaleEffect(0.8) }
+                                    Text("测试连通性")
+                                        .font(.system(size: 15, weight: .semibold))
+                                }
+                                .foregroundColor(theme.textPrimary)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 13)
-                                .background(RoundedRectangle(cornerRadius: 12).fill(theme.accent))
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(baseURL.trimmingCharacters(in: .whitespaces).isEmpty)
-                    }
+                                .background(RoundedRectangle(cornerRadius: 12).fill(theme.surfaceElevated))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isTesting || baseURL.trimmingCharacters(in: .whitespaces).isEmpty)
 
-                    if let existing = editingProfile {
-                        Button(role: .destructive) {
-                            store.deleteServer(existing)
-                            presentationMode.wrappedValue.dismiss()
-                        } label: {
-                            Text("删除此主机")
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundColor(theme.dangerRed)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 12)
+                            Button {
+                                saveAndConnect()
+                            } label: {
+                                Text("保存并连接")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundColor(.white)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 13)
+                                    .background(RoundedRectangle(cornerRadius: 12).fill(theme.accent))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(baseURL.trimmingCharacters(in: .whitespaces).isEmpty)
                         }
-                        .buttonStyle(.plain)
+
+                        if let existing = editingProfile {
+                            Button(role: .destructive) {
+                                store.deleteServer(existing)
+                                presentationMode.wrappedValue.dismiss()
+                            } label: {
+                                Text("删除此主机")
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundColor(theme.dangerRed)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 12)
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
                 }
-                .padding(16)
             }
-            .background(theme.background.ignoresSafeArea())
             .navigationTitle(editingProfile == nil ? "添加主机" : "编辑主机")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -476,6 +489,7 @@ struct ServerSetupView: View {
             VStack(spacing: 0) {
                 content()
             }
+            .frame(maxWidth: .infinity)
             .background(RoundedRectangle(cornerRadius: 14).fill(theme.surface))
         }
     }
@@ -514,7 +528,7 @@ struct ServerSetupView: View {
     }
 }
 
-// MARK: - Cron Jobs Management Sheet
+// MARK: - Cron Jobs Management Sheet (Full-Width ZStack Background Fix for iOS 15)
 
 struct CronJobsView: View {
     @Environment(\.presentationMode) private var presentationMode
@@ -541,33 +555,51 @@ struct CronJobsContentView: View {
     }
 
     var body: some View {
-        ScrollView {
+        ZStack {
+            theme.background.ignoresSafeArea()
+            ScrollView(.vertical, showsIndicators: false) {
                 VStack(spacing: 12) {
                     if store.isLoadingCron && store.cronJobs.isEmpty {
-                        ProgressView().padding(.top, 48)
+                        ProgressView()
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 80)
                     } else if store.cronJobs.isEmpty {
                         VStack(spacing: 10) {
                             Image(systemName: "clock")
-                                .font(.system(size: 32))
+                                .font(.system(size: 34))
                                 .foregroundColor(theme.textTertiary)
                             Text("暂无定时任务")
                                 .font(.system(size: 14.5))
                                 .foregroundColor(theme.textSecondary)
                         }
-                        .padding(.top, 60)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 100)
                     } else {
                         ForEach(store.cronJobs) { job in
                             VStack(alignment: .leading, spacing: 10) {
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 3) {
+                                HStack(alignment: .top, spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 4) {
                                         Text(job.name)
                                             .font(.system(size: 15.5, weight: .semibold))
                                             .foregroundColor(theme.textPrimary)
-                                        Text(job.schedule)
-                                            .font(.system(size: 12.5, design: .monospaced))
-                                            .foregroundColor(theme.accent)
+                                        HStack(spacing: 8) {
+                                            Text(job.schedule)
+                                                .font(.system(size: 12, design: .monospaced))
+                                                .foregroundColor(theme.accent)
+                                            if let rep = job.repeatInfo {
+                                                Text(rep)
+                                                    .font(.system(size: 11.5))
+                                                    .foregroundColor(theme.textTertiary)
+                                            }
+                                            Text(job.paused ? "已暂停" : "运行中")
+                                                .font(.system(size: 11, weight: .medium))
+                                                .foregroundColor(job.paused ? theme.textTertiary : theme.onlineGreen)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1.5)
+                                                .background(Capsule().fill(job.paused ? theme.surfaceElevated : theme.onlineGreen.opacity(0.14)))
+                                        }
                                     }
-                                    Spacer()
+                                    Spacer(minLength: 4)
                                     Toggle("", isOn: Binding(
                                         get: { !job.paused },
                                         set: { _ in Task { await store.toggleCronJob(job) } }
@@ -576,18 +608,35 @@ struct CronJobsContentView: View {
                                     .toggleStyle(SwitchToggleStyle(tint: theme.onlineGreen))
                                 }
 
-                                if !job.prompt.isEmpty {
+                                if let script = job.script, !script.isEmpty {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "doc.text")
+                                            .font(.system(size: 11.5))
+                                        Text(script)
+                                            .font(.system(size: 12.5, design: .monospaced))
+                                            .lineLimit(1)
+                                    }
+                                    .foregroundColor(theme.textSecondary)
+                                } else if !job.prompt.isEmpty {
                                     Text(job.prompt)
                                         .font(.system(size: 13))
                                         .foregroundColor(theme.textSecondary)
                                         .lineLimit(2)
                                 }
 
-                                HStack {
-                                    if let status = job.lastStatus {
-                                        Text("上次: \(status)")
-                                            .font(.system(size: 11.5))
-                                            .foregroundColor(theme.textTertiary)
+                                HStack(spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        if let next = job.nextRunText {
+                                            Text("下次：\(next)")
+                                                .font(.system(size: 11.5))
+                                                .foregroundColor(theme.textTertiary)
+                                        }
+                                        if let last = job.lastRunText {
+                                            let st = job.lastStatus.map { " (\($0))" } ?? ""
+                                            Text("上次：\(last)\(st)")
+                                                .font(.system(size: 11.5))
+                                                .foregroundColor(theme.textTertiary)
+                                        }
                                     }
                                     Spacer()
                                     Button {
@@ -608,26 +657,28 @@ struct CronJobsContentView: View {
                                 }
                             }
                             .padding(14)
-                            .background(RoundedRectangle(cornerRadius: 14).fill(theme.surface))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(theme.surface))
                         }
                     }
                 }
+                .frame(maxWidth: .infinity)
                 .padding(16)
             }
-            .background(theme.background.ignoresSafeArea())
-            .navigationTitle("定时任务")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button {
-                        Task { await store.refreshCronJobs() }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
+        }
+        .navigationTitle("定时任务")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button {
+                    Task { await store.refreshCronJobs() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
                 }
             }
-            .onAppear {
-                Task { await store.refreshCronJobs() }
-            }
+        }
+        .onAppear {
+            Task { await store.refreshCronJobs() }
+        }
     }
 }

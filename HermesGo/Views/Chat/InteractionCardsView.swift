@@ -1,173 +1,395 @@
 import SwiftUI
 import UIKit
 
-// MARK: - Collapsible Thinking Card
+// MARK: - Unified Collapsible Process Group (DSH Style: Single Summary Bar + Bounded Scroll Container)
 
-struct ThinkingCardView: View {
-    let text: String
+struct ProcessEntry: Identifiable {
+    let id: String
+    let icon: String
+    let label: String
+    let detail: String
+    let status: ToolCallStatus
+    let durationSeconds: Double?
+    let fullReasoning: String?
+    let tool: ToolCallItem?
+}
+
+struct ProcessGroupView: View {
+    let reasoning: String
+    let toolCalls: [ToolCallItem]
     let isStreaming: Bool
     let theme: AppTheme
+
     @State private var isExpanded: Bool = false
+    @State private var inspectedEntry: ProcessEntry?
+
+    private var entries: [ProcessEntry] {
+        var list: [ProcessEntry] = []
+        let trimmedReasoning = reasoning.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedReasoning.isEmpty {
+            let oneLine = trimmedReasoning.replacingOccurrences(of: "\n", with: " ")
+            list.append(ProcessEntry(
+                id: "__reasoning__",
+                icon: "atom",
+                label: "思考",
+                detail: String(oneLine.prefix(90)),
+                status: (isStreaming && toolCalls.isEmpty) ? .running : .completed,
+                durationSeconds: nil,
+                fullReasoning: trimmedReasoning,
+                tool: nil
+            ))
+        }
+        for tool in toolCalls {
+            list.append(ProcessEntry(
+                id: tool.id,
+                icon: tool.categoryIcon,
+                label: tool.categoryLabel,
+                detail: tool.compactDetail,
+                status: tool.status,
+                durationSeconds: tool.durationSeconds,
+                fullReasoning: nil,
+                tool: tool
+            ))
+        }
+        return list
+    }
+
+    private var totalDurationSeconds: Double {
+        toolCalls.compactMap { $0.durationSeconds }.reduce(0, +)
+    }
+
+    private var summaryText: String {
+        var phrases: [String] = []
+        if !reasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            phrases.append("已思考")
+        }
+        for tool in toolCalls {
+            let p = tool.categoryPastPhrase
+            if !phrases.contains(p) {
+                phrases.append(p)
+            }
+            if phrases.count >= 3 { break }
+        }
+        let head: String
+        if phrases.isEmpty {
+            head = "已处理"
+        } else if phrases.count == 3 && toolCalls.count > 3 {
+            head = phrases.joined(separator: "，") + "等"
+        } else {
+            head = phrases.joined(separator: "，")
+        }
+
+        let count = entries.count
+        if let running = toolCalls.last(where: { $0.status == .running }) {
+            return "正在\(running.categoryLabel)：\(running.name) · 第 \(count) 步"
+        }
+        if isStreaming {
+            return "思考与执行中 · 第 \(count) 步"
+        }
+        let durPart = totalDurationSeconds >= 0.5 ? String(format: "，用时 %.1fs", totalDurationSeconds) : ""
+        return "\(head) · 共 \(count) 步，已完成\(durPart)"
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    isExpanded.toggle()
-                }
-            } label: {
-                HStack(spacing: 7) {
-                    if isStreaming {
-                        ProgressView().scaleEffect(0.65)
-                    } else {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 11.5))
-                            .foregroundColor(theme.accent)
+        let allEntries = entries
+        if !allEntries.isEmpty {
+            VStack(alignment: .leading, spacing: 0) {
+                if isExpanded {
+                    let rowHeight: CGFloat = 34
+                    let containerHeight = min(CGFloat(allEntries.count) * rowHeight + 8, 250)
+                    ScrollView(.vertical, showsIndicators: true) {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(allEntries) { entry in
+                                processRow(entry)
+                            }
+                        }
+                        .padding(.vertical, 4)
                     }
-                    Text(isStreaming ? "正在思考..." : "思考过程")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundColor(theme.textSecondary)
-                    Spacer()
-                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundColor(theme.textTertiary)
+                    .frame(height: containerHeight)
+                    .transition(.opacity)
                 }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 8)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
 
-            if isExpanded {
-                Divider().background(theme.divider)
-                Text(text)
-                    .font(.system(size: 12.5))
-                    .foregroundColor(theme.textSecondary)
-                    .lineSpacing(3.5)
-                    .padding(11)
-                    .fixedSize(horizontal: false, vertical: true)
+                // Bottom summary / toggle bar (matches DSH screenshot 2 & 3)
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        isExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        if isStreaming && (toolCalls.contains(where: { $0.status == .running }) || toolCalls.isEmpty) {
+                            ProgressView()
+                                .scaleEffect(0.62)
+                                .frame(width: 14, height: 14)
+                        }
+                        Text(summaryText)
+                            .font(.system(size: 13.5))
+                            .foregroundColor(theme.textSecondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 8)
+                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(theme.textTertiary)
+                    }
+                    .padding(.vertical, 8)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("process_group_toggle")
+
+                Rectangle()
+                    .fill(theme.divider)
+                    .frame(height: 0.7)
+            }
+            .sheet(item: $inspectedEntry) { entry in
+                ProcessStepDetailSheet(entry: entry, theme: theme)
             }
         }
-        .background(theme.surface.opacity(0.65))
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(theme.border, lineWidth: 0.7)
-        )
+    }
+
+    private func processRow(_ entry: ProcessEntry) -> some View {
+        Button {
+            inspectedEntry = entry
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: entry.icon)
+                    .font(.system(size: 12))
+                    .foregroundColor(theme.textSecondary)
+                    .frame(width: 16, alignment: .center)
+
+                Circle()
+                    .fill(dotColor(for: entry.status))
+                    .frame(width: 4.5, height: 4.5)
+
+                Text(entry.label)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(theme.textSecondary)
+                    .fixedSize()
+
+                if !entry.detail.isEmpty {
+                    Text("·")
+                        .font(.system(size: 13))
+                        .foregroundColor(theme.textTertiary)
+                    Text(entry.detail)
+                        .font(.system(size: 13))
+                        .foregroundColor(entry.status == .failed ? theme.dangerRed : theme.textTertiary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 6)
+
+                if entry.status == .running {
+                    ProgressView()
+                        .scaleEffect(0.55)
+                        .frame(width: 12, height: 12)
+                } else {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(theme.textTertiary.opacity(0.65))
+                }
+            }
+            .frame(height: 34)
+            .padding(.horizontal, 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func dotColor(for status: ToolCallStatus) -> Color {
+        switch status {
+        case .running: return theme.accent
+        case .completed: return theme.textTertiary.opacity(0.75)
+        case .failed: return theme.dangerRed
+        }
     }
 }
 
-// MARK: - Collapsible Tool Call Card
-
-struct ToolCallCardView: View {
-    let tool: ToolCallItem
+struct ProcessStepDetailSheet: View {
+    let entry: ProcessEntry
     let theme: AppTheme
-    @State private var isExpanded: Bool = false
+    @Environment(\.presentationMode) private var presentationMode
+    @State private var copied: Bool = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    isExpanded.toggle()
-                }
-            } label: {
-                HStack(spacing: 8) {
-                    statusIcon
-                    Text(tool.name)
-                        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
-                        .foregroundColor(theme.textPrimary)
-                    if !tool.argsSummary.isEmpty {
-                        Text(tool.argsSummary)
-                            .font(.system(size: 12, design: .monospaced))
-                            .foregroundColor(theme.textSecondary)
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 4)
-                    if let pct = tool.progressPercent, tool.status == .running {
-                        Text("\(pct)%")
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundColor(theme.accent)
-                    } else if let dur = tool.durationSeconds {
-                        Text(String(format: "%.1fs", dur))
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundColor(theme.textTertiary)
-                    }
-                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundColor(theme.textTertiary)
-                }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 8.5)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
+        NavigationView {
+            ZStack {
+                theme.background.ignoresSafeArea()
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if let reasoning = entry.fullReasoning {
+                            detailBlock(title: "思考内容", content: reasoning)
+                        } else if let tool = entry.tool {
+                            HStack(spacing: 8) {
+                                Text(tool.name)
+                                    .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(theme.textPrimary)
+                                if let dur = tool.durationSeconds {
+                                    Text(String(format: "%.2fs", dur))
+                                        .font(.system(size: 12, design: .monospaced))
+                                        .foregroundColor(theme.textSecondary)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(Capsule().fill(theme.surfaceElevated))
+                                }
+                                Spacer()
+                            }
 
-            if isExpanded {
-                Divider().background(theme.divider)
-                VStack(alignment: .leading, spacing: 8) {
-                    if !tool.rawArgs.isEmpty {
-                        Text("参数")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundColor(theme.textTertiary)
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            Text(tool.rawArgs)
-                                .font(.system(size: 11.5, design: .monospaced))
-                                .foregroundColor(theme.textSecondary)
-                                .textSelection(.enabled)
+                            if !tool.rawArgs.isEmpty {
+                                detailBlock(title: "调用参数", content: tool.rawArgs, mono: true)
+                            }
+                            if let summary = tool.summary, !summary.isEmpty {
+                                detailBlock(title: "摘要", content: summary)
+                            }
+                            if let out = tool.resultText, !out.isEmpty {
+                                detailBlock(title: "执行输出", content: String(out.prefix(12000)), mono: true)
+                            }
+                            if let diff = tool.inlineDiff, !diff.isEmpty {
+                                detailBlock(title: "变更 Diff", content: String(diff.prefix(12000)), mono: true)
+                            }
+                            if tool.rawArgs.isEmpty && (tool.resultText ?? "").isEmpty && (tool.summary ?? "").isEmpty {
+                                Text("暂无更多详情")
+                                    .font(.system(size: 13.5))
+                                    .foregroundColor(theme.textTertiary)
+                                    .padding(.top, 12)
+                            }
                         }
                     }
-                    if let summary = tool.summary, !summary.isEmpty {
-                        Text(summary)
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundColor(theme.onlineGreen)
-                    }
-                    if let out = tool.resultText, !out.isEmpty {
-                        Text("输出")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundColor(theme.textTertiary)
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            Text(String(out.prefix(4000)))
-                                .font(.system(size: 11.5, design: .monospaced))
-                                .foregroundColor(theme.textPrimary)
-                                .textSelection(.enabled)
-                        }
-                    }
-                    if let diff = tool.inlineDiff, !diff.isEmpty {
-                        Text("变更 Diff")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundColor(theme.textTertiary)
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            Text(String(diff.prefix(4000)))
-                                .font(.system(size: 11.5, design: .monospaced))
-                                .foregroundColor(theme.accent)
-                                .textSelection(.enabled)
-                        }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+                }
+            }
+            .navigationTitle(entry.label)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button(copied ? "已复制" : "复制") {
+                        UIPasteboard.general.string = copyableText
+                        copied = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
                     }
                 }
-                .padding(11)
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { presentationMode.wrappedValue.dismiss() }
+                }
             }
         }
-        .background(theme.surface)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(theme.border, lineWidth: 0.7)
-        )
+        .navigationViewStyle(.stack)
     }
 
-    @ViewBuilder
-    private var statusIcon: some View {
-        switch tool.status {
-        case .running:
-            ProgressView().scaleEffect(0.65).frame(width: 14, height: 14)
-        case .completed:
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 12.5))
-                .foregroundColor(theme.onlineGreen)
-        case .failed:
-            Image(systemName: "xmark.circle.fill")
-                .font(.system(size: 12.5))
-                .foregroundColor(theme.dangerRed)
+    private var copyableText: String {
+        if let r = entry.fullReasoning { return r }
+        guard let t = entry.tool else { return entry.detail }
+        return [t.name, t.rawArgs, t.summary ?? "", t.resultText ?? "", t.inlineDiff ?? ""]
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n\n")
+    }
+
+    private func detailBlock(title: String, content: String, mono: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(theme.textSecondary)
+            ScrollView(mono ? Axis.Set.horizontal : Axis.Set(), showsIndicators: false) {
+                Text(content)
+                    .font(mono ? .system(size: 12.5, design: .monospaced) : .system(size: 14))
+                    .foregroundColor(theme.textPrimary)
+                    .lineSpacing(3.5)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(12)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(theme.codeBlockBackground))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(theme.border, lineWidth: 0.7))
+        }
+    }
+}
+
+// MARK: - Fullscreen Pinch-to-Zoom Image Viewer
+
+struct PreviewImagePayload: Identifiable {
+    let id = UUID()
+    let image: UIImage
+}
+
+struct FullscreenImageViewer: View {
+    let image: UIImage
+    @Environment(\.presentationMode) private var presentationMode
+
+    @State private var scale: CGFloat = 1.0
+    @State private var lastScale: CGFloat = 1.0
+    @State private var offset: CGSize = .zero
+    @State private var lastOffset: CGSize = .zero
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Color.black.ignoresSafeArea()
+
+            Image(uiImage: image)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .scaleEffect(scale)
+                .offset(offset)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .gesture(
+                    MagnificationGesture()
+                        .onChanged { value in
+                            let delta = value / lastScale
+                            lastScale = value
+                            scale = min(5.0, max(1.0, scale * delta))
+                        }
+                        .onEnded { _ in
+                            lastScale = 1.0
+                            if scale <= 1.02 {
+                                withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                    scale = 1.0
+                                    offset = .zero
+                                    lastOffset = .zero
+                                }
+                            }
+                        }
+                )
+                .simultaneousGesture(
+                    DragGesture()
+                        .onChanged { value in
+                            guard scale > 1.02 else { return }
+                            offset = CGSize(
+                                width: lastOffset.width + value.translation.width,
+                                height: lastOffset.height + value.translation.height
+                            )
+                        }
+                        .onEnded { value in
+                            if scale <= 1.02 {
+                                if value.translation.height > 120 {
+                                    presentationMode.wrappedValue.dismiss()
+                                }
+                            } else {
+                                lastOffset = offset
+                            }
+                        }
+                )
+                .onTapGesture(count: 2) {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                        if scale > 1.2 {
+                            scale = 1.0
+                            offset = .zero
+                            lastOffset = .zero
+                        } else {
+                            scale = 2.6
+                        }
+                    }
+                }
+
+            Button {
+                presentationMode.wrappedValue.dismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(width: 36, height: 36)
+                    .background(Circle().fill(Color.white.opacity(0.2)))
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 18)
+            .padding(.trailing, 18)
         }
     }
 }

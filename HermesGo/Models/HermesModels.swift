@@ -1,4 +1,6 @@
 import Foundation
+import SwiftUI
+import UIKit
 
 // MARK: - Connection & Health
 
@@ -57,9 +59,21 @@ struct WSTicketResponse: Codable {
     }
 }
 
+struct ModelInfoResponse: Codable {
+    let model: String?
+    let provider: String?
+    let effectiveContextLength: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case model, provider
+        case effectiveContextLength = "effective_context_length"
+    }
+}
+
 enum ConnectionState: Equatable {
     case disconnected
     case connecting
+    case reconnecting(attempt: Int)
     case connected(version: String)
     case error(String)
 
@@ -68,14 +82,32 @@ enum ConnectionState: Equatable {
         return false
     }
 
+    var isConnectingOrReconnecting: Bool {
+        switch self {
+        case .connecting, .reconnecting: return true
+        default: return false
+        }
+    }
+
     var statusText: String {
         switch self {
         case .disconnected: return "未连接"
         case .connecting: return "连接中..."
+        case .reconnecting(let n): return n > 1 ? "重连中(\(n))..." : "重连中..."
         case .connected(let v): return v.isEmpty ? "已连接" : "Hermes \(v)"
         case .error(let msg): return msg
         }
     }
+}
+
+// MARK: - Workspaces
+
+struct WorkspaceOption: Identifiable, Equatable {
+    let path: String
+    let name: String
+    let isDefault: Bool
+
+    var id: String { path.isEmpty ? "__default__" : path }
 }
 
 // MARK: - Sessions
@@ -148,7 +180,62 @@ struct SessionSummary: Identifiable, Codable, Equatable {
     }
 }
 
-// MARK: - Chat Messages & Streaming Blocks
+// MARK: - Images & Attachments
+
+struct StagedImageAttachment: Identifiable, Equatable {
+    let id: UUID
+    var image: UIImage
+    var serverPath: String?
+    var mimeType: String
+    var isUploading: Bool
+    var errorMessage: String?
+
+    init(
+        id: UUID = UUID(),
+        image: UIImage,
+        serverPath: String? = nil,
+        mimeType: String = "image/jpeg",
+        isUploading: Bool = true,
+        errorMessage: String? = nil
+    ) {
+        self.id = id
+        self.image = image
+        self.serverPath = serverPath
+        self.mimeType = mimeType
+        self.isUploading = isUploading
+        self.errorMessage = errorMessage
+    }
+
+    static func == (lhs: StagedImageAttachment, rhs: StagedImageAttachment) -> Bool {
+        lhs.id == rhs.id
+            && lhs.serverPath == rhs.serverPath
+            && lhs.isUploading == rhs.isUploading
+            && lhs.errorMessage == rhs.errorMessage
+    }
+}
+
+struct ChatImageItem: Identifiable, Equatable {
+    let id: String
+    let imageData: Data?
+    let remoteURL: String?
+
+    init(id: String = UUID().uuidString, imageData: Data? = nil, remoteURL: String? = nil) {
+        self.id = id
+        self.imageData = imageData
+        self.remoteURL = remoteURL
+    }
+
+    var uiImage: UIImage? {
+        guard let data = imageData else { return nil }
+        return UIImage(data: data)
+    }
+
+    static func == (lhs: ChatImageItem, rhs: ChatImageItem) -> Bool {
+        lhs.id == rhs.id
+    }
+}
+
+// MARK: - Chat Messages & Process Steps
 
 enum ChatRole: String, Codable {
     case user
@@ -175,6 +262,53 @@ struct ToolCallItem: Identifiable, Equatable {
     var inlineDiff: String?
     var progressPercent: Int?
     var progressMessage: String?
+
+    var categoryLabel: String {
+        let lower = name.lowercased()
+        if lower.contains("read") || lower.contains("view") { return "读取" }
+        if lower.contains("write") || lower.contains("edit") || lower.contains("patch") { return "编辑" }
+        if lower.contains("search") || lower.contains("grep") || lower.contains("find") { return "搜索" }
+        if lower.contains("web") || lower.contains("fetch") || lower.contains("browser") { return "网页" }
+        if lower.contains("terminal") || lower.contains("exec") || lower.contains("shell") || lower.contains("code") { return "代码" }
+        if lower.contains("vision") || lower.contains("image") { return "视觉" }
+        if lower.contains("memory") { return "记忆" }
+        if lower.contains("cron") { return "定时" }
+        return "工具调用"
+    }
+
+    var categoryPastPhrase: String {
+        switch categoryLabel {
+        case "读取": return "已读取文件"
+        case "编辑": return "已修改文件"
+        case "搜索": return "已搜索内容"
+        case "网页": return "已查阅网页"
+        case "代码": return "已执行代码"
+        case "视觉": return "已分析图片"
+        case "记忆": return "已检索记忆"
+        default: return "已调用工具"
+        }
+    }
+
+    var categoryIcon: String {
+        switch categoryLabel {
+        case "读取": return "doc.text"
+        case "编辑": return "square.and.pencil"
+        case "搜索": return "magnifyingglass"
+        case "网页": return "globe"
+        case "代码": return "number"
+        case "视觉": return "eye"
+        case "记忆": return "brain"
+        case "定时": return "clock"
+        default: return "sparkles"
+        }
+    }
+
+    var compactDetail: String {
+        if let msg = progressMessage, !msg.isEmpty, status == .running { return msg }
+        if !argsSummary.isEmpty { return argsSummary }
+        if let s = summary, !s.isEmpty { return s }
+        return name
+    }
 }
 
 struct ChatMessage: Identifiable, Equatable {
@@ -186,9 +320,8 @@ struct ChatMessage: Identifiable, Equatable {
     var timestamp: Date
     var isStreaming: Bool
     var tokenCount: Int?
-    var isBookmarked: Bool
     var errorMessage: String?
-    var attachments: [String]
+    var images: [ChatImageItem]
 
     init(
         id: String = UUID().uuidString,
@@ -199,9 +332,8 @@ struct ChatMessage: Identifiable, Equatable {
         timestamp: Date = Date(),
         isStreaming: Bool = false,
         tokenCount: Int? = nil,
-        isBookmarked: Bool = false,
         errorMessage: String? = nil,
-        attachments: [String] = []
+        images: [ChatImageItem] = []
     ) {
         self.id = id
         self.role = role
@@ -211,9 +343,12 @@ struct ChatMessage: Identifiable, Equatable {
         self.timestamp = timestamp
         self.isStreaming = isStreaming
         self.tokenCount = tokenCount
-        self.isBookmarked = isBookmarked
         self.errorMessage = errorMessage
-        self.attachments = attachments
+        self.images = images
+    }
+
+    var hasProcess: Bool {
+        !reasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !toolCalls.isEmpty
     }
 
     var formattedTime: String {
@@ -223,22 +358,23 @@ struct ChatMessage: Identifiable, Equatable {
     }
 }
 
-// MARK: - Telemetry & Usage
+// MARK: - Telemetry & Usage (Strictly Backend-Verified Values Only)
 
 struct SessionUsage: Equatable {
     var model: String = ""
     var provider: String = ""
     var turns: Int = 0
-    var calls: Int = 0
-    var inputTokens: Int = 0
-    var outputTokens: Int = 0
-    var totalTokens: Int = 0
-    var contextUsed: Int = 0
-    var contextMax: Int = 0
-    var contextPercent: Int = 0
+    var calls: Int? = nil
+    var inputTokens: Int? = nil
+    var outputTokens: Int? = nil
+    var totalTokens: Int? = nil
+    var contextPercent: Int? = nil
     var cacheHitPct: Int? = nil
     var avgTPS: Double? = nil
-    var costUSD: Double? = nil
+
+    var hasAnyMetric: Bool {
+        turns > 0 || (calls ?? 0) > 0 || (totalTokens ?? 0) > 0 || contextPercent != nil || avgTPS != nil || cacheHitPct != nil
+    }
 
     static func formatTokenCount(_ count: Int) -> String {
         if count >= 1_000_000 {
@@ -250,7 +386,22 @@ struct SessionUsage: Equatable {
     }
 }
 
-// MARK: - Models Picker
+// MARK: - Models & Reasoning Effort
+
+struct ModelCapabilities: Codable, Equatable {
+    let fast: Bool?
+    let reasoning: Bool?
+    let canDisableReasoning: Bool?
+    let reasoningEfforts: [String]?
+    let contextWindow: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case fast, reasoning
+        case canDisableReasoning = "can_disable_reasoning"
+        case reasoningEfforts = "reasoning_efforts"
+        case contextWindow = "context_window"
+    }
+}
 
 struct ModelOptionsResponse: Codable {
     let providers: [ModelProviderGroup]
@@ -263,40 +414,112 @@ struct ModelProviderGroup: Identifiable, Codable, Equatable {
     let name: String
     let models: [String]
     let isCurrent: Bool?
+    let isUserDefined: Bool?
+    let source: String?
     let authenticated: Bool?
+    let freeTier: Bool?
     let featuredModels: [String]?
+    let capabilities: [String: ModelCapabilities]?
 
     var id: String { slug }
 
     enum CodingKeys: String, CodingKey {
-        case slug, name, models, authenticated
+        case slug, name, models, source, authenticated, capabilities
         case isCurrent = "is_current"
+        case isUserDefined = "is_user_defined"
+        case freeTier = "free_tier"
         case featuredModels = "featured_models"
     }
 }
 
-// MARK: - Approval & Clarify Server Requests
+enum ReasoningEffortLevel: String, CaseIterable, Identifiable, Codable {
+    case none
+    case minimal
+    case low
+    case medium
+    case high
+    case xhigh
+    case max
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .none: return "Off"
+        case .minimal: return "Minimal"
+        case .low: return "Low"
+        case .medium: return "Medium"
+        case .high: return "High"
+        case .xhigh: return "XHigh"
+        case .max: return "Max"
+        }
+    }
+
+    var accentColor: Color {
+        switch self {
+        case .none: return Color(hex: 0x8E8E93)
+        case .minimal: return Color(hex: 0x60A5FA)
+        case .low: return Color(hex: 0x4A89F3)
+        case .medium: return Color(hex: 0x5B7CFA)
+        case .high: return Color(hex: 0x7058E8)
+        case .xhigh: return Color(hex: 0x8B3DFF)
+        case .max: return Color(hex: 0x9333EA)
+        }
+    }
+
+    var trackGradientColors: [Color] {
+        switch self {
+        case .none:
+            return [Color.gray.opacity(0.25), Color.gray.opacity(0.25)]
+        case .minimal, .low:
+            return [Color(hex: 0x3B82F6), Color(hex: 0x60A5FA)]
+        case .medium:
+            return [Color(hex: 0x3B82F6), Color(hex: 0x6366F1)]
+        case .high:
+            return [Color(hex: 0x3B5BDB), Color(hex: 0x6D4AFF), Color(hex: 0x8B46F6)]
+        case .xhigh, .max:
+            return [Color(hex: 0x3B1080), Color(hex: 0x6D28D9), Color(hex: 0x9333EA), Color(hex: 0xB35CFF)]
+        }
+    }
+
+    var particleCount: Int {
+        switch self {
+        case .none, .minimal, .low: return 0
+        case .medium: return 8
+        case .high: return 18
+        case .xhigh, .max: return 32
+        }
+    }
+
+    var showsGlowBorder: Bool {
+        self != .none
+    }
+
+    static func parse(_ raw: String?) -> ReasoningEffortLevel? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
+            return nil
+        }
+        if raw == "off" || raw == "false" || raw == "disabled" { return .none }
+        return ReasoningEffortLevel(rawValue: raw)
+    }
+
+    static let standardLadder: [ReasoningEffortLevel] = [.none, .low, .medium, .high, .max]
+}
+
+// MARK: - Approval & Clarify (Matches Hermes approvals.mode: manual | smart | off)
 
 enum ApprovalModeOption: String, CaseIterable, Identifiable {
     case manual
     case smart
-    case yolo
+    case off
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .manual: return "仅可查看 / 手动审批"
-        case .smart: return "工作区内智能放行"
-        case .yolo: return "完全权限 (YOLO)"
-        }
-    }
-
-    var shortLabel: String {
-        switch self {
         case .manual: return "手动审批"
         case .smart: return "智能审批"
-        case .yolo: return "完全权限"
+        case .off: return "关闭审批 (Off)"
         }
     }
 
@@ -304,16 +527,17 @@ enum ApprovalModeOption: String, CaseIterable, Identifiable {
         switch self {
         case .manual: return "checkmark.shield"
         case .smart: return "shield.lefthalf.filled"
-        case .yolo: return "exclamationmark.shield"
+        case .off: return "exclamationmark.shield"
         }
     }
 }
 
 struct PendingApprovalRequest: Identifiable, Equatable {
-    let id: String // JSON-RPC frame id string
-    let rpcId: AnyCodableValue
+    let id: String
+    let rpcId: AnyCodableValue? // non-nil for legacy server_request
+    let promptId: String?       // non-nil for canonical approval.request
+    let executionGeneration: Int?
     let sessionId: String
-    let requestId: String
     let kind: String // command | access | network
     let command: String
     let description: String
@@ -334,7 +558,9 @@ struct ClarifyQuestionItem: Identifiable, Equatable {
 
 struct PendingClarifyRequest: Identifiable, Equatable {
     let id: String
-    let rpcId: AnyCodableValue
+    let rpcId: AnyCodableValue?
+    let promptId: String?
+    let executionGeneration: Int?
     let sessionId: String
     let questions: [ClarifyQuestionItem]
 }
@@ -346,11 +572,14 @@ struct CronJobItem: Identifiable, Equatable {
     var name: String
     var schedule: String
     var prompt: String
+    var script: String?
     var enabled: Bool
     var paused: Bool
-    var lastRunAt: Double?
-    var nextRunAt: Double?
+    var state: String
+    var nextRunText: String?
+    var lastRunText: String?
     var lastStatus: String?
+    var repeatInfo: String?
 }
 
 // MARK: - Flexible JSON Value for JSON-RPC 2.0

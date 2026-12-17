@@ -3,6 +3,7 @@ import SwiftUI
 @main
 struct HermesGoApp: App {
     @StateObject private var store: AppStore
+    @Environment(\.scenePhase) private var scenePhase
 
     init() {
         let isDemo = ProcessInfo.processInfo.arguments.contains("--uitest-demo")
@@ -14,6 +15,9 @@ struct HermesGoApp: App {
             RootContainerView()
                 .environmentObject(store)
                 .preferredColorScheme(store.colorSchemePreference.colorScheme)
+                .onChange(of: scenePhase) { newPhase in
+                    store.handleScenePhase(newPhase)
+                }
         }
     }
 }

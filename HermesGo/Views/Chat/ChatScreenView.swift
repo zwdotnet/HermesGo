@@ -16,6 +16,7 @@ struct ChatScreenView: View {
     @State private var imagePickerSource: UIImagePickerController.SourceType = .photoLibrary
     @State private var compressUpload: Bool = true
     @State private var sharePayload: SharePayload?
+    @State private var previewImage: PreviewImagePayload?
     @State private var copiedMessageId: String?
 
     private var theme: AppTheme {
@@ -24,6 +25,10 @@ struct ChatScreenView: View {
 
     private var isEmptyHome: Bool {
         store.selectedSessionId == nil && store.messages.isEmpty
+    }
+
+    private var isModelOverlayOpen: Bool {
+        store.activeOverlay == .modelSettings || store.activeOverlay == .modelPicker
     }
 
     var body: some View {
@@ -89,9 +94,12 @@ struct ChatScreenView: View {
         .sheet(item: $sharePayload) { payload in
             ShareSheet(items: [payload.text])
         }
+        .fullScreenCover(item: $previewImage) { payload in
+            FullscreenImageViewer(image: payload.image)
+        }
     }
 
-    // MARK: - Top Navigation Bar (Screenshots 1 & 8)
+    // MARK: - Top Navigation Bar
 
     private var topNavigationBar: some View {
         HStack(spacing: 12) {
@@ -113,33 +121,6 @@ struct ChatScreenView: View {
 
             if isEmptyHome {
                 Spacer()
-                // Work / Chat segmented pill (Screenshot 8)
-                HStack(spacing: 2) {
-                    ForEach(HomeMode.allCases, id: \.self) { mode in
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.16)) {
-                                store.homeMode = mode
-                            }
-                        } label: {
-                            Text(mode.rawValue)
-                                .font(.system(size: 13.5, weight: store.homeMode == mode ? .semibold : .regular))
-                                .foregroundColor(store.homeMode == mode ? theme.textPrimary : theme.textSecondary)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 6)
-                                .background(
-                                    Capsule()
-                                        .fill(store.homeMode == mode ? theme.selectedRow : Color.clear)
-                                )
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(3)
-                .background(
-                    Capsule()
-                        .fill(theme.surface)
-                        .overlay(Capsule().stroke(theme.border, lineWidth: 0.7))
-                )
             } else {
                 Spacer(minLength: 4)
                 HStack(spacing: 6) {
@@ -193,7 +174,7 @@ struct ChatScreenView: View {
         .background(theme.background)
     }
 
-    // MARK: - Empty Home View (Screenshot 8)
+    // MARK: - Empty Home View
 
     private var emptyHomeView: some View {
         VStack {
@@ -219,18 +200,23 @@ struct ChatScreenView: View {
                 if !store.connectionState.isConnected {
                     Button {
                         if let server = store.activeServer {
-                            Task { await store.connect(to: server) }
+                            Task { await store.connect(to: server, userInitiated: true) }
                         } else {
                             store.isServerSetupPresented = true
                         }
                     } label: {
                         HStack(spacing: 6) {
-                            Circle()
-                                .fill(theme.warningAmber)
-                                .frame(width: 7, height: 7)
+                            if store.connectionState.isConnectingOrReconnecting {
+                                ProgressView().scaleEffect(0.65)
+                            } else {
+                                Circle()
+                                    .fill(theme.warningAmber)
+                                    .frame(width: 7, height: 7)
+                            }
                             Text(store.activeServer == nil ? "点击配置 NAS 连接" : "\(store.connectionState.statusText) · 点击重连")
                                 .font(.system(size: 13))
                                 .foregroundColor(theme.textSecondary)
+                                .lineLimit(1)
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 7)
@@ -241,8 +227,8 @@ struct ChatScreenView: View {
             }
             Spacer()
 
-            // Quick selector row right above composer (Screenshot 8)
-            HStack(spacing: 14) {
+            // Quick host + interactive workspace picker right above composer
+            HStack(spacing: 16) {
                 Button {
                     store.isSettingsPresented = true
                 } label: {
@@ -258,32 +244,43 @@ struct ChatScreenView: View {
                 }
                 .buttonStyle(.plain)
 
-                HStack(spacing: 5) {
-                    Image(systemName: "folder")
-                        .font(.system(size: 12))
-                    Text(currentWorkspaceLabel)
-                        .font(.system(size: 13))
-                        .lineLimit(1)
-                }
-                .foregroundColor(theme.textSecondary)
-
-                Button {
-                    withAnimation(.easeOut(duration: 0.16)) {
-                        store.activeOverlay = (store.activeOverlay == .permissions) ? .none : .permissions
+                Menu {
+                    if store.workspaces.isEmpty {
+                        Text("暂无可选项目目录")
+                    } else {
+                        ForEach(store.workspaces) { ws in
+                            Button {
+                                store.selectedWorkspaceCwd = ws.path
+                            } label: {
+                                if ws.path == store.selectedWorkspaceCwd {
+                                    Label(ws.name, systemImage: "checkmark")
+                                } else {
+                                    Label(ws.name, systemImage: "folder")
+                                }
+                            }
+                        }
+                    }
+                    Divider()
+                    Button {
+                        Task { await store.refreshWorkspaces() }
+                    } label: {
+                        Label("刷新目录列表", systemImage: "arrow.clockwise")
                     }
                 } label: {
-                    HStack(spacing: 4) {
-                        Text(store.approvalMode.shortLabel)
-                            .font(.system(size: 12.5))
+                    HStack(spacing: 5) {
+                        Image(systemName: "folder")
+                            .font(.system(size: 12))
+                        Text(store.currentWorkspaceDisplayName)
+                            .font(.system(size: 13))
+                            .lineLimit(1)
                         Image(systemName: "chevron.down")
                             .font(.system(size: 9.5))
                     }
                     .foregroundColor(theme.textSecondary)
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 5)
-                    .background(Capsule().fill(theme.surfaceElevated))
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .accessibilityIdentifier("home_workspace_picker")
 
                 Spacer()
             }
@@ -294,13 +291,7 @@ struct ChatScreenView: View {
         .onTapGesture { hideKeyboard() }
     }
 
-    private var currentWorkspaceLabel: String {
-        if store.selectedWorkspaceCwd.isEmpty { return "默认工作区" }
-        let last = (store.selectedWorkspaceCwd as NSString).lastPathComponent
-        return last.isEmpty ? store.selectedWorkspaceCwd : last
-    }
-
-    // MARK: - Message List (Screenshot 1)
+    // MARK: - Message List
 
     private var messageListView: some View {
         ScrollViewReader { proxy in
@@ -319,14 +310,12 @@ struct ChatScreenView: View {
                             .id(message.id)
                     }
 
-                    // Active Approval Requests
                     ForEach(store.pendingApprovals) { req in
                         ApprovalCardView(request: req, theme: theme) { choice in
                             Task { await store.respondApproval(req, choice: choice) }
                         }
                     }
 
-                    // Active Clarify Requests
                     ForEach(store.pendingClarifies) { req in
                         ClarifyCardView(request: req, theme: theme) { answers in
                             Task { await store.respondClarify(req, answers: answers) }
@@ -379,39 +368,46 @@ struct ChatScreenView: View {
         if message.role == .user {
             HStack {
                 Spacer(minLength: 44)
-                VStack(alignment: .trailing, spacing: 4) {
-                    Text(message.text)
-                        .font(.system(size: 15.5))
-                        .foregroundColor(theme.textPrimary)
-                        .lineSpacing(3.5)
-                        .textSelection(.enabled)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        .background(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .fill(theme.userBubble)
-                        )
-                    if !message.attachments.isEmpty {
-                        Text("附件: \(message.attachments.joined(separator: ", "))")
-                            .font(.system(size: 11.5))
-                            .foregroundColor(theme.textTertiary)
+                VStack(alignment: .trailing, spacing: 6) {
+                    if !message.images.isEmpty {
+                        HStack(spacing: 8) {
+                            ForEach(message.images) { imgItem in
+                                messageImageThumbnail(imgItem)
+                            }
+                        }
+                    }
+                    if !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text(message.text)
+                            .font(.system(size: 15.5))
+                            .foregroundColor(theme.textPrimary)
+                            .lineSpacing(3.5)
+                            .textSelection(.enabled)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .fill(theme.userBubble)
+                            )
                     }
                 }
             }
         } else {
             VStack(alignment: .leading, spacing: 10) {
-                if !message.reasoning.isEmpty {
-                    ThinkingCardView(
-                        text: message.reasoning,
-                        isStreaming: message.isStreaming && message.text.isEmpty,
+                if message.hasProcess {
+                    ProcessGroupView(
+                        reasoning: message.reasoning,
+                        toolCalls: message.toolCalls,
+                        isStreaming: message.isStreaming,
                         theme: theme
                     )
                 }
 
-                if !message.toolCalls.isEmpty {
-                    VStack(spacing: 6) {
-                        ForEach(message.toolCalls) { tool in
-                            ToolCallCardView(tool: tool, theme: theme)
+                if !message.images.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(message.images) { imgItem in
+                                messageImageThumbnail(imgItem)
+                            }
                         }
                     }
                 }
@@ -435,7 +431,7 @@ struct ChatScreenView: View {
                     )
                 }
 
-                // Assistant footer bar (Screenshot 1: copy, bookmark, share, usage tokens, time)
+                // Assistant footer bar: Copy, Share, real token usage (if present), timestamp
                 if !message.isStreaming && !message.text.isEmpty {
                     HStack(spacing: 16) {
                         Spacer()
@@ -450,17 +446,6 @@ struct ChatScreenView: View {
                             Image(systemName: copiedMessageId == message.id ? "checkmark" : "doc.on.doc")
                                 .font(.system(size: 13.5))
                                 .foregroundColor(copiedMessageId == message.id ? theme.onlineGreen : theme.textTertiary)
-                        }
-                        .buttonStyle(.plain)
-
-                        Button {
-                            if let idx = store.messages.firstIndex(where: { $0.id == message.id }) {
-                                store.messages[idx].isBookmarked.toggle()
-                            }
-                        } label: {
-                            Image(systemName: message.isBookmarked ? "bookmark.fill" : "bookmark")
-                                .font(.system(size: 13.5))
-                                .foregroundColor(message.isBookmarked ? theme.accent : theme.textTertiary)
                         }
                         .buttonStyle(.plain)
 
@@ -493,39 +478,99 @@ struct ChatScreenView: View {
         }
     }
 
-    // MARK: - Composer Bar + Bottom Micro Telemetry (Screenshot 1)
+    @ViewBuilder
+    private func messageImageThumbnail(_ item: ChatImageItem) -> some View {
+        if let uiImg = item.uiImage {
+            Button {
+                previewImage = PreviewImagePayload(image: uiImg)
+            } label: {
+                Image(uiImage: uiImg)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: 96, height: 96)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(theme.border, lineWidth: 0.7))
+            }
+            .buttonStyle(.plain)
+        } else if let urlStr = item.remoteURL, let url = URL(string: urlStr) {
+            AsyncImage(url: url) { phase in
+                switch phase {
+                case .success(let image):
+                    image
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: 96, height: 96)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                default:
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(theme.surfaceElevated)
+                        .frame(width: 96, height: 96)
+                        .overlay(Image(systemName: "photo").foregroundColor(theme.textTertiary))
+                }
+            }
+        }
+    }
+
+    // MARK: - Composer Bar + Inside Staged Image Thumbnails + Real Telemetry
 
     private var composerSection: some View {
         VStack(spacing: 6) {
-            if !store.stagedImagePaths.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(store.stagedImagePaths, id: \.self) { path in
-                            HStack(spacing: 5) {
-                                Image(systemName: "photo")
-                                    .font(.system(size: 11))
-                                Text((path as NSString).lastPathComponent)
-                                    .font(.system(size: 11.5))
-                                    .lineLimit(1)
-                                Button {
-                                    store.stagedImagePaths.removeAll(where: { $0 == path })
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .font(.system(size: 12))
-                                }
-                                .buttonStyle(.plain)
-                            }
-                            .foregroundColor(theme.textPrimary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Capsule().fill(theme.surfaceElevated))
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                }
-            }
+            VStack(alignment: .leading, spacing: 8) {
+                // Staged image thumbnails INSIDE composer top (matches Screenshot 4)
+                if !store.stagedImages.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 12) {
+                            ForEach(store.stagedImages) { item in
+                                ZStack(alignment: .topTrailing) {
+                                    Button {
+                                        previewImage = PreviewImagePayload(image: item.image)
+                                    } label: {
+                                        Image(uiImage: item.image)
+                                            .resizable()
+                                            .aspectRatio(contentMode: .fill)
+                                            .frame(width: 64, height: 64)
+                                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                    .stroke(theme.border, lineWidth: 0.7)
+                                            )
+                                            .overlay(
+                                                Group {
+                                                    if item.isUploading {
+                                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                            .fill(Color.black.opacity(0.45))
+                                                            .overlay(
+                                                                ProgressView()
+                                                                    .progressViewStyle(CircularProgressViewStyle(tint: .white))
+                                                                    .scaleEffect(0.8)
+                                                            )
+                                                    }
+                                                }
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
 
-            VStack(spacing: 8) {
+                                    Button {
+                                        store.removeStagedImage(item)
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.system(size: 10, weight: .bold))
+                                            .foregroundColor(.white)
+                                            .frame(width: 22, height: 22)
+                                            .background(Circle().fill(Color.black.opacity(0.72)))
+                                            .overlay(Circle().stroke(Color.white.opacity(0.2), lineWidth: 0.6))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .offset(x: 7, y: -7)
+                                }
+                                .padding(.top, 8)
+                                .padding(.trailing, 4)
+                            }
+                        }
+                        .padding(.horizontal, 2)
+                    }
+                }
+
                 AutoGrowingTextView(
                     text: $store.composerText,
                     calculatedHeight: $inputHeight,
@@ -541,7 +586,7 @@ struct ChatScreenView: View {
                 .padding(.horizontal, 4)
 
                 HStack(spacing: 12) {
-                    // Plus / Close button (Screenshot 6)
+                    // Plus / Close button
                     Button {
                         hideKeyboard()
                         withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
@@ -557,7 +602,7 @@ struct ChatScreenView: View {
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("composer_plus_button")
 
-                    // Shield permission button (Screenshot 7)
+                    // Shield approval mode button
                     Button {
                         hideKeyboard()
                         withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
@@ -572,24 +617,30 @@ struct ChatScreenView: View {
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("composer_shield_button")
 
-                    Spacer()
+                    Spacer(minLength: 4)
 
-                    // Model picker trigger (Screenshot 4)
+                    // Model + colored reasoning effort trigger -> opens Stage 1 ModelSettingsPopover
                     Button {
                         hideKeyboard()
                         withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                            store.activeOverlay = (store.activeOverlay == .modelPicker) ? .none : .modelPicker
+                            store.activeOverlay = isModelOverlayOpen ? .none : .modelSettings
                         }
                         if store.modelProviders.isEmpty {
                             Task { await store.refreshModels() }
                         }
                     } label: {
-                        HStack(spacing: 4) {
+                        HStack(spacing: 5) {
                             Text(store.currentModelShortName)
                                 .font(.system(size: 13.5, weight: .medium))
                                 .foregroundColor(theme.textSecondary)
                                 .lineLimit(1)
-                            Image(systemName: store.activeOverlay == .modelPicker ? "chevron.up" : "chevron.down")
+                            if store.currentModelSupportsReasoning && store.supportedEffortsForCurrentModel.count > 1 && !store.currentModel.isEmpty {
+                                Text(store.reasoningEffort.displayName)
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundColor(store.reasoningEffort.accentColor)
+                                    .fixedSize()
+                            }
+                            Image(systemName: isModelOverlayOpen ? "chevron.up" : "chevron.down")
                                 .font(.system(size: 10, weight: .semibold))
                                 .foregroundColor(theme.textTertiary)
                         }
@@ -598,7 +649,8 @@ struct ChatScreenView: View {
                     .accessibilityIdentifier("composer_model_button")
 
                     // Send / Stop circular button
-                    let canSend = !store.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !store.stagedImagePaths.isEmpty
+                    let hasText = !store.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    let canSend = (hasText || store.hasReadyStagedImages) && !store.isUploadingAnyImage
                     Button {
                         if store.isStreaming && !canSend {
                             Task { await store.stopStreaming() }
@@ -610,7 +662,7 @@ struct ChatScreenView: View {
                             Circle()
                                 .fill(store.isStreaming && !canSend ? theme.dangerRed : (canSend ? theme.accent : theme.accent.opacity(0.32)))
                                 .frame(width: 36, height: 36)
-                            if store.isUploadingAttachment {
+                            if store.isUploadingAnyImage {
                                 ProgressView()
                                     .progressViewStyle(CircularProgressViewStyle(tint: .white))
                                     .scaleEffect(0.7)
@@ -631,7 +683,7 @@ struct ChatScreenView: View {
                 }
             }
             .padding(.horizontal, 14)
-            .padding(.top, 10)
+            .padding(.top, store.stagedImages.isEmpty ? 10 : 6)
             .padding(.bottom, 10)
             .background(
                 RoundedRectangle(cornerRadius: 22, style: .continuous)
@@ -643,8 +695,8 @@ struct ChatScreenView: View {
             )
             .padding(.horizontal, 12)
 
-            // Micro telemetry bar (Screenshot 1 bottom line!)
-            if !isEmptyHome {
+            // Micro telemetry bar — ONLY render real backend-reported metrics (zero fake 0%)
+            if !isEmptyHome && store.usage.hasAnyMetric {
                 telemetryBar
                     .padding(.horizontal, 18)
                     .padding(.bottom, 4)
@@ -657,43 +709,53 @@ struct ChatScreenView: View {
     }
 
     private var telemetryBar: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 4) {
-                Image(systemName: "gauge")
-                    .font(.system(size: 10))
-                let tpsPart = store.usage.avgTPS.map { " · \(Int($0.rounded())) tok/s" } ?? ""
-                Text("\(max(1, store.usage.turns)) 轮 · \(store.usage.calls) 步\(tpsPart)")
-                    .font(.system(size: 10.5))
-                    .lineLimit(1)
-            }
+        let leftParts: [String] = {
+            var parts: [String] = []
+            if store.usage.turns > 0 { parts.append("\(store.usage.turns) 轮") }
+            if let calls = store.usage.calls, calls > 0 { parts.append("\(calls) 步") }
+            if let tps = store.usage.avgTPS, tps > 0 { parts.append("\(Int(tps.rounded())) tok/s") }
+            return parts
+        }()
 
-            Spacer(minLength: 4)
-
-            if store.usage.totalTokens > 0 {
-                HStack(spacing: 3) {
-                    Image(systemName: "cylinder")
-                        .font(.system(size: 9.5))
-                    let cachePart = store.usage.cacheHitPct.map { " · 缓存命中 \($0)%" } ?? ""
-                    Text("\(SessionUsage.formatTokenCount(store.usage.totalTokens)) tok\(cachePart)")
+        return HStack(spacing: 10) {
+            if !leftParts.isEmpty {
+                HStack(spacing: 4) {
+                    Image(systemName: "gauge")
+                        .font(.system(size: 10))
+                    Text(leftParts.joined(separator: " · "))
                         .font(.system(size: 10.5))
                         .lineLimit(1)
                 }
             }
 
-            // Context ring
-            let pct = min(100, max(0, store.usage.contextPercent))
-            HStack(spacing: 4) {
-                ZStack {
-                    Circle()
-                        .stroke(theme.textTertiary.opacity(0.3), lineWidth: 1.8)
-                    Circle()
-                        .trim(from: 0, to: CGFloat(pct) / 100.0)
-                        .stroke(pct > 80 ? theme.warningAmber : theme.textSecondary, style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
+            Spacer(minLength: 4)
+
+            if let total = store.usage.totalTokens, total > 0 {
+                HStack(spacing: 3) {
+                    Image(systemName: "cylinder")
+                        .font(.system(size: 9.5))
+                    let cachePart = store.usage.cacheHitPct.map { " · 缓存命中 \($0)%" } ?? ""
+                    Text("\(SessionUsage.formatTokenCount(total)) tok\(cachePart)")
+                        .font(.system(size: 10.5))
+                        .lineLimit(1)
                 }
-                .frame(width: 11, height: 11)
-                Text("\(pct)%")
-                    .font(.system(size: 10.5, design: .monospaced))
+            }
+
+            if let rawPct = store.usage.contextPercent {
+                let pct = min(100, max(0, rawPct))
+                HStack(spacing: 4) {
+                    ZStack {
+                        Circle()
+                            .stroke(theme.textTertiary.opacity(0.3), lineWidth: 1.8)
+                        Circle()
+                            .trim(from: 0, to: CGFloat(pct) / 100.0)
+                            .stroke(pct > 80 ? theme.warningAmber : theme.textSecondary, style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
+                    }
+                    .frame(width: 11, height: 11)
+                    Text("\(pct)%")
+                        .font(.system(size: 10.5, design: .monospaced))
+                }
             }
         }
         .foregroundColor(theme.textTertiary)
@@ -703,20 +765,38 @@ struct ChatScreenView: View {
 
     @ViewBuilder
     private var overlayPopovers: some View {
-        let aboveComposerOffset: CGFloat = isEmptyHome ? 108 : 132
-        let aboveToolbarOffset: CGFloat = isEmptyHome ? 62 : 84
+        let imgExtra: CGFloat = store.stagedImages.isEmpty ? 0 : 78
+        let hasTelemetry = !isEmptyHome && store.usage.hasAnyMetric
+        let aboveComposerOffset: CGFloat = (hasTelemetry ? 124 : 106) + imgExtra + max(0, inputHeight - 34)
+        let aboveToolbarOffset: CGFloat = hasTelemetry ? 82 : 62
         Group {
             switch store.activeOverlay {
             case .none:
                 EmptyView()
+            case .modelSettings:
+                HStack {
+                    Spacer()
+                    ModelSettingsPopover(theme: theme) {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                            store.activeOverlay = .modelPicker
+                        }
+                    }
+                    .padding(.trailing, 12)
+                }
+                .padding(.bottom, aboveComposerOffset)
+                .transition(.scale(scale: 0.94, anchor: .bottomTrailing).combined(with: .opacity))
             case .modelPicker:
                 HStack {
                     Spacer()
-                    ModelPickerPopover(theme: theme)
-                        .padding(.trailing, 12)
+                    ModelPickerPopover(theme: theme) {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                            store.activeOverlay = .modelSettings
+                        }
+                    }
+                    .padding(.trailing, 12)
                 }
                 .padding(.bottom, aboveComposerOffset)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .transition(.scale(scale: 0.95, anchor: .bottomTrailing).combined(with: .opacity))
             case .actions:
                 ActionsPopover(
                     theme: theme,
@@ -751,7 +831,7 @@ struct ChatScreenView: View {
                     Spacer()
                 }
                 .padding(.bottom, aboveComposerOffset)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .transition(.scale(scale: 0.94, anchor: .bottomLeading).combined(with: .opacity))
             }
         }
     }

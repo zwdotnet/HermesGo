@@ -19,6 +19,12 @@ enum HermesHTTPError: LocalizedError {
     }
 }
 
+struct UIPreferencesModelConfig {
+    let visibleModelKeys: Set<String>?
+    let knownModelKeys: Set<String>?
+    let modelEffortPresets: [String: String]
+}
+
 final class HermesHTTPClient {
     let session: URLSession
     private(set) var baseURL: URL?
@@ -52,13 +58,13 @@ final class HermesHTTPClient {
 
     // MARK: - Core Request Builder
 
-    private func makeURL(path: String, queryItems: [URLQueryItem] = []) throws -> URL {
+    private func makeURL(path: String, queryItems: [URLQueryItem] = [], includeProfile: Bool = true) throws -> URL {
         guard let base = baseURL else { throw HermesHTTPError.invalidURL }
         var components = URLComponents(url: base, resolvingAgainstBaseURL: false)
         let basePath = components?.path ?? ""
         components?.path = basePath + (path.hasPrefix("/") ? path : "/" + path)
         var allItems = queryItems
-        if !profileName.isEmpty && !allItems.contains(where: { $0.name == "profile" }) {
+        if includeProfile && !profileName.isEmpty && !allItems.contains(where: { $0.name == "profile" }) {
             allItems.append(URLQueryItem(name: "profile", value: profileName))
         }
         if !allItems.isEmpty {
@@ -73,9 +79,10 @@ final class HermesHTTPClient {
         method: String = "GET",
         queryItems: [URLQueryItem] = [],
         jsonBody: [String: Any]? = nil,
-        timeout: TimeInterval = 20
+        timeout: TimeInterval = 20,
+        includeProfile: Bool = true
     ) throws -> URLRequest {
-        let url = try makeURL(path: path, queryItems: queryItems)
+        let url = try makeURL(path: path, queryItems: queryItems, includeProfile: includeProfile)
         var req = URLRequest(url: url, timeoutInterval: timeout)
         req.httpMethod = method
         req.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -127,11 +134,11 @@ final class HermesHTTPClient {
 
     // MARK: - Health & Auth
 
-    func checkHealth(overrideBaseURL: URL? = nil) async throws -> (HealthResponse, Int) {
+    func checkHealth(overrideBaseURL: URL? = nil, timeout: TimeInterval = 5) async throws -> (HealthResponse, Int) {
         let targetBase = overrideBaseURL ?? baseURL
         guard let base = targetBase else { throw HermesHTTPError.invalidURL }
         let url = base.appendingPathComponent("api/health")
-        var req = URLRequest(url: url, timeoutInterval: 8)
+        var req = URLRequest(url: url, timeoutInterval: timeout)
         req.httpMethod = "GET"
         let start = CFAbsoluteTimeGetCurrent()
         let (data, _) = try await perform(req)
@@ -145,7 +152,7 @@ final class HermesHTTPClient {
     }
 
     func fetchAuthProviders() async throws -> [AuthProviderItem] {
-        let req = try makeRequest(path: "/api/auth/providers", timeout: 10)
+        let req = try makeRequest(path: "/api/auth/providers", timeout: 10, includeProfile: false)
         let (data, _) = try await perform(req)
         let decoded = try JSONDecoder().decode(AuthProvidersResponse.self, from: data)
         return decoded.providers
@@ -162,27 +169,114 @@ final class HermesHTTPClient {
                 "password": password,
                 "next": "/"
             ],
-            timeout: 15
+            timeout: 15,
+            includeProfile: false
         )
         _ = try await perform(req)
     }
 
     func checkMe() async throws -> AuthMeResponse {
-        let req = try makeRequest(path: "/api/auth/me", timeout: 10)
+        let req = try makeRequest(path: "/api/auth/me", timeout: 10, includeProfile: false)
         let (data, _) = try await perform(req)
         return try JSONDecoder().decode(AuthMeResponse.self, from: data)
     }
 
     func mintWSTicket() async throws -> String {
-        let req = try makeRequest(path: "/api/auth/ws-ticket", method: "POST", timeout: 10)
+        let req = try makeRequest(path: "/api/auth/ws-ticket", method: "POST", timeout: 10, includeProfile: false)
         let (data, _) = try await perform(req)
         let decoded = try JSONDecoder().decode(WSTicketResponse.self, from: data)
         return decoded.ticket
     }
 
+    // MARK: - Workspaces
+
+    func fetchWorkspaces() async throws -> (options: [WorkspaceOption], defaultCwd: String) {
+        let req = try makeRequest(path: "/api/chat/workspaces", timeout: 10)
+        let (data, _) = try await perform(req)
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return ([], "")
+        }
+        let defaultCwd = (root["default_cwd"] as? String) ?? (root["home"] as? String) ?? ""
+        var seen = Set<String>()
+        var options: [WorkspaceOption] = []
+
+        if !defaultCwd.isEmpty {
+            let name = (defaultCwd as NSString).lastPathComponent
+            options.append(WorkspaceOption(path: defaultCwd, name: name.isEmpty ? "默认目录" : "\(name) (默认)", isDefault: true))
+            seen.insert(defaultCwd)
+        }
+
+        if let projects = root["projects"] as? [[String: Any]] {
+            for p in projects {
+                if (p["archived"] as? Bool) == true { continue }
+                let path = (p["primary_path"] as? String) ?? ""
+                guard !path.isEmpty, !seen.contains(path) else { continue }
+                let name = (p["name"] as? String) ?? (path as NSString).lastPathComponent
+                options.append(WorkspaceOption(path: path, name: name, isDefault: false))
+                seen.insert(path)
+            }
+        }
+
+        if let repos = root["repos"] as? [[String: Any]] {
+            for r in repos {
+                let path = (r["root"] as? String) ?? ""
+                guard !path.isEmpty, !seen.contains(path) else { continue }
+                let name = (r["label"] as? String) ?? (path as NSString).lastPathComponent
+                options.append(WorkspaceOption(path: path, name: name, isDefault: false))
+                seen.insert(path)
+            }
+        }
+
+        return (options, defaultCwd)
+    }
+
+    // MARK: - UI Preferences (Web/Desktop enabled models & effort presets)
+
+    func fetchUIPreferences() async throws -> UIPreferencesModelConfig {
+        let req = try makeRequest(path: "/api/ui-preferences", timeout: 10, includeProfile: false)
+        let (data, _) = try await perform(req)
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return UIPreferencesModelConfig(visibleModelKeys: nil, knownModelKeys: nil, modelEffortPresets: [:])
+        }
+        let values = (root["values"] as? [String: Any]) ?? root
+
+        func decodeStringArray(_ raw: Any?) -> Set<String>? {
+            if let arr = raw as? [String] { return Set(arr) }
+            if let str = raw as? String, let d = str.data(using: .utf8),
+               let arr = try? JSONSerialization.jsonObject(with: d) as? [String] {
+                return Set(arr)
+            }
+            return nil
+        }
+
+        let visible = decodeStringArray(values["hermes.desktop.visible-models"])
+        let known = decodeStringArray(values["hermes.desktop.known-models"])
+
+        var presets: [String: String] = [:]
+        if let rawPresets = values["hermes.desktop.model-presets"] {
+            let dict: [String: Any]?
+            if let d = rawPresets as? [String: Any] {
+                dict = d
+            } else if let s = rawPresets as? String, let data = s.data(using: .utf8) {
+                dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            } else {
+                dict = nil
+            }
+            if let dict = dict {
+                for (key, val) in dict {
+                    if let obj = val as? [String: Any], let effort = obj["effort"] as? String {
+                        presets[key] = effort
+                    }
+                }
+            }
+        }
+
+        return UIPreferencesModelConfig(visibleModelKeys: visible, knownModelKeys: known, modelEffortPresets: presets)
+    }
+
     // MARK: - Sessions
 
-    func fetchSessions(archived: String = "exclude", limit: Int = 80, offset: Int = 0) async throws -> [SessionSummary] {
+    func fetchSessions(archived: String = "exclude", limit: Int = 100, offset: Int = 0) async throws -> [SessionSummary] {
         let req = try makeRequest(
             path: "/api/sessions",
             queryItems: [
@@ -197,22 +291,23 @@ final class HermesHTTPClient {
         return decoded.sessions
     }
 
-    func fetchSessionMessages(sessionId: String, limit: Int = 300) async throws -> [ChatMessage] {
+    func fetchSessionMessages(sessionId: String, limit: Int = 150) async throws -> [ChatMessage] {
         let encodedId = sessionId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionId
         let req = try makeRequest(
             path: "/api/sessions/\(encodedId)/messages",
             queryItems: [
                 URLQueryItem(name: "limit", value: "\(limit)"),
                 URLQueryItem(name: "order", value: "latest"),
-                URLQueryItem(name: "inline_images", value: "false")
-            ]
+                URLQueryItem(name: "inline_images", value: "true")
+            ],
+            timeout: 30
         )
         let (data, _) = try await perform(req)
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let rawMessages = root["messages"] as? [[String: Any]] else {
             return []
         }
-        return Self.parseTranscriptRows(rawMessages)
+        return Self.parseTranscriptRows(rawMessages, baseURL: baseURL)
     }
 
     func renameSession(sessionId: String, title: String) async throws {
@@ -232,6 +327,12 @@ final class HermesHTTPClient {
     }
 
     // MARK: - Models
+
+    func fetchModelInfo() async throws -> ModelInfoResponse {
+        let req = try makeRequest(path: "/api/model/info", timeout: 12)
+        let (data, _) = try await perform(req)
+        return try JSONDecoder().decode(ModelInfoResponse.self, from: data)
+    }
 
     func fetchModelOptions(refresh: Bool = false) async throws -> ModelOptionsResponse {
         let req = try makeRequest(
@@ -278,38 +379,65 @@ final class HermesHTTPClient {
         return path
     }
 
-    // MARK: - Cron Jobs
+    // MARK: - Cron Jobs (GET /api/cron/jobs returns a top-level JSON array)
 
     func fetchCronJobs() async throws -> [CronJobItem] {
-        let req = try makeRequest(path: "/api/cron/jobs")
+        let req = try makeRequest(path: "/api/cron/jobs", includeProfile: false)
         let (data, _) = try await perform(req)
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return []
+        let parsed = try JSONSerialization.jsonObject(with: data)
+        let arr: [[String: Any]]
+        if let list = parsed as? [[String: Any]] {
+            arr = list
+        } else if let dict = parsed as? [String: Any], let list = dict["jobs"] as? [[String: Any]] {
+            arr = list
+        } else {
+            arr = []
         }
-        let arr = (root["jobs"] as? [[String: Any]]) ?? []
+
         return arr.compactMap { dict -> CronJobItem? in
-            guard let id = dict["id"] as? String else { return nil }
+            let id = (dict["id"] as? String) ?? (dict["job_id"] as? String)
+            guard let id = id, !id.isEmpty else { return nil }
             let name = (dict["name"] as? String) ?? (dict["title"] as? String) ?? id
-            let schedule = (dict["schedule_display"] as? String)
-                ?? (dict["schedule"] as? String)
-                ?? (dict["cron"] as? String)
-                ?? "定时任务"
+            let schedule: String = {
+                if let disp = dict["schedule_display"] as? String, !disp.isEmpty { return disp }
+                if let s = dict["schedule"] as? String, !s.isEmpty { return s }
+                if let schedDict = dict["schedule"] as? [String: Any] {
+                    if let d = schedDict["display"] as? String, !d.isEmpty { return d }
+                    if let e = schedDict["expr"] as? String, !e.isEmpty { return e }
+                }
+                if let c = dict["cron"] as? String, !c.isEmpty { return c }
+                return "定时任务"
+            }()
             let prompt = (dict["prompt"] as? String) ?? ""
-            let paused = (dict["paused"] as? Bool) ?? false
+            let script = dict["script"] as? String
+            let state = (dict["state"] as? String) ?? "scheduled"
+            let pausedAt = dict["paused_at"]
+            let paused = (dict["paused"] as? Bool)
+                ?? (state.lowercased() == "paused")
+                || (pausedAt != nil && !(pausedAt is NSNull))
             let enabled = (dict["enabled"] as? Bool) ?? !paused
-            let lastRun = dict["last_run_at"] as? Double
-            let nextRun = dict["next_run_at"] as? Double
             let lastStatus = dict["last_status"] as? String
+            let nextRunText = Self.formatTimestampField(dict["next_run_at"])
+            let lastRunText = Self.formatTimestampField(dict["last_run_at"])
+            var repeatInfo: String? = nil
+            if let rep = dict["repeat"] as? [String: Any], let times = rep["times"] as? Int {
+                let completed = (rep["completed"] as? Int) ?? 0
+                repeatInfo = "\(completed)/\(times) 次"
+            }
+
             return CronJobItem(
                 id: id,
                 name: name,
                 schedule: schedule,
                 prompt: prompt,
+                script: (script?.isEmpty == false) ? script : nil,
                 enabled: enabled,
                 paused: paused,
-                lastRunAt: lastRun,
-                nextRunAt: nextRun,
-                lastStatus: lastStatus
+                state: state,
+                nextRunText: nextRunText,
+                lastRunText: lastRunText,
+                lastStatus: lastStatus,
+                repeatInfo: repeatInfo
             )
         }
     }
@@ -327,13 +455,36 @@ final class HermesHTTPClient {
         _ = try await perform(req)
     }
 
-    // MARK: - Transcript Parser (Matches Hermes Stored Messages)
+    private static func formatTimestampField(_ raw: Any?) -> String? {
+        guard let raw = raw, !(raw is NSNull) else { return nil }
+        let date: Date?
+        if let num = raw as? Double {
+            date = Date(timeIntervalSince1970: num)
+        } else if let str = raw as? String, !str.isEmpty {
+            let iso1 = ISO8601DateFormatter()
+            iso1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            let iso2 = ISO8601DateFormatter()
+            iso2.formatOptions = [.withInternetDateTime]
+            date = iso1.date(from: str) ?? iso2.date(from: str)
+        } else {
+            date = nil
+        }
+        guard let date = date else { return raw as? String }
+        let fmt = DateFormatter()
+        fmt.dateFormat = "MM-dd HH:mm"
+        return fmt.string(from: date)
+    }
 
-    static func parseTranscriptRows(_ rows: [[String: Any]]) -> [ChatMessage] {
+    // MARK: - Transcript Parser (Honors display_kind=hidden, display_content, inline images)
+
+    static func parseTranscriptRows(_ rows: [[String: Any]], baseURL: URL?) -> [ChatMessage] {
         var result: [ChatMessage] = []
         var toolIndexById: [String: (msgIdx: Int, toolIdx: Int)] = [:]
 
         for (idx, row) in rows.enumerated() {
+            if let displayKind = row["display_kind"] as? String, displayKind == "hidden" {
+                continue
+            }
             let roleStr = (row["role"] as? String ?? "").lowercased()
             let rowId: String
             if let idNum = row["id"] as? Int {
@@ -353,7 +504,8 @@ final class HermesHTTPClient {
                 timestamp = Date()
             }
 
-            let contentText = extractContentText(row["content"])
+            let effectiveContent = row["display_content"] ?? row["content"]
+            let (contentText, extractedImages) = extractContentAndImages(effectiveContent, rowId: rowId, baseURL: baseURL)
             let reasoningText = (row["reasoning"] as? String) ?? (row["thinking"] as? String) ?? ""
 
             if roleStr == "tool" {
@@ -370,12 +522,15 @@ final class HermesHTTPClient {
             }
 
             if roleStr == "user" {
-                if contentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+                if contentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && extractedImages.isEmpty {
+                    continue
+                }
                 result.append(ChatMessage(
                     id: rowId,
                     role: .user,
                     text: contentText,
-                    timestamp: timestamp
+                    timestamp: timestamp,
+                    images: extractedImages
                 ))
                 continue
             }
@@ -397,11 +552,10 @@ final class HermesHTTPClient {
                     } else {
                         argsStr = ""
                     }
-                    let summary = compactArgsSummary(argsStr)
                     tools.append(ToolCallItem(
                         id: callId,
                         name: name,
-                        argsSummary: summary,
+                        argsSummary: compactArgsSummary(argsStr),
                         rawArgs: argsStr,
                         status: .completed,
                         durationSeconds: nil,
@@ -414,8 +568,8 @@ final class HermesHTTPClient {
                 }
             }
 
-            // Merge consecutive assistant tool-only turns cleanly into the same bubble if previous was assistant with tools
-            if let last = result.last, last.role == .assistant && last.text.isEmpty && !last.toolCalls.isEmpty && (!tools.isEmpty || !contentText.isEmpty) {
+            // Merge consecutive assistant tool-only turns into one unified bubble
+            if let last = result.last, last.role == .assistant && last.text.isEmpty && !last.toolCalls.isEmpty && (!tools.isEmpty || !contentText.isEmpty || !reasoningText.isEmpty) {
                 let msgIdx = result.count - 1
                 if !reasoningText.isEmpty {
                     result[msgIdx].reasoning += (result[msgIdx].reasoning.isEmpty ? "" : "\n\n") + reasoningText
@@ -428,19 +582,23 @@ final class HermesHTTPClient {
                 if !contentText.isEmpty {
                     result[msgIdx].text = contentText
                 }
+                if !extractedImages.isEmpty {
+                    result[msgIdx].images.append(contentsOf: extractedImages)
+                }
             } else {
                 let msgIdx = result.count
                 for (tIdx, tool) in tools.enumerated() {
                     toolIndexById[tool.id] = (msgIdx, tIdx)
                 }
-                if contentText.isEmpty && tools.isEmpty && reasoningText.isEmpty { continue }
+                if contentText.isEmpty && tools.isEmpty && reasoningText.isEmpty && extractedImages.isEmpty { continue }
                 result.append(ChatMessage(
                     id: rowId,
                     role: .assistant,
                     text: contentText,
                     reasoning: reasoningText,
                     toolCalls: tools,
-                    timestamp: timestamp
+                    timestamp: timestamp,
+                    images: extractedImages
                 ))
             }
         }
@@ -448,20 +606,33 @@ final class HermesHTTPClient {
         return result
     }
 
-    static func extractContentText(_ raw: Any?) -> String {
-        if let str = raw as? String { return str }
+    static func extractContentAndImages(_ raw: Any?, rowId: String, baseURL: URL?) -> (String, [ChatImageItem]) {
+        if let str = raw as? String { return (str, []) }
         if let parts = raw as? [[String: Any]] {
             var chunks: [String] = []
-            for part in parts {
+            var images: [ChatImageItem] = []
+            for (pIdx, part) in parts.enumerated() {
                 if let text = part["text"] as? String {
                     chunks.append(text)
-                } else if (part["type"] as? String) == "image_url" {
-                    chunks.append("[图片]")
+                } else if (part["type"] as? String) == "image_url",
+                          let imgObj = part["image_url"] as? [String: Any],
+                          let urlStr = imgObj["url"] as? String, !urlStr.isEmpty {
+                    if urlStr.hasPrefix("data:image"),
+                       let commaIdx = urlStr.firstIndex(of: ",") {
+                        let b64 = String(urlStr[urlStr.index(after: commaIdx)...])
+                        if let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) {
+                            images.append(ChatImageItem(id: "\(rowId)-img-\(pIdx)", imageData: data))
+                        }
+                    } else if urlStr.hasPrefix("http://") || urlStr.hasPrefix("https://") {
+                        images.append(ChatImageItem(id: "\(rowId)-img-\(pIdx)", remoteURL: urlStr))
+                    } else if urlStr.hasPrefix("/"), let base = baseURL {
+                        images.append(ChatImageItem(id: "\(rowId)-img-\(pIdx)", remoteURL: base.absoluteString + urlStr))
+                    }
                 }
             }
-            return chunks.joined(separator: "\n")
+            return (chunks.joined(separator: "\n"), images)
         }
-        return ""
+        return ("", [])
     }
 
     static func compactArgsSummary(_ raw: String) -> String {
@@ -469,7 +640,7 @@ final class HermesHTTPClient {
         guard !trimmed.isEmpty else { return "" }
         if let data = trimmed.data(using: .utf8),
            let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            let preferredKeys = ["command", "path", "file_path", "query", "url", "pattern", "message"]
+            let preferredKeys = ["command", "description", "path", "file_path", "question", "query", "url", "pattern", "message", "code"]
             for key in preferredKeys {
                 if let val = dict[key] as? String, !val.isEmpty {
                     let oneLine = val.replacingOccurrences(of: "\n", with: " ")

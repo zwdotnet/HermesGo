@@ -1,9 +1,11 @@
 import Foundation
+import Network
 import SwiftUI
 import UIKit
 
 enum ComposerOverlay: Equatable {
     case none
+    case modelSettings
     case modelPicker
     case actions
     case permissions
@@ -12,11 +14,6 @@ enum ComposerOverlay: Equatable {
 enum SidebarTab: String, CaseIterable {
     case active = "工作区"
     case archived = "已归档"
-}
-
-enum HomeMode: String, CaseIterable {
-    case work = "工作"
-    case chat = "对话"
 }
 
 @MainActor
@@ -29,12 +26,16 @@ final class AppStore: ObservableObject {
         static let keepScreenAwake = "hermesgo.keepScreenAwake.v1"
         static let enterToSend = "hermesgo.enterToSend.v1"
         static let pinnedIds = "hermesgo.pinnedIds.v1"
-        static let approvalMode = "hermesgo.approvalMode.v1"
+        static let approvalMode = "hermesgo.approvalMode.v2"
+        static let reasoningEffort = "hermesgo.reasoningEffort.v1"
+        static let showAllModels = "hermesgo.showAllModels.v1"
     }
 
     // MARK: - Services
     let http = HermesHTTPClient()
     let ws = HermesWebSocketClient()
+    private var pathMonitor: NWPathMonitor?
+    private var lastNetworkSignature: String = ""
 
     // MARK: - Mode
     let isDemoMode: Bool
@@ -51,23 +52,26 @@ final class AppStore: ObservableObject {
     // MARK: - Navigation & Overlays
     @Published var isDrawerOpen: Bool = false
     @Published var sidebarTab: SidebarTab = .active
-    @Published var homeMode: HomeMode = .work
     @Published var isSettingsPresented: Bool = false
     @Published var isServerSetupPresented: Bool = false
     @Published var isCronSheetPresented: Bool = false
     @Published var activeOverlay: ComposerOverlay = .none
     @Published var toastMessage: String?
 
-    // MARK: - Sessions
+    // MARK: - Sessions & Workspaces
     @Published var sessions: [SessionSummary] = []
     @Published var archivedSessions: [SessionSummary] = []
-    @Published var selectedSessionId: String? // stored id
-    @Published var activeRuntimeSessionId: String? // runtime ws session id
+    @Published var workspaces: [WorkspaceOption] = []
+    @Published var defaultWorkspaceCwd: String = ""
+    @Published var selectedSessionId: String?
+    @Published var activeRuntimeSessionId: String?
+    @Published var activeExecutionGeneration: Int = 0
     @Published var isLoadingSessions: Bool = false
     @Published var isLoadingMessages: Bool = false
     @Published var sessionSearchText: String = ""
     @Published var pinnedSessionIds: Set<String> = []
-    @Published var expandedWorkspaces: Set<String> = ["默认工作区"]
+    @Published var expandedWorkspaces: Set<String> = []
+    @Published var fullyExpandedWorkspaceFolders: Set<String> = []
 
     // MARK: - Chat State
     @Published var messages: [ChatMessage] = []
@@ -77,16 +81,23 @@ final class AppStore: ObservableObject {
     @Published var usage: SessionUsage = SessionUsage()
     @Published var pendingApprovals: [PendingApprovalRequest] = []
     @Published var pendingClarifies: [PendingClarifyRequest] = []
-    @Published var isUploadingAttachment: Bool = false
-    @Published var stagedImagePaths: [String] = []
+    @Published var stagedImages: [StagedImageAttachment] = []
     @Published var selectedWorkspaceCwd: String = ""
 
-    // MARK: - Models
+    // MARK: - Models & Reasoning Effort
     @Published var modelProviders: [ModelProviderGroup] = []
+    @Published var visibleModelKeys: Set<String>? = nil
+    @Published var modelEffortPresets: [String: String] = [:]
     @Published var currentModel: String = ""
     @Published var currentProvider: String = ""
     @Published var isLoadingModels: Bool = false
     @Published var modelSearchText: String = ""
+    @Published var showAllModels: Bool = false {
+        didSet { UserDefaults.standard.set(showAllModels, forKey: Keys.showAllModels) }
+    }
+    @Published var reasoningEffort: ReasoningEffortLevel = .medium {
+        didSet { UserDefaults.standard.set(reasoningEffort.rawValue, forKey: Keys.reasoningEffort) }
+    }
 
     // MARK: - Cron
     @Published var cronJobs: [CronJobItem] = []
@@ -109,7 +120,10 @@ final class AppStore: ObservableObject {
         didSet { UserDefaults.standard.set(approvalMode.rawValue, forKey: Keys.approvalMode) }
     }
 
-    // Internal timers
+    // MARK: - Internal Connection Control
+    private var shouldAutoReconnect: Bool = false
+    private var isConnectInFlight: Bool = false
+    private var isInBackground: Bool = false
     private var reconnectTask: Task<Void, Never>?
     private var reconnectAttempt: Int = 0
     private var toastTask: Task<Void, Never>?
@@ -126,10 +140,116 @@ final class AppStore: ObservableObject {
 
     var currentModelShortName: String {
         if currentModel.isEmpty { return "选择模型" }
-        if let slash = currentModel.lastIndex(of: "/") {
-            return String(currentModel[currentModel.index(after: slash)...])
+        return Self.shortModelName(currentModel)
+    }
+
+    var currentWorkspaceDisplayName: String {
+        if let match = workspaces.first(where: { $0.path == selectedWorkspaceCwd }) {
+            return match.name.replacingOccurrences(of: " (默认)", with: "")
         }
-        return currentModel
+        if !selectedWorkspaceCwd.isEmpty {
+            let last = (selectedWorkspaceCwd as NSString).lastPathComponent
+            return last.isEmpty ? selectedWorkspaceCwd : last
+        }
+        if !defaultWorkspaceCwd.isEmpty {
+            let last = (defaultWorkspaceCwd as NSString).lastPathComponent
+            return last.isEmpty ? "默认工作区" : last
+        }
+        return "默认工作区"
+    }
+
+    var isUploadingAnyImage: Bool {
+        stagedImages.contains(where: { $0.isUploading })
+    }
+
+    var hasReadyStagedImages: Bool {
+        stagedImages.contains(where: { $0.serverPath != nil && !$0.isUploading })
+    }
+
+    static func shortModelName(_ model: String) -> String {
+        if let slash = model.lastIndex(of: "/") {
+            return String(model[model.index(after: slash)...])
+        }
+        return model
+    }
+
+    func isModelSelected(provider: String, model: String) -> Bool {
+        guard currentModel == model else { return false }
+        if currentProvider.isEmpty { return true }
+        return currentProvider == provider
+    }
+
+    var currentModelCapabilities: ModelCapabilities? {
+        if let group = modelProviders.first(where: { $0.slug == currentProvider }) {
+            return group.capabilities?[currentModel]
+        }
+        return nil
+    }
+
+    var currentModelSupportsReasoning: Bool {
+        if let cap = currentModelCapabilities, let r = cap.reasoning {
+            return r
+        }
+        return true
+    }
+
+    var supportedEffortsForCurrentModel: [ReasoningEffortLevel] {
+        let cap = currentModelCapabilities
+        if let declared = cap?.reasoningEfforts, !declared.isEmpty {
+            let parsed = declared.compactMap { ReasoningEffortLevel.parse($0) }
+            if !parsed.isEmpty {
+                var unique: [ReasoningEffortLevel] = []
+                for level in ReasoningEffortLevel.allCases where parsed.contains(level) {
+                    unique.append(level)
+                }
+                if !unique.isEmpty { return unique }
+            }
+        }
+        if cap?.canDisableReasoning == false {
+            return [.low, .medium, .high, .max]
+        }
+        return ReasoningEffortLevel.standardLadder
+    }
+
+    var displayModelProviders: [ModelProviderGroup] {
+        if showAllModels {
+            return modelProviders
+        }
+        // If synced from Hermes Web/Desktop ui-preferences, honor exact `provider::model` allowlist & `provider::` hide-all sentinels
+        if let visible = visibleModelKeys, !visible.isEmpty {
+            return modelProviders.compactMap { group in
+                let sentinel = "\(group.slug)::"
+                let hasSentinel = visible.contains(sentinel)
+                let kept = group.models.filter { model in
+                    if isModelSelected(provider: group.slug, model: model) {
+                        return true
+                    }
+                    let key = "\(group.slug)::\(model)"
+                    if visible.contains(key) { return true }
+                    if hasSentinel { return false }
+                    return false
+                }
+                guard !kept.isEmpty else { return nil }
+                return ModelProviderGroup(
+                    slug: group.slug,
+                    name: group.name,
+                    models: kept,
+                    isCurrent: group.isCurrent,
+                    isUserDefined: group.isUserDefined,
+                    source: group.source,
+                    authenticated: group.authenticated,
+                    freeTier: group.freeTier,
+                    featuredModels: group.featuredModels,
+                    capabilities: group.capabilities
+                )
+            }
+        }
+        // Fallback when ui-preferences is unavailable: hide built-in official `nous` free-tier catalog unless selected
+        return modelProviders.filter { group in
+            if group.slug == currentProvider { return true }
+            if group.slug.lowercased() == "nous" || group.freeTier == true { return false }
+            return true
+        }
     }
 
     var filteredSessions: [SessionSummary] {
@@ -179,10 +299,13 @@ final class AppStore: ObservableObject {
 
         if demoMode {
             seedDemoData()
-        } else if let server = activeServer {
-            Task { await connect(to: server) }
         } else {
-            isServerSetupPresented = true
+            startNetworkMonitor()
+            if let server = activeServer {
+                Task { await connect(to: server, userInitiated: true) }
+            } else {
+                isServerSetupPresented = true
+            }
         }
     }
 
@@ -195,9 +318,14 @@ final class AppStore: ObservableObject {
         keepScreenAwake = defaults.bool(forKey: Keys.keepScreenAwake)
         UIApplication.shared.isIdleTimerDisabled = keepScreenAwake
         enterToSend = defaults.bool(forKey: Keys.enterToSend)
+        showAllModels = defaults.bool(forKey: Keys.showAllModels)
         if let rawApproval = defaults.string(forKey: Keys.approvalMode),
            let mode = ApprovalModeOption(rawValue: rawApproval) {
             approvalMode = mode
+        }
+        if let rawEffort = defaults.string(forKey: Keys.reasoningEffort),
+           let effort = ReasoningEffortLevel.parse(rawEffort) {
+            reasoningEffort = effort
         }
         if let pins = defaults.array(forKey: Keys.pinnedIds) as? [String] {
             pinnedSessionIds = Set(pins)
@@ -221,7 +349,7 @@ final class AppStore: ObservableObject {
         UserDefaults.standard.set(activeServerId?.uuidString, forKey: Keys.activeServerId)
     }
 
-    func showToast(_ message: String, duration: Double = 2.6) {
+    func showToast(_ message: String, duration: Double = 2.8) {
         toastTask?.cancel()
         toastMessage = message
         toastTask = Task { [weak self] in
@@ -248,6 +376,64 @@ final class AppStore: ObservableObject {
         UserDefaults.standard.set(Array(pinnedSessionIds), forKey: Keys.pinnedIds)
     }
 
+    // MARK: - App Lifecycle & Network Monitoring
+
+    func handleScenePhase(_ phase: ScenePhase) {
+        guard !isDemoMode else { return }
+        switch phase {
+        case .active:
+            isInBackground = false
+            ws.setPausedForBackground(false)
+            guard shouldAutoReconnect, let server = activeServer else { return }
+            if !ws.isConnected || !connectionState.isConnected {
+                reconnectAttempt = 0
+                Task { await connect(to: server, userInitiated: false, silentToast: true) }
+            } else {
+                // Verify socket didn't silently die while suspended in background
+                Task {
+                    let start = CFAbsoluteTimeGetCurrent()
+                    do {
+                        _ = try await ws.request(method: "gateway.ping", params: [:], timeoutSeconds: 3)
+                        latencyMs = max(1, Int(((CFAbsoluteTimeGetCurrent() - start) * 1000.0).rounded()))
+                    } catch {
+                        if shouldAutoReconnect {
+                            reconnectAttempt = 0
+                            await connect(to: server, userInitiated: false, silentToast: true)
+                        }
+                    }
+                }
+            }
+        case .background:
+            isInBackground = true
+            ws.setPausedForBackground(true)
+            reconnectTask?.cancel()
+        case .inactive:
+            break
+        @unknown default:
+            break
+        }
+    }
+
+    private func startNetworkMonitor() {
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let interfaces = path.availableInterfaces.map { "\($0.name):\($0.type)" }.sorted().joined(separator: ",")
+            let sig = "\(path.status)-\(interfaces)"
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                let changed = !self.lastNetworkSignature.isEmpty && self.lastNetworkSignature != sig
+                self.lastNetworkSignature = sig
+                guard changed, !self.isInBackground, self.shouldAutoReconnect, let server = self.activeServer else { return }
+                if path.status == .satisfied {
+                    self.reconnectAttempt = 0
+                    await self.connect(to: server, userInitiated: false, silentToast: true)
+                }
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "dev.hermesgo.netmonitor"))
+        self.pathMonitor = monitor
+    }
+
     // MARK: - Server CRUD & Connection
 
     func saveServer(_ profile: ServerProfile, secret: String, connectImmediately: Bool = true) {
@@ -266,7 +452,7 @@ final class AppStore: ObservableObject {
         activeServerId = profile.id
         saveServers()
         if connectImmediately && !isDemoMode {
-            Task { await connect(to: profile, overrideSecret: secret.isEmpty ? nil : secret) }
+            Task { await connect(to: profile, overrideSecret: secret.isEmpty ? nil : secret, userInitiated: true) }
         }
     }
 
@@ -304,12 +490,26 @@ final class AppStore: ObservableObject {
         return (health.displayVersion ?? health.version ?? "ok", ms, authRequired)
     }
 
-    func connect(to profile: ServerProfile, overrideSecret: String? = nil) async {
+    func connect(
+        to profile: ServerProfile,
+        overrideSecret: String? = nil,
+        userInitiated: Bool = true,
+        silentToast: Bool = false
+    ) async {
+        if isConnectInFlight && !userInitiated { return }
+        isConnectInFlight = true
+        defer { isConnectInFlight = false }
+
         reconnectTask?.cancel()
-        reconnectAttempt = 0
+        if userInitiated {
+            reconnectAttempt = 0
+        }
+        shouldAutoReconnect = true
         ws.disconnect(notify: false)
+        activeRuntimeSessionId = nil
 
         guard let baseURL = profile.normalizedBaseURL else {
+            shouldAutoReconnect = false
             connectionState = .error("服务器地址无效")
             return
         }
@@ -317,11 +517,11 @@ final class AppStore: ObservableObject {
         let secret = overrideSecret ?? KeychainStore.load(forKey: profile.keychainSecretKey) ?? ""
         activeServerId = profile.id
         saveServers()
-        connectionState = .connecting
+        connectionState = reconnectAttempt > 0 ? .reconnecting(attempt: reconnectAttempt) : .connecting
         http.configure(baseURL: baseURL, authMode: profile.authMode, secret: secret, profileName: profile.profileName)
 
         do {
-            let (health, ms) = try await http.checkHealth()
+            let (health, ms) = try await http.checkHealth(timeout: 6)
             latencyMs = ms
             serverVersion = health.displayVersion ?? health.version ?? ""
             serverCommit = String((health.commit ?? "").prefix(7))
@@ -351,22 +551,43 @@ final class AppStore: ObservableObject {
                 ticket: wsTicket,
                 bearerToken: (profile.authMode == .bearerToken) ? secret : nil
             )
+            ws.setPausedForBackground(isInBackground)
+            reconnectAttempt = 0
             connectionState = .connected(version: serverVersion)
             isServerSetupPresented = false
 
-            await refreshSessions()
-            await refreshModels()
+            async let sTask: Void = refreshSessions()
+            async let wTask: Void = refreshWorkspaces()
+            async let mTask: Void = refreshModels()
+            _ = await (sTask, wTask, mTask)
+
             if let existing = selectedSessionId {
-                await openSession(id: existing)
+                await attachRuntimeSession(storedId: existing, showError: false)
+            }
+        } catch let httpErr as HermesHTTPError {
+            if case .unauthorized = httpErr {
+                shouldAutoReconnect = false
+                latencyMs = nil
+                connectionState = .error(httpErr.localizedDescription)
+                showToast(httpErr.localizedDescription)
+            } else {
+                latencyMs = nil
+                connectionState = .error(httpErr.localizedDescription)
+                if !silentToast { showToast(httpErr.localizedDescription) }
+                scheduleReconnect()
             }
         } catch {
+            latencyMs = nil
             connectionState = .error(error.localizedDescription)
-            showToast(error.localizedDescription)
+            if !silentToast { showToast(error.localizedDescription) }
+            scheduleReconnect()
         }
     }
 
     func disconnect() {
+        shouldAutoReconnect = false
         reconnectTask?.cancel()
+        reconnectAttempt = 0
         ws.disconnect(notify: false)
         connectionState = .disconnected
         latencyMs = nil
@@ -374,19 +595,52 @@ final class AppStore: ObservableObject {
     }
 
     private func scheduleReconnect() {
-        guard !isDemoMode, let server = activeServer else { return }
+        guard !isDemoMode, shouldAutoReconnect, !isInBackground, let server = activeServer else { return }
         reconnectTask?.cancel()
         reconnectAttempt += 1
-        let delay = min(30.0, pow(1.8, Double(min(reconnectAttempt, 6))))
-        connectionState = .connecting
+        let delays: [Double] = [1, 2, 3, 5, 8, 12, 15]
+        let delay = delays[min(reconnectAttempt - 1, delays.count - 1)]
+        connectionState = .reconnecting(attempt: reconnectAttempt)
+        latencyMs = nil
         reconnectTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-            guard !Task.isCancelled, let self = self else { return }
-            await self.connect(to: server)
+            guard !Task.isCancelled, let self = self, self.shouldAutoReconnect, !self.isInBackground else { return }
+            await self.connect(to: server, userInitiated: false, silentToast: true)
         }
     }
 
-    // MARK: - Sessions & Messages
+    // MARK: - Workspaces & Sessions
+
+    func refreshWorkspaces() async {
+        guard !isDemoMode else { return }
+        do {
+            let (fetched, defCwd) = try await http.fetchWorkspaces()
+            defaultWorkspaceCwd = defCwd
+            mergeWorkspaces(fetched: fetched)
+            if selectedWorkspaceCwd.isEmpty && !defCwd.isEmpty {
+                selectedWorkspaceCwd = defCwd
+            }
+        } catch {
+            mergeWorkspaces(fetched: [])
+        }
+    }
+
+    private func mergeWorkspaces(fetched: [WorkspaceOption]) {
+        var seen = Set<String>()
+        var combined: [WorkspaceOption] = []
+        for item in fetched {
+            if !seen.contains(item.path) {
+                seen.insert(item.path)
+                combined.append(item)
+            }
+        }
+        for s in sessions {
+            guard let cwd = s.cwd, !cwd.isEmpty, !seen.contains(cwd) else { continue }
+            seen.insert(cwd)
+            combined.append(WorkspaceOption(path: cwd, name: s.workspaceName, isDefault: cwd == defaultWorkspaceCwd))
+        }
+        workspaces = combined
+    }
 
     func refreshSessions() async {
         guard !isDemoMode else { return }
@@ -397,10 +651,9 @@ final class AppStore: ObservableObject {
             async let archived = http.fetchSessions(archived: "only", limit: 50)
             sessions = try await active
             archivedSessions = (try? await archived) ?? []
-            if expandedWorkspaces.isEmpty || expandedWorkspaces == ["默认工作区"] {
-                if let first = groupedWorkspaces.first {
-                    expandedWorkspaces.insert(first.name)
-                }
+            mergeWorkspaces(fetched: workspaces)
+            if expandedWorkspaces.isEmpty, let first = groupedWorkspaces.first {
+                expandedWorkspaces.insert(first.name)
             }
         } catch {
             showToast("加载会话失败: \(error.localizedDescription)")
@@ -412,6 +665,7 @@ final class AppStore: ObservableObject {
         isDrawerOpen = false
         selectedSessionId = nil
         activeRuntimeSessionId = nil
+        activeExecutionGeneration = 0
         messages = []
         isStreaming = false
         statusLine = nil
@@ -419,8 +673,10 @@ final class AppStore: ObservableObject {
         pendingClarifies = []
         lastStreamMessageId = nil
         usage = SessionUsage(model: currentModel, provider: currentProvider)
-        if let cwd = cwd {
+        if let cwd = cwd, !cwd.isEmpty {
             selectedWorkspaceCwd = cwd
+        } else if selectedWorkspaceCwd.isEmpty && !defaultWorkspaceCwd.isEmpty {
+            selectedWorkspaceCwd = defaultWorkspaceCwd
         }
     }
 
@@ -428,10 +684,14 @@ final class AppStore: ObservableObject {
         activeOverlay = .none
         isDrawerOpen = false
         selectedSessionId = id
+        activeRuntimeSessionId = nil
+        activeExecutionGeneration = 0
         pendingApprovals = []
         pendingClarifies = []
         statusLine = nil
         lastStreamMessageId = nil
+        isStreaming = false
+        usage = SessionUsage()
 
         if isDemoMode {
             loadDemoMessages(for: id)
@@ -450,35 +710,58 @@ final class AppStore: ObservableObject {
         }
 
         if let summary = selectedSession {
-            if let m = summary.model, !m.isEmpty { currentModel = m }
-            if let cwd = summary.cwd { selectedWorkspaceCwd = cwd }
-            usage.inputTokens = summary.inputTokens ?? 0
-            usage.outputTokens = summary.outputTokens ?? 0
-            usage.totalTokens = (summary.inputTokens ?? 0) + (summary.outputTokens ?? 0)
-            usage.calls = summary.toolCallCount ?? 0
+            if let cwd = summary.cwd, !cwd.isEmpty { selectedWorkspaceCwd = cwd }
+            let inp = summary.inputTokens ?? 0
+            let out = summary.outputTokens ?? 0
+            if inp + out > 0 {
+                usage.inputTokens = inp
+                usage.outputTokens = out
+                usage.totalTokens = inp + out
+            }
+            if let tc = summary.toolCallCount, tc > 0 {
+                usage.calls = tc
+            }
         }
 
-        // Resume on WebSocket so live turns & follow-ups work seamlessly
-        guard ws.isConnected else { return }
+        if ws.isConnected {
+            await attachRuntimeSession(storedId: id, showError: false)
+        }
+    }
+
+    @discardableResult
+    private func attachRuntimeSession(storedId: String, showError: Bool) async -> String? {
+        guard ws.isConnected else { return nil }
         do {
             var params: [String: Any] = [
-                "session_id": id,
-                "inline_images": false,
+                "session_id": storedId,
                 "omit_messages": true
             ]
             if let profile = activeServer?.profileName, !profile.isEmpty {
                 params["profile"] = profile
             }
-            let res = try await ws.request(method: "session.resume", params: params, timeoutSeconds: 20)
-            if let runtimeId = res["session_id"] as? String {
-                activeRuntimeSessionId = runtimeId
+            let res = try await ws.request(method: "session.resume", params: params, timeoutSeconds: 25)
+            guard selectedSessionId == storedId || selectedSessionId == nil else { return nil }
+            let runtimeId = (res["session_id"] as? String) ?? storedId
+            activeRuntimeSessionId = runtimeId
+            if let gen = res["execution_generation"] as? Int {
+                activeExecutionGeneration = gen
+            }
+            if let running = res["running"] as? Bool {
+                isStreaming = running
             }
             if let info = res["info"] as? [String: Any] {
                 applySessionLiveInfo(info)
             }
+            if let prompts = res["prompts"] as? [[String: Any]] {
+                for p in prompts { ingestCanonicalPendingPrompt(p, sessionId: runtimeId) }
+            }
+            return runtimeId
         } catch {
-            // Keep read-only history visible if resume fails transiently
             activeRuntimeSessionId = nil
+            if showError {
+                showToast("恢复会话失败: \(error.localizedDescription)")
+            }
+            return nil
         }
     }
 
@@ -519,13 +802,11 @@ final class AppStore: ObservableObject {
 
     func archiveSession(_ session: SessionSummary, archived: Bool) async {
         if isDemoMode {
-            if archived {
-                if let item = sessions.first(where: { $0.id == session.id }) {
-                    sessions.removeAll(where: { $0.id == session.id })
-                    var copy = item
-                    copy.archived = true
-                    archivedSessions.insert(copy, at: 0)
-                }
+            if archived, let item = sessions.first(where: { $0.id == session.id }) {
+                sessions.removeAll(where: { $0.id == session.id })
+                var copy = item
+                copy.archived = true
+                archivedSessions.insert(copy, at: 0)
             }
             return
         }
@@ -549,50 +830,52 @@ final class AppStore: ObservableObject {
 
     func sendCurrentMessage() async {
         let trimmed = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty || !stagedImagePaths.isEmpty else { return }
+        guard !isUploadingAnyImage else {
+            showToast("图片仍在上传中，请稍候")
+            return
+        }
+        guard !trimmed.isEmpty || hasReadyStagedImages else { return }
         activeOverlay = .none
 
         let outgoingText = trimmed
-        let attached = stagedImagePaths
+        let readyImages = stagedImages.filter { $0.serverPath != nil }
         composerText = ""
-        stagedImagePaths = []
+        stagedImages = []
 
-        // Handle slash commands via slash.exec
-        if outgoingText.hasPrefix("/") && attached.isEmpty {
+        if outgoingText.hasPrefix("/") && readyImages.isEmpty {
             await executeSlashCommand(outgoingText)
             return
         }
 
         if isDemoMode {
-            simulateDemoReply(for: outgoingText)
+            let chatImgs = readyImages.map { ChatImageItem(imageData: $0.image.jpegData(compressionQuality: 0.7)) }
+            simulateDemoReply(for: outgoingText, images: chatImgs)
             return
+        }
+
+        // Auto-reconnect if currently disconnected when user taps Send
+        if !ws.isConnected, let server = activeServer {
+            await connect(to: server, userInitiated: true, silentToast: true)
         }
 
         guard ws.isConnected else {
             showToast("当前未连接到 Hermes")
             composerText = outgoingText
+            stagedImages = readyImages
             return
         }
 
-        // Ensure we have a live runtime session
         guard let runtimeId = await ensureLiveSession() else {
             composerText = outgoingText
+            stagedImages = readyImages
             return
         }
 
-        // Attach staged images via /image before prompt.submit
-        for path in attached {
-            _ = try? await ws.request(method: "slash.exec", params: [
-                "session_id": runtimeId,
-                "command": "/image \(path)"
-            ], timeoutSeconds: 10)
-        }
-
-        // Optimistic user bubble
+        let localImages = readyImages.map { ChatImageItem(imageData: $0.image.jpegData(compressionQuality: 0.7)) }
         messages.append(ChatMessage(
             role: .user,
-            text: outgoingText.isEmpty ? "[已发送 \(attached.count) 张图片]" : outgoingText,
-            attachments: attached.map { ($0 as NSString).lastPathComponent }
+            text: outgoingText,
+            images: localImages
         ))
         updateTurnCount()
 
@@ -607,16 +890,25 @@ final class AppStore: ObservableObject {
         do {
             var params: [String: Any] = [
                 "session_id": runtimeId,
-                "text": outgoingText
+                "text": outgoingText.isEmpty ? "请查看我发送的图片" : outgoingText
             ]
+            if !readyImages.isEmpty {
+                params["attachments"] = readyImages.compactMap { item -> [String: String]? in
+                    guard let path = item.serverPath else { return nil }
+                    return ["path": path, "mime": item.mimeType]
+                }
+            }
             if let profile = activeServer?.profileName, !profile.isEmpty {
                 params["profile"] = profile
             }
-            let res = try await ws.request(method: "prompt.submit", params: params, timeoutSeconds: 20)
+            let res = try await ws.request(method: "prompt.submit", params: params, timeoutSeconds: 25)
+            if let gen = res["execution_generation"] as? Int {
+                activeExecutionGeneration = gen
+            }
             if let status = res["status"] as? String, status == "queued" {
                 showToast("已加入队列，当前步骤结束后自动执行")
             }
-            await refreshSessions()
+            Task { await refreshSessions() }
         } catch {
             isStreaming = false
             statusLine = nil
@@ -659,7 +951,7 @@ final class AppStore: ObservableObject {
                 ?? (res["notice"] as? String)
                 ?? "指令已执行"
             messages.append(ChatMessage(role: .assistant, text: output))
-            await refreshSessions()
+            Task { await refreshSessions() }
         } catch {
             messages.append(ChatMessage(role: .assistant, text: "", errorMessage: error.localizedDescription))
         }
@@ -679,7 +971,17 @@ final class AppStore: ObservableObject {
             return
         }
         do {
-            _ = try await ws.request(method: "session.interrupt", params: ["session_id": runtimeId], timeoutSeconds: 10)
+            var params: [String: Any] = [
+                "session_id": runtimeId,
+                "execution_generation": activeExecutionGeneration
+            ]
+            if let profile = activeServer?.profileName, !profile.isEmpty {
+                params["profile"] = profile
+            }
+            let res = try await ws.request(method: "session.interrupt", params: params, timeoutSeconds: 10)
+            if let gen = res["execution_generation"] as? Int {
+                activeExecutionGeneration = gen
+            }
             statusLine = "正在中断..."
         } catch {
             showToast("中断失败: \(error.localizedDescription)")
@@ -690,9 +992,14 @@ final class AppStore: ObservableObject {
         if let existing = activeRuntimeSessionId {
             return existing
         }
+        // If user is inside an existing stored session, resume it instead of creating a new one!
+        if let storedId = selectedSessionId {
+            return await attachRuntimeSession(storedId: storedId, showError: true)
+        }
+        // Create a brand new canonical session (source MUST be one of cli/tui/gui/acp/tool/oneshot)
         do {
             var params: [String: Any] = [
-                "source": "hermes-go"
+                "source": "gui"
             ]
             if !selectedWorkspaceCwd.isEmpty {
                 params["cwd"] = selectedWorkspaceCwd
@@ -704,14 +1011,20 @@ final class AppStore: ObservableObject {
             if !currentProvider.isEmpty {
                 params["provider"] = currentProvider
             }
+            if currentModelSupportsReasoning {
+                params["reasoning"] = reasoningEffort.rawValue
+            }
             if let profile = activeServer?.profileName, !profile.isEmpty {
                 params["profile"] = profile
             }
-            let res = try await ws.request(method: "session.create", params: params, timeoutSeconds: 20)
+            let res = try await ws.request(method: "session.create", params: params, timeoutSeconds: 25)
             guard let runtimeId = res["session_id"] as? String else { return nil }
             let storedId = (res["stored_session_id"] as? String) ?? runtimeId
             activeRuntimeSessionId = runtimeId
             selectedSessionId = storedId
+            if let gen = res["execution_generation"] as? Int {
+                activeExecutionGeneration = gen
+            }
             if let info = res["info"] as? [String: Any] {
                 applySessionLiveInfo(info)
             }
@@ -722,43 +1035,71 @@ final class AppStore: ObservableObject {
         }
     }
 
-    // MARK: - Image Upload
+    // MARK: - Image Upload (Immediate Thumbnail Preview)
 
     func uploadImage(_ image: UIImage, compress: Bool = true) async {
-        let quality: CGFloat = compress ? 0.72 : 0.95
-        guard let data = image.jpegData(compressionQuality: quality) else { return }
+        let item = StagedImageAttachment(image: image, isUploading: true)
+        stagedImages.append(item)
+
         if isDemoMode {
-            stagedImagePaths.append("photo_\(stagedImagePaths.count + 1).jpg")
-            showToast("已添加图片附件（演示）")
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            if let idx = stagedImages.firstIndex(where: { $0.id == item.id }) {
+                stagedImages[idx].isUploading = false
+                stagedImages[idx].serverPath = "/tmp/demo_\(item.id.uuidString.prefix(6)).jpg"
+            }
             return
         }
-        isUploadingAttachment = true
-        defer { isUploadingAttachment = false }
+
+        let quality: CGFloat = compress ? 0.72 : 0.94
+        guard let data = image.jpegData(compressionQuality: quality) else {
+            stagedImages.removeAll(where: { $0.id == item.id })
+            showToast("图片编码失败")
+            return
+        }
         do {
             let filename = "ios_\(Int(Date().timeIntervalSince1970)).jpg"
             let path = try await http.uploadChatImage(data: data, filename: filename, mimeType: "image/jpeg")
-            stagedImagePaths.append(path)
-            showToast("图片已上传，发送消息时附带")
+            if let idx = stagedImages.firstIndex(where: { $0.id == item.id }) {
+                stagedImages[idx].serverPath = path
+                stagedImages[idx].isUploading = false
+            }
         } catch {
+            stagedImages.removeAll(where: { $0.id == item.id })
             showToast("图片上传失败: \(error.localizedDescription)")
         }
     }
 
-    // MARK: - Models
+    func removeStagedImage(_ item: StagedImageAttachment) {
+        stagedImages.removeAll(where: { $0.id == item.id })
+    }
+
+    // MARK: - Models, Visibility & Reasoning Effort
 
     func refreshModels(refresh: Bool = false) async {
         guard !isDemoMode else { return }
         isLoadingModels = true
         defer { isLoadingModels = false }
+        async let optionsTask = http.fetchModelOptions(refresh: refresh)
+        async let prefsTask = http.fetchUIPreferences()
+
+        if let prefs = try? await prefsTask {
+            visibleModelKeys = prefs.visibleModelKeys
+            modelEffortPresets = prefs.modelEffortPresets
+        }
         do {
-            let res = try await http.fetchModelOptions(refresh: refresh)
+            let res = try await optionsTask
             modelProviders = res.providers.filter { !$0.models.isEmpty }
-            if let m = res.model, !m.isEmpty, currentModel.isEmpty {
+            if currentModel.isEmpty, let m = res.model, !m.isEmpty {
                 currentModel = m
+                if let p = res.provider, !p.isEmpty {
+                    currentProvider = p
+                }
+            } else if currentProvider.isEmpty && !currentModel.isEmpty {
+                if let match = modelProviders.first(where: { $0.models.contains(currentModel) }) {
+                    currentProvider = match.slug
+                }
             }
-            if let p = res.provider, !p.isEmpty, currentProvider.isEmpty {
-                currentProvider = p
-            }
+            clampReasoningEffortToCurrentModel()
         } catch {
             // Non-fatal
         }
@@ -769,45 +1110,109 @@ final class AppStore: ObservableObject {
         currentModel = model
         usage.model = model
         usage.provider = provider
-        activeOverlay = .none
+
+        // Load saved effort preset for this exact provider::model if present
+        if let presetRaw = modelEffortPresets["\(provider)::\(model)"],
+           let preset = ReasoningEffortLevel.parse(presetRaw) {
+            reasoningEffort = preset
+        }
+        clampReasoningEffortToCurrentModel()
 
         if isDemoMode {
-            showToast("已切换模型: \(model)")
+            showToast("已切换: \(Self.shortModelName(model))")
             return
         }
 
-        // Update default for new sessions + hot-swap active session if running
-        Task {
-            try? await http.setDefaultModel(provider: provider, model: model)
-        }
         if let runtimeId = activeRuntimeSessionId, ws.isConnected {
-            let target = provider.isEmpty ? model : "\(provider):\(model)"
-            _ = try? await ws.request(method: "slash.exec", params: [
+            var value = model
+            if !provider.isEmpty { value += " --provider \(provider)" }
+            if currentModelSupportsReasoning { value += " --reasoning \(reasoningEffort.rawValue)" }
+            var params: [String: Any] = [
+                "key": "model",
+                "value": value,
                 "session_id": runtimeId,
-                "command": "/model \(target)"
-            ], timeoutSeconds: 15)
+                "confirm_expensive_model": true
+            ]
+            if let profile = activeServer?.profileName, !profile.isEmpty {
+                params["profile"] = profile
+            }
+            do {
+                _ = try await ws.request(method: "config.set", params: params, timeoutSeconds: 20)
+                showToast("已切换为 \(currentModelShortName)")
+            } catch {
+                showToast("切换模型失败: \(error.localizedDescription)")
+            }
+        } else {
+            do {
+                try await http.setDefaultModel(provider: provider, model: model)
+                showToast("默认模型已设为 \(currentModelShortName)")
+            } catch {
+                showToast("保存模型失败: \(error.localizedDescription)")
+            }
         }
-        showToast("已切换为 \(currentModelShortName)")
+    }
+
+    func setReasoningEffort(_ level: ReasoningEffortLevel) async {
+        guard level != reasoningEffort else { return }
+        reasoningEffort = level
+        if isDemoMode { return }
+        guard ws.isConnected else { return }
+        var params: [String: Any] = [
+            "key": "reasoning",
+            "value": level.rawValue
+        ]
+        if let runtimeId = activeRuntimeSessionId {
+            params["session_id"] = runtimeId
+        } else {
+            params["scope"] = "global"
+        }
+        if let profile = activeServer?.profileName, !profile.isEmpty {
+            params["profile"] = profile
+        }
+        do {
+            _ = try await ws.request(method: "config.set", params: params, timeoutSeconds: 10)
+        } catch {
+            showToast("设置推理等级失败: \(error.localizedDescription)")
+        }
+    }
+
+    private func clampReasoningEffortToCurrentModel() {
+        let supported = supportedEffortsForCurrentModel
+        guard !supported.contains(reasoningEffort) else { return }
+        if let med = supported.first(where: { $0 == .medium }) {
+            reasoningEffort = med
+        } else if let first = supported.first {
+            reasoningEffort = first
+        }
     }
 
     func applyApprovalMode(_ mode: ApprovalModeOption) async {
         approvalMode = mode
         activeOverlay = .none
         if isDemoMode {
-            showToast("权限模式: \(mode.shortLabel)")
+            showToast("审批模式: \(mode.title)")
             return
         }
-        if let runtimeId = activeRuntimeSessionId, ws.isConnected {
-            let cmd = (mode == .yolo) ? "/yolo on" : "/yolo off"
-            _ = try? await ws.request(method: "slash.exec", params: [
-                "session_id": runtimeId,
-                "command": cmd
-            ], timeoutSeconds: 10)
+        guard ws.isConnected else {
+            showToast("请先连接服务器")
+            return
         }
-        showToast("已切换为 \(mode.shortLabel)")
+        do {
+            var params: [String: Any] = [
+                "key": "approvals.mode",
+                "value": mode.rawValue
+            ]
+            if let profile = activeServer?.profileName, !profile.isEmpty {
+                params["profile"] = profile
+            }
+            _ = try await ws.request(method: "config.set", params: params, timeoutSeconds: 10)
+            showToast("已切换为 \(mode.title)")
+        } catch {
+            showToast("设置审批模式失败: \(error.localizedDescription)")
+        }
     }
 
-    // MARK: - Approvals & Clarify Responses
+    // MARK: - Approvals & Clarify Responses (Canonical + Legacy)
 
     func respondApproval(_ request: PendingApprovalRequest, choice: String) async {
         pendingApprovals.removeAll(where: { $0.id == request.id })
@@ -815,7 +1220,20 @@ final class AppStore: ObservableObject {
             showToast("审批已提交: \(choice)")
             return
         }
-        await ws.respondToServerRequest(rpcId: request.rpcId, result: ["choice": choice])
+        if let promptId = request.promptId {
+            var params: [String: Any] = [
+                "session_id": request.sessionId,
+                "execution_generation": request.executionGeneration ?? activeExecutionGeneration,
+                "prompt_id": promptId,
+                "choice": choice
+            ]
+            if let profile = activeServer?.profileName, !profile.isEmpty {
+                params["profile"] = profile
+            }
+            _ = try? await ws.request(method: "approval.respond", params: params, timeoutSeconds: 15)
+        } else if let rpcId = request.rpcId {
+            await ws.respondToServerRequest(rpcId: rpcId, result: ["choice": choice])
+        }
     }
 
     func respondClarify(_ request: PendingClarifyRequest, answers: [String: String]) async {
@@ -824,10 +1242,24 @@ final class AppStore: ObservableObject {
             showToast("已提交回答")
             return
         }
-        await ws.respondToServerRequest(rpcId: request.rpcId, result: [
-            "answers": answers,
-            "outcome": "submitted"
-        ])
+        if let promptId = request.promptId {
+            let singleAnswer = answers.values.first ?? ""
+            var params: [String: Any] = [
+                "session_id": request.sessionId,
+                "execution_generation": request.executionGeneration ?? activeExecutionGeneration,
+                "prompt_id": promptId,
+                "answer": singleAnswer
+            ]
+            if let profile = activeServer?.profileName, !profile.isEmpty {
+                params["profile"] = profile
+            }
+            _ = try? await ws.request(method: "clarify.respond", params: params, timeoutSeconds: 15)
+        } else if let rpcId = request.rpcId {
+            await ws.respondToServerRequest(rpcId: rpcId, result: [
+                "answers": answers,
+                "outcome": "submitted"
+            ])
+        }
     }
 
     // MARK: - Cron
@@ -849,6 +1281,7 @@ final class AppStore: ObservableObject {
             if let idx = cronJobs.firstIndex(where: { $0.id == job.id }) {
                 cronJobs[idx].paused = nextPaused
                 cronJobs[idx].enabled = !nextPaused
+                cronJobs[idx].state = nextPaused ? "paused" : "scheduled"
             }
             return
         }
@@ -884,19 +1317,23 @@ final class AppStore: ObservableObject {
         ws.onDisconnect = { [weak self] _ in
             Task { @MainActor in
                 guard let self = self else { return }
-                if self.connectionState.isConnected {
+                self.activeRuntimeSessionId = nil
+                self.latencyMs = nil
+                if self.shouldAutoReconnect && !self.isInBackground {
                     self.scheduleReconnect()
+                } else {
+                    self.connectionState = .disconnected
                 }
             }
         }
-        ws.onEvent = { [weak self] type, sessionId, payload in
+        ws.onEvent = { [weak self] type, sessionId, execGen, payload in
             Task { @MainActor in
-                self?.handleWSEvent(type: type, sessionId: sessionId, payload: payload)
+                self?.handleWSEvent(type: type, sessionId: sessionId, executionGeneration: execGen, payload: payload)
             }
         }
         ws.onServerRequest = { [weak self] rpcId, method, params in
             Task { @MainActor in
-                self?.handleWSServerRequest(rpcId: rpcId, method: method, params: params)
+                await self?.handleWSServerRequest(rpcId: rpcId, method: method, params: params)
             }
         }
     }
@@ -906,7 +1343,11 @@ final class AppStore: ObservableObject {
         return sid == activeRuntimeSessionId || sid == selectedSessionId
     }
 
-    private func handleWSEvent(type: String, sessionId: String?, payload: [String: Any]) {
+    private func handleWSEvent(type: String, sessionId: String?, executionGeneration: Int?, payload: [String: Any]) {
+        if let gen = executionGeneration, isEventForCurrentSession(sessionId) {
+            activeExecutionGeneration = gen
+        }
+
         if type == "sessions.changed" {
             Task { await refreshSessions() }
             return
@@ -914,6 +1355,17 @@ final class AppStore: ObservableObject {
         if type == "gateway.ready" {
             reconnectAttempt = 0
             connectionState = .connected(version: serverVersion)
+            // Advertise capabilities so gateway delivers server requests & recognizes mobile client
+            Task {
+                _ = try? await ws.request(method: "client.capabilities", params: [
+                    "server_requests": true,
+                    "client": [
+                        "name": "hermesgo",
+                        "version": "0.1.1",
+                        "kind": "mobile"
+                    ]
+                ], timeoutSeconds: 8)
+            }
             return
         }
 
@@ -946,7 +1398,7 @@ final class AppStore: ObservableObject {
             if let text = payload["text"] as? String, !text.isEmpty {
                 let idx = ensureStreamingAssistantMessage()
                 messages[idx].reasoning += text
-                statusLine = "正在深度思考..."
+                statusLine = "正在思考..."
             }
 
         case "reasoning.available":
@@ -1030,7 +1482,9 @@ final class AppStore: ObservableObject {
             }
             if let usageDict = payload["usage"] as? [String: Any] {
                 applyUsage(usageDict)
-                messages[idx].tokenCount = usage.totalTokens > 0 ? usage.totalTokens : nil
+                if let total = usage.totalTokens, total > 0 {
+                    messages[idx].tokenCount = total
+                }
             }
             for i in messages[idx].toolCalls.indices where messages[idx].toolCalls[i].status == .running {
                 messages[idx].toolCalls[i].status = .completed
@@ -1048,6 +1502,18 @@ final class AppStore: ObservableObject {
 
         case "session.info":
             applySessionLiveInfo(payload)
+
+        case "approval.request":
+            ingestCanonicalPendingPrompt(payload.merging(["kind": "approval"]) { cur, _ in cur }, sessionId: sessionId ?? activeRuntimeSessionId ?? "")
+
+        case "clarify.request":
+            ingestCanonicalPendingPrompt(payload.merging(["kind": "clarify"]) { cur, _ in cur }, sessionId: sessionId ?? activeRuntimeSessionId ?? "")
+
+        case "approval.cancelled", "request.cancel":
+            if let pid = (payload["prompt_id"] as? String) ?? (payload["request_id"] as? String) {
+                pendingApprovals.removeAll(where: { $0.promptId == pid || $0.id == pid })
+                pendingClarifies.removeAll(where: { $0.promptId == pid || $0.id == pid })
+            }
 
         case "status.update":
             if let text = payload["text"] as? String, !text.isEmpty {
@@ -1070,7 +1536,52 @@ final class AppStore: ObservableObject {
         }
     }
 
-    private func handleWSServerRequest(rpcId: AnyCodableValue, method: String, params: [String: Any]) {
+    private func ingestCanonicalPendingPrompt(_ p: [String: Any], sessionId: String) {
+        let kind = (p["kind"] as? String) ?? "approval"
+        let promptId = (p["prompt_id"] as? String) ?? (p["request_id"] as? String) ?? UUID().uuidString
+        let gen = (p["execution_generation"] as? Int) ?? activeExecutionGeneration
+        if kind == "clarify" {
+            let question = (p["question"] as? String) ?? ""
+            guard !question.isEmpty else { return }
+            let item = ClarifyQuestionItem(
+                qid: promptId,
+                question: question,
+                choices: (p["choices"] as? [String]) ?? [],
+                multiSelect: (p["multi_select"] as? Bool) ?? false
+            )
+            let req = PendingClarifyRequest(
+                id: promptId,
+                rpcId: nil,
+                promptId: promptId,
+                executionGeneration: gen,
+                sessionId: sessionId,
+                questions: [item]
+            )
+            if !pendingClarifies.contains(where: { $0.id == req.id }) {
+                pendingClarifies.append(req)
+            }
+        } else {
+            let req = PendingApprovalRequest(
+                id: promptId,
+                rpcId: nil,
+                promptId: promptId,
+                executionGeneration: gen,
+                sessionId: sessionId,
+                kind: "command",
+                command: (p["command"] as? String) ?? "",
+                description: (p["description"] as? String) ?? "请求执行操作",
+                path: p["path"] as? String,
+                host: p["host"] as? String,
+                risk: p["risk"] as? String,
+                choices: (p["choices"] as? [String]) ?? ["once", "session", "deny"]
+            )
+            if !pendingApprovals.contains(where: { $0.id == req.id }) {
+                pendingApprovals.append(req)
+            }
+        }
+    }
+
+    private func handleWSServerRequest(rpcId: AnyCodableValue, method: String, params: [String: Any]) async {
         let sessionId = (params["session_id"] as? String) ?? activeRuntimeSessionId ?? ""
         let idStr = rpcId.stringValue ?? UUID().uuidString
 
@@ -1079,8 +1590,9 @@ final class AppStore: ObservableObject {
             let req = PendingApprovalRequest(
                 id: idStr,
                 rpcId: rpcId,
+                promptId: nil,
+                executionGeneration: nil,
                 sessionId: sessionId,
-                requestId: (params["request_id"] as? String) ?? idStr,
                 kind: (params["kind"] as? String) ?? "command",
                 command: (params["command"] as? String) ?? "",
                 description: (params["description"] as? String) ?? "请求执行操作",
@@ -1105,12 +1617,19 @@ final class AppStore: ObservableObject {
                 )
             }
             if !questions.isEmpty {
-                let req = PendingClarifyRequest(id: idStr, rpcId: rpcId, sessionId: sessionId, questions: questions)
+                let req = PendingClarifyRequest(
+                    id: idStr,
+                    rpcId: rpcId,
+                    promptId: nil,
+                    executionGeneration: nil,
+                    sessionId: sessionId,
+                    questions: questions
+                )
                 pendingClarifies.append(req)
             }
 
         default:
-            break
+            await ws.respondErrorToServerRequest(rpcId: rpcId, code: -32601, message: "Method not supported by HermesGo")
         }
     }
 
@@ -1147,16 +1666,13 @@ final class AppStore: ObservableObject {
 
     private func applyUsage(_ dict: [String: Any]) {
         if let m = dict["model"] as? String, !m.isEmpty { usage.model = m }
-        if let calls = dict["calls"] as? Int ?? dict["api_calls"] as? Int { usage.calls = calls }
+        if let calls = dict["calls"] as? Int ?? dict["api_calls"] as? Int, calls > 0 { usage.calls = calls }
         if let inp = dict["input"] as? Int ?? dict["input_tokens"] as? Int { usage.inputTokens = inp }
         if let out = dict["output"] as? Int ?? dict["output_tokens"] as? Int { usage.outputTokens = out }
-        if let total = dict["total"] as? Int ?? dict["total_tokens"] as? Int { usage.totalTokens = total }
-        if let used = dict["context_used"] as? Int ?? dict["context_tokens"] as? Int { usage.contextUsed = used }
-        if let max = dict["context_max"] as? Int { usage.contextMax = max }
+        if let total = dict["total"] as? Int ?? dict["total_tokens"] as? Int, total > 0 { usage.totalTokens = total }
         if let pct = dict["context_percent"] as? Int { usage.contextPercent = pct }
         if let cache = dict["cache_hit_pct"] as? Int { usage.cacheHitPct = cache }
-        if let tps = dict["avg_tps"] as? Double { usage.avgTPS = tps }
-        if let cost = dict["cost_usd"] as? Double { usage.costUSD = cost }
+        if let tps = dict["avg_tps"] as? Double, tps > 0 { usage.avgTPS = tps }
     }
 
     private func applySessionLiveInfo(_ info: [String: Any]) {
@@ -1164,8 +1680,12 @@ final class AppStore: ObservableObject {
         if let p = info["provider"] as? String, !p.isEmpty { currentProvider = p }
         if let cwd = info["cwd"] as? String, !cwd.isEmpty { selectedWorkspaceCwd = cwd }
         if let running = info["running"] as? Bool { isStreaming = running }
-        if let yolo = info["yolo"] as? Bool {
-            approvalMode = yolo ? .yolo : .smart
+        if let gen = info["execution_generation"] as? Int { activeExecutionGeneration = gen }
+        if let modeStr = info["approval_mode"] as? String, let mode = ApprovalModeOption(rawValue: modeStr.lowercased()) {
+            approvalMode = mode
+        }
+        if let effRaw = info["reasoning_effort"] as? String, let eff = ReasoningEffortLevel.parse(effRaw) {
+            reasoningEffort = eff
         }
         if let u = info["usage"] as? [String: Any] {
             applyUsage(u)
@@ -1192,264 +1712,208 @@ final class AppStore: ObservableObject {
         serverVersion = "1.0.6"
         serverCommit = "bfc3c81"
         latencyMs = 3
-        currentModel = "gemini-4-carbon"
-        currentProvider = "vertex"
+        currentProvider = "provider-a"
+        currentModel = "gpt-6.2-sol"
+        reasoningEffort = .high
         currentUserDisplay = "admin"
+        defaultWorkspaceCwd = "/home/user"
         selectedWorkspaceCwd = "/srv/workspace/ops"
 
+        workspaces = [
+            WorkspaceOption(path: "/home/user", name: "user (默认)", isDefault: true),
+            WorkspaceOption(path: "/srv/workspace/ops", name: "ops", isDefault: false),
+            WorkspaceOption(path: "/srv/workspace/HermesGo", name: "HermesGo", isDefault: false)
+        ]
+
+        let fullCap = ModelCapabilities(fast: false, reasoning: true, canDisableReasoning: true, reasoningEfforts: ["none", "low", "medium", "high", "max"], contextWindow: 200000)
         modelProviders = [
             ModelProviderGroup(
                 slug: "nous",
-                name: "Nous Research",
-                models: ["hermes-4-405b", "hermes-4-70b"],
+                name: "Nous Portal",
+                models: ["anthropic/claude-sonnet-5.5", "anthropic/claude-opus-5.5"],
                 isCurrent: false,
+                isUserDefined: false,
+                source: "hermes",
                 authenticated: true,
-                featuredModels: ["hermes-4-405b"]
+                freeTier: true,
+                featuredModels: nil,
+                capabilities: nil
             ),
             ModelProviderGroup(
-                slug: "deepseek",
-                name: "DeepSeek",
-                models: ["DeepSeek-V4.1-Flash", "DeepSeek-V4-Pro"],
-                isCurrent: false,
-                authenticated: true,
-                featuredModels: ["DeepSeek-V4.1-Flash"]
-            ),
-            ModelProviderGroup(
-                slug: "vertex",
-                name: "Google Vertex AI",
-                models: ["gemini-4-carbon", "gemini-3.8-flash", "gemini-4-neon"],
+                slug: "provider-a",
+                name: "Primary Relay",
+                models: ["gpt-6.2-sol", "DeepSeek-V4.1-Flash"],
                 isCurrent: true,
+                isUserDefined: true,
+                source: "user-config",
                 authenticated: true,
-                featuredModels: ["gemini-4-carbon"]
+                freeTier: false,
+                featuredModels: nil,
+                capabilities: ["gpt-6.2-sol": fullCap, "DeepSeek-V4.1-Flash": fullCap]
+            ),
+            ModelProviderGroup(
+                slug: "provider-b",
+                name: "Backup Relay",
+                models: ["gpt-6.2-sol", "gemini-4-carbon"],
+                isCurrent: false,
+                isUserDefined: true,
+                source: "user-config",
+                authenticated: true,
+                freeTier: false,
+                featuredModels: nil,
+                capabilities: ["gpt-6.2-sol": fullCap, "gemini-4-carbon": fullCap]
             )
         ]
+        // Hide Nous Portal by sentinel, keep duplicate gpt-6.2-sol on both providers to verify single checkmark!
+        visibleModelKeys = ["nous::", "provider-a::gpt-6.2-sol", "provider-a::DeepSeek-V4.1-Flash", "provider-b::gpt-6.2-sol", "provider-b::gemini-4-carbon"]
+        showAllModels = false
 
+        // 7 sessions in ops to test 5-item cap + expand button
         sessions = [
-            SessionSummary(
-                id: "demo-1",
-                title: "研究 | 家庭 NAS 上 Hermes 与 dsh 代理架构",
-                preview: "把它们列在一张表里看就不会混了",
-                source: "hermes-go",
-                model: "gemini-4-carbon",
-                startedAt: now - 7200,
-                lastActive: now - 120,
-                messageCount: 6,
-                toolCallCount: 4,
-                inputTokens: 98000,
-                outputTokens: 27000,
-                isActive: false,
-                cwd: "/srv/workspace/ops",
-                pinned: true,
-                unread: false,
-                archived: false
-            ),
-            SessionSummary(
-                id: "demo-2",
-                title: "巡检 | 每日 NAS 容器内存与磁盘水位",
-                preview: "内存占用 3.3 GiB，全部容器正常",
-                source: "cron",
-                model: "gemini-3.8-flash",
-                startedAt: now - 14400,
-                lastActive: now - 7200,
-                messageCount: 4,
-                toolCallCount: 2,
-                inputTokens: 12000,
-                outputTokens: 3200,
-                isActive: true,
-                cwd: "/srv/workspace/ops",
-                pinned: false,
-                unread: true,
-                archived: false
-            ),
-            SessionSummary(
-                id: "demo-3",
-                title: "功能 | HermesGo iOS 15.4 原生客户端适配",
-                preview: "已完成纯 SwiftUI iOS 15 底座搭建",
-                source: "hermes-go",
-                model: "gemini-4-carbon",
-                startedAt: now - 54000,
-                lastActive: now - 54000,
-                messageCount: 12,
-                toolCallCount: 9,
-                inputTokens: 210000,
-                outputTokens: 42000,
-                isActive: false,
-                cwd: "/srv/workspace/HermesGo",
-                pinned: false,
-                unread: false,
-                archived: false
-            ),
-            SessionSummary(
-                id: "demo-4",
-                title: "Docker | 配置 Nginx 反代与 WireGuard 路由",
-                preview: "已保留 DOMAIN-SUFFIX 直连规则",
-                source: "webapp",
-                model: "DeepSeek-V4-Pro",
-                startedAt: now - 64800,
-                lastActive: now - 64800,
-                messageCount: 8,
-                toolCallCount: 5,
-                inputTokens: 45000,
-                outputTokens: 11000,
-                isActive: false,
-                cwd: "/srv/docker",
-                pinned: false,
-                unread: false,
-                archived: false
-            )
+            SessionSummary(id: "demo-1", title: "让路由器的 wg 放行 UDP", preview: "已完成核查", model: "gpt-6.2-sol", startedAt: now - 3600, lastActive: now - 120, messageCount: 6, toolCallCount: 11, inputTokens: 120000, outputTokens: 25000, isActive: false, cwd: "/srv/workspace/ops", pinned: true, unread: false, archived: false),
+            SessionSummary(id: "demo-2", title: "巡检 | 每日 NAS 内存与磁盘水位", preview: "全部正常", model: "DeepSeek-V4.1-Flash", startedAt: now - 7200, lastActive: now - 7200, messageCount: 4, toolCallCount: 2, cwd: "/srv/workspace/ops", isActive: true, unread: true),
+            SessionSummary(id: "demo-3", title: "配置 Nginx 反代与 WireGuard 路由", preview: "已更新", startedAt: now - 18000, lastActive: now - 18000, messageCount: 8, cwd: "/srv/workspace/ops"),
+            SessionSummary(id: "demo-4", title: "检查 Docker 备份脚本执行结果", preview: "正常", startedAt: now - 36000, lastActive: now - 36000, messageCount: 2, cwd: "/srv/workspace/ops"),
+            SessionSummary(id: "demo-5", title: "优化 SSD 缓存与定时清理任务", preview: "完成", startedAt: now - 54000, lastActive: now - 54000, messageCount: 5, cwd: "/srv/workspace/ops"),
+            SessionSummary(id: "demo-6", title: "第六条会话（默认折叠）", preview: "折叠测试", startedAt: now - 86400, lastActive: now - 86400, messageCount: 3, cwd: "/srv/workspace/ops"),
+            SessionSummary(id: "demo-7", title: "第七条会话（默认折叠）", preview: "折叠测试", startedAt: now - 172800, lastActive: now - 172800, messageCount: 2, cwd: "/srv/workspace/ops"),
+            SessionSummary(id: "demo-8", title: "功能 | HermesGo iOS 15.4 适配", preview: "v0.1.1", startedAt: now - 40000, lastActive: now - 40000, messageCount: 10, cwd: "/srv/workspace/HermesGo")
         ]
-
-        archivedSessions = [
-            SessionSummary(
-                id: "demo-arch-1",
-                title: "历史 | Vaultwarden 证书续期脚本",
-                preview: "已归档",
-                source: "cli",
-                model: "DeepSeek-V4-Pro",
-                startedAt: now - 864000,
-                lastActive: now - 864000,
-                messageCount: 6,
-                cwd: "/srv/docker",
-                archived: true
-            )
-        ]
-
-        expandedWorkspaces = ["ops", "HermesGo"]
+        expandedWorkspaces = ["ops"]
         pinnedSessionIds = ["demo-1"]
 
         cronJobs = [
             CronJobItem(
                 id: "cron-1",
-                name: "夜间 Hermes 内存巡检",
-                schedule: "每天 04:00",
-                prompt: "检查 hermes-gateway 与 Docker 容器内存占用",
+                name: "每日账单与流量日报",
+                schedule: "0 9 * * *",
+                prompt: "",
+                script: "daily_report.py",
                 enabled: true,
                 paused: false,
-                lastRunAt: now - 36000,
-                nextRunAt: now + 50400,
-                lastStatus: "success"
+                state: "scheduled",
+                nextRunText: "12-18 09:00",
+                lastRunText: "12-17 09:00",
+                lastStatus: "success",
+                repeatInfo: "3/65 次"
             ),
             CronJobItem(
                 id: "cron-2",
                 name: "磁盘健康 SMART 摘要",
-                schedule: "每周日 09:00",
+                schedule: "0 9 * * 0",
                 prompt: "汇总主存储阵列的 SMART 状态",
-                enabled: true,
+                script: nil,
+                enabled: false,
                 paused: true,
-                lastRunAt: now - 259200,
-                nextRunAt: now + 345600,
-                lastStatus: "success"
+                state: "paused",
+                nextRunText: nil,
+                lastRunText: "12-13 09:00",
+                lastStatus: "success",
+                repeatInfo: nil
             )
         ]
 
-        // Start on the empty home view or active chat depending on launch arg
         if ProcessInfo.processInfo.arguments.contains("--uitest-chat") {
             selectedSessionId = "demo-1"
             loadDemoMessages(for: "demo-1")
+        }
+        if ProcessInfo.processInfo.arguments.contains("--uitest-staged-image") {
+            let renderer = UIGraphicsImageRenderer(size: CGSize(width: 180, height: 180))
+            let img = renderer.image { ctx in
+                UIColor(red: 0.10, green: 0.12, blue: 0.18, alpha: 1).setFill()
+                ctx.fill(CGRect(x: 0, y: 0, width: 180, height: 180))
+                UIColor(red: 0.36, green: 0.55, blue: 0.95, alpha: 1).setFill()
+                UIBezierPath(roundedRect: CGRect(x: 45, y: 45, width: 90, height: 90), cornerRadius: 20).fill()
+            }
+            stagedImages = [StagedImageAttachment(image: img, serverPath: "/tmp/demo.jpg", isUploading: false)]
         }
     }
 
     private func loadDemoMessages(for id: String) {
         let baseDate = Date().addingTimeInterval(-300)
         usage = SessionUsage(
-            model: "gemini-4-carbon",
-            provider: "vertex",
-            turns: 3,
+            model: currentModel,
+            provider: currentProvider,
+            turns: 2,
             calls: 14,
-            inputTokens: 980_000,
-            outputTokens: 220_000,
-            totalTokens: 1_200_000,
-            contextUsed: 24_000,
-            contextMax: 200_000,
-            contextPercent: 12,
-            cacheHitPct: 70,
-            avgTPS: 126
+            inputTokens: 110_000,
+            outputTokens: 35_000,
+            totalTokens: 145_000,
+            contextPercent: 18,
+            cacheHitPct: 72,
+            avgTPS: 128
         )
+
+        var tools: [ToolCallItem] = []
+        let samples: [(String, String)] = [
+            ("execute_code", "from hermes_tools import check_wg_status"),
+            ("vision_analyze", "请完整读出这张路由器配置截图中的端口规则"),
+            ("vision_analyze", "请完整转录第二张防火墙规则列表"),
+            ("read_file", "/srv/workspace/ops/README.md"),
+            ("search_files", "wg0 udp 51820 firewall"),
+            ("execute_code", "ssh router 'uci show firewall | grep wg'"),
+            ("web_fetch", "https://example.com/docs/wireguard-udp"),
+            ("edit_file", "/srv/workspace/ops/router.md"),
+            ("execute_code", "ping -c 3 192.168.1.10"),
+            ("read_file", "/etc/wireguard/wg0.conf"),
+            ("tool_search", "queries=(network diagnostics)")
+        ]
+        for (i, pair) in samples.enumerated() {
+            tools.append(ToolCallItem(
+                id: "tc-\(i)",
+                name: pair.0,
+                argsSummary: pair.1,
+                rawArgs: "{\"input\": \"\(pair.1)\"}",
+                status: .completed,
+                durationSeconds: 0.35 + Double(i) * 0.1,
+                summary: "执行完成",
+                resultText: "OK: step \(i + 1) succeeded with clean output.",
+                inlineDiff: nil,
+                progressPercent: nil,
+                progressMessage: nil
+            ))
+        }
 
         messages = [
             ChatMessage(
                 id: "m-1",
                 role: .user,
-                text: "帮我检查一下 NAS 上 Hermes Gateway 的运行状态，并整理一下手机端直连方案对比。",
+                text: "让路由器的 wg 放行 UDP，并整理成对比表。",
                 timestamp: baseDate
             ),
             ChatMessage(
                 id: "m-2",
                 role: .assistant,
                 text: """
-                已完成 NAS 实时核查，服务运行正常：
+                已完成 11 步排查并核实 `wg0` 防火墙规则：
 
-                - `hermes-gateway.service` 监听在 `0.0.0.0:9120`，版本为 `1.0.6`，延迟仅 `3 ms`。
-                - 在外地通过 WireGuard 回家后直接访问内网地址即可，无需公网转发或中转打洞。
+                - 已确认路由器 WAN 侧 UDP 转发规则处于开启状态。
+                - 过程条目已统一收拢到上方固定高度滚动容器中，默认折叠不刷屏。
 
-                ## 1. 手机端接入方案对比
+                ## 规则对比
 
-                把三种方案列在一张表里看就不会混了：
-
-                | 方案 | 最低系统 | 说明 |
+                | 区域 | 协议 | 状态 |
                 | --- | --- | --- |
-                | 方案 A：桌面端套壳 | iOS 15.0 | WKWebView 打包前端，触控一般 |
-                | 方案 B：社区原生降级 | iOS 18.0 | 强依赖新 API，改造成本高 |
-                | 方案 C：HermesGo 原生 | iOS 15.0 | 纯 SwiftUI 底座，巨魔直装（推荐） |
-
-                ```bash
-                curl -s http://192.168.1.10:9120/api/health
-                # {"ok":true,"version":"1.0.6","auth_required":true}
-                ```
-
-                接下来只需要在 **HermesGo** 里填入你的 NAS 内网地址和账号密码，就能通过 `/api/ws` 享受原生级流式对话体验。
+                | WAN → wg0 | UDP | 已放行 |
+                | wg0 → LAN | ALL | 已放行 |
+                | LAN → WAN | ALL | 默认允许 |
                 """,
-                reasoning: "用户已打通 WireGuard 内网互通，优先验证 9120 端口健康状态与鉴权方式，避免引入不必要的公网中转层。",
-                toolCalls: [
-                    ToolCallItem(
-                        id: "tc-1",
-                        name: "terminal",
-                        argsSummary: "systemctl --user status hermes-gateway --no-pager",
-                        rawArgs: "{\"command\": \"systemctl --user status hermes-gateway --no-pager\"}",
-                        status: .completed,
-                        durationSeconds: 0.42,
-                        summary: "active (running) · 184.2M memory",
-                        resultText: "● hermes-gateway.service - Hermes Agent Gateway\n   Active: active (running) since Thu 2026-12-17 04:00:02 CST\n   Memory: 184.2M",
-                        inlineDiff: nil,
-                        progressPercent: nil,
-                        progressMessage: nil
-                    )
-                ],
+                reasoning: "先检查路由器防火墙配置与 WireGuard 接口状态，确认 UDP 入站规则是否生效，再汇总结果。",
+                toolCalls: tools,
                 timestamp: baseDate.addingTimeInterval(24),
-                tokenCount: 125_000
+                tokenCount: 145_000
             )
         ]
-
-        if ProcessInfo.processInfo.arguments.contains("--uitest-approval") {
-            pendingApprovals = [
-                PendingApprovalRequest(
-                    id: "req-1",
-                    rpcId: .int(99),
-                    sessionId: id,
-                    requestId: "apr-1",
-                    kind: "command",
-                    command: "systemctl --user restart hermes-gateway.service",
-                    description: "重启 NAS 上的 Hermes Gateway 服务以应用新配置",
-                    path: nil,
-                    host: nil,
-                    risk: "将短暂中断正在进行的会话约 2 秒",
-                    choices: ["once", "session", "deny"]
-                )
-            ]
-        }
     }
 
-    private func simulateDemoReply(for text: String) {
-        if selectedSessionId == nil {
-            selectedSessionId = "demo-1"
-        }
-        messages.append(ChatMessage(role: .user, text: text))
-        let reply = ChatMessage(
+    private func simulateDemoReply(for text: String, images: [ChatImageItem] = []) {
+        if selectedSessionId == nil { selectedSessionId = "demo-1" }
+        messages.append(ChatMessage(role: .user, text: text, images: images))
+        messages.append(ChatMessage(
             role: .assistant,
-            text: "收到你的消息：「\(text)」。当前处于 UI 演示模式，连接真实 NAS 后将通过 `/api/ws` 实时流式返回结果。",
-            tokenCount: 1240
-        )
-        messages.append(reply)
+            text: "收到：「\(text.isEmpty ? "图片" : text)」（演示模式）。",
+            tokenCount: 820
+        ))
         updateTurnCount()
     }
 }

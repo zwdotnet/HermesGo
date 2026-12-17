@@ -7,7 +7,7 @@ final class HermesGoSnapshotTests: XCTestCase {
     }
 
     private func capture(_ name: String) {
-        RunLoop.current.run(until: Date().addingTimeInterval(0.6))
+        RunLoop.current.run(until: Date().addingTimeInterval(0.65))
         let screenshot = XCUIScreen.main.screenshot()
         let attachment = XCTAttachment(screenshot: screenshot)
         attachment.name = name
@@ -15,83 +15,50 @@ final class HermesGoSnapshotTests: XCTestCase {
         add(attachment)
     }
 
-    func testCaptureAllPrimaryScreens() throws {
-        // 1. Empty Home Screen (Dark)
+    func testCaptureV011Screens() throws {
+        // 1. Clean Empty Home Screen
         let app = XCUIApplication()
         app.launchArguments = ["--uitest-demo"]
         app.launch()
         XCTAssertTrue(app.buttons["nav_drawer_button"].waitForExistence(timeout: 10))
         capture("01_home_empty")
 
-        // 2. Open Sidebar Drawer
+        // 2. Sidebar Drawer (5-item folder cap + live 3ms + no dead stubs)
         app.buttons["nav_drawer_button"].tap()
-        capture("03_sidebar_drawer")
+        capture("06_sidebar_5cap")
 
-        // 3. Open Demo Chat Session
-        let demoRow = app.buttons["session_row_demo-1"]
-        if demoRow.waitForExistence(timeout: 5) {
-            demoRow.tap()
-        } else {
-            // Relaunch directly into chat mode if drawer tap missed
-            app.terminate()
-            app.launchArguments = ["--uitest-demo", "--uitest-chat"]
-            app.launch()
-            XCTAssertTrue(app.buttons["composer_model_button"].waitForExistence(timeout: 10))
-        }
-        capture("02_chat_dark")
-
-        // 4. Model Picker Popover
-        if app.buttons["composer_model_button"].waitForExistence(timeout: 5) {
-            app.buttons["composer_model_button"].tap()
-            capture("04_model_picker")
-            app.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.2)).tap()
-            RunLoop.current.run(until: Date().addingTimeInterval(0.3))
-        }
-
-        // 5. Plus Actions & Slash Commands Popover
-        if app.buttons["composer_plus_button"].waitForExistence(timeout: 5) {
-            app.buttons["composer_plus_button"].tap()
-            capture("05_actions_menu")
-            app.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.2)).tap()
-            RunLoop.current.run(until: Date().addingTimeInterval(0.3))
-        }
-
-        // 6. Permission Shield Popover
-        if app.buttons["composer_shield_button"].waitForExistence(timeout: 5) {
-            app.buttons["composer_shield_button"].tap()
-            capture("06_permissions_menu")
-            app.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.2)).tap()
-            RunLoop.current.run(until: Date().addingTimeInterval(0.3))
-        }
-
-        // 7. Settings Screen
-        if app.buttons["nav_drawer_button"].waitForExistence(timeout: 5) {
-            app.buttons["nav_drawer_button"].tap()
-            if app.buttons["sidebar_settings_button"].waitForExistence(timeout: 5) {
-                app.buttons["sidebar_settings_button"].tap()
-                capture("07_settings")
+        // 3. Cron Jobs full-width sheet via Settings
+        if app.buttons["sidebar_settings_button"].waitForExistence(timeout: 5) {
+            app.buttons["sidebar_settings_button"].tap()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+            if app.staticTexts["定时任务"].waitForExistence(timeout: 5) {
+                app.staticTexts["定时任务"].tap()
+                capture("07_cron_jobs")
             }
         }
-    }
+        app.terminate()
 
-    func testCaptureApprovalAndLightMode() throws {
-        // 8. Chat with inline Approval Card
-        let app = XCUIApplication()
-        app.launchArguments = ["--uitest-demo", "--uitest-chat", "--uitest-approval"]
+        // 4. Chat with 12-step process collapsed + staged image thumbnail inside composer
+        app.launchArguments = ["--uitest-demo", "--uitest-chat", "--uitest-staged-image"]
         app.launch()
-        XCTAssertTrue(app.buttons["nav_drawer_button"].waitForExistence(timeout: 10))
-        // Scroll down to show approval card
-        app.swipeUp()
-        capture("08_chat_approval")
+        XCTAssertTrue(app.buttons["composer_model_button"].waitForExistence(timeout: 10))
+        capture("02_chat_collapsed_process")
 
-        // 9. Switch to Light Theme
-        app.buttons["nav_drawer_button"].tap()
-        if app.buttons["sidebar_theme_toggle"].waitForExistence(timeout: 5) {
-            app.buttons["sidebar_theme_toggle"].tap()
-            // Close drawer by tapping right edge
-            let coord = app.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5))
-            coord.tap()
-            capture("09_chat_light")
+        // 5. Expand unified process container (bounded scrollable list)
+        if app.buttons["process_group_toggle"].waitForExistence(timeout: 5) {
+            app.buttons["process_group_toggle"].tap()
+            capture("03_chat_expanded_process")
+            app.buttons["process_group_toggle"].tap()
+        }
+
+        // 6. Stage 1: Reasoning Effort Slider popover (High purple particle gradient)
+        app.buttons["composer_model_button"].tap()
+        capture("04_reasoning_slider")
+
+        // 7. Stage 2: Full Model Picker (Nous hidden, duplicate model checked only once)
+        if app.buttons["model_settings_open_picker"].waitForExistence(timeout: 5) {
+            app.buttons["model_settings_open_picker"].tap()
+            capture("05_model_picker_dedup")
         }
     }
 }
