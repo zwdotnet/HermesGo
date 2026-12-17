@@ -372,10 +372,9 @@ struct NetworkReportContentView: View {
             if let diag = telemetry.lastDiagnostic {
                 VStack(alignment: .leading, spacing: 8) {
                     diagRow(
-                        label: "WS 底层 Ping（5 次）",
+                        label: "WS 底层 (5次)",
                         value: diag.wsAvgMs.map { avg in
-                            let detail = "(\(diag.wsMinMs ?? avg)–\(diag.wsMaxMs ?? avg) ms, 抖动 \(diag.wsJitterMs ?? 0) ms)"
-                            return "\(avg) ms \(detail)"
+                            "\(avg) ms (\(diag.wsMinMs ?? avg)–\(diag.wsMaxMs ?? avg), 抖动\(diag.wsJitterMs ?? 0))"
                         } ?? (diag.wsError ?? "未连接"),
                         ok: diag.wsAvgMs != nil
                     )
@@ -621,13 +620,10 @@ struct DiagnosticLogView: View {
                 }
             }
         }
-        .navigationTitle("运行与连接日志")
+        .navigationTitle("诊断日志")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
-                Button { reload() } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
                 Button {
                     UIPasteboard.general.string = filteredLines.joined(separator: "\n")
                     copiedHint = true
@@ -646,12 +642,21 @@ struct DiagnosticLogView: View {
                 } label: {
                     Image(systemName: "square.and.arrow.up")
                 }
-                Button(role: .destructive) {
-                    AppLogger.shared.clearLogs()
-                    reload()
-                    store.showToast("已清空日志")
+                Menu {
+                    Button {
+                        reload()
+                    } label: {
+                        Label("刷新日志", systemImage: "arrow.clockwise")
+                    }
+                    Button(role: .destructive) {
+                        AppLogger.shared.clearLogs()
+                        reload()
+                        store.showToast("已清空日志")
+                    } label: {
+                        Label("清空日志", systemImage: "trash")
+                    }
                 } label: {
-                    Image(systemName: "trash")
+                    Image(systemName: "ellipsis.circle")
                 }
             }
         }

@@ -326,9 +326,9 @@ struct MarkdownRendererView: View, Equatable {
                     inlineText(cell, baseFontSize: 14, isBoldContext: true)
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundColor(theme.textPrimary)
-                        .frame(width: widths[c], alignment: .leading)
-                        .padding(.horizontal, 14)
+                        .padding(.horizontal, 12)
                         .padding(.vertical, 11)
+                        .frame(width: widths[c], alignment: .leading)
                 }
             }
             .frame(width: totalWidth, alignment: .leading)
@@ -345,9 +345,9 @@ struct MarkdownRendererView: View, Equatable {
                             .font(.system(size: 14.5))
                             .foregroundColor(theme.textPrimary)
                             .lineSpacing(4)
-                            .frame(width: widths[c], alignment: .leading)
-                            .padding(.horizontal, 14)
+                            .padding(.horizontal, 12)
                             .padding(.vertical, 11)
+                            .frame(width: widths[c], alignment: .leading)
                     }
                 }
                 .frame(width: totalWidth, alignment: .leading)
