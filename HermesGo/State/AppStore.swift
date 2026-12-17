@@ -427,7 +427,7 @@ final class AppStore: ObservableObject {
         }
     }
 
-    private static func classifyChannel(_ path: NWPath) -> NetworkChannelKind {
+    private nonisolated static func classifyChannel(_ path: NWPath) -> NetworkChannelKind {
         if path.usesInterfaceType(.wiredEthernet) { return .wired }
         if path.usesInterfaceType(.wifi) { return .wifi }
         if path.usesInterfaceType(.cellular) { return .cellular }
