@@ -1,0 +1,437 @@
+import SwiftUI
+
+struct SidebarDrawerView: View {
+    @EnvironmentObject var store: AppStore
+    @Environment(\.colorScheme) private var colorScheme
+    let drawerWidth: CGFloat
+
+    @State private var isSearchVisible: Bool = false
+    @State private var renamingSession: SessionSummary?
+    @State private var renameDraft: String = ""
+    @State private var showRenameSheet: Bool = false
+
+    private var theme: AppTheme {
+        AppTheme(isDark: colorScheme == .dark)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Top bar: Pinned / starred quick link (Screenshot 2)
+            HStack {
+                Text("关注会话")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(theme.textSecondary)
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(theme.textTertiary)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
+            .padding(.bottom, 14)
+
+            // Tab switcher: 工作区 | 已归档 + search & refresh
+            HStack(spacing: 14) {
+                ForEach(SidebarTab.allCases, id: \.self) { tab in
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            store.sidebarTab = tab
+                        }
+                    } label: {
+                        Text(tab.rawValue)
+                            .font(.system(size: 15, weight: store.sidebarTab == tab ? .semibold : .regular))
+                            .foregroundColor(store.sidebarTab == tab ? theme.accent : theme.textSecondary)
+                    }
+                    .buttonStyle(.plain)
+
+                    if tab == .active {
+                        Rectangle()
+                            .fill(theme.divider)
+                            .frame(width: 1, height: 14)
+                    }
+                }
+
+                Spacer()
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        isSearchVisible.toggle()
+                        if !isSearchVisible { store.sessionSearchText = "" }
+                    }
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 16, weight: .regular))
+                        .foregroundColor(isSearchVisible ? theme.accent : theme.textSecondary)
+                        .frame(width: 30, height: 30)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    store.isCronSheetPresented = true
+                } label: {
+                    Image(systemName: "clock.arrow.2.circlepath")
+                        .font(.system(size: 15, weight: .regular))
+                        .foregroundColor(theme.textSecondary)
+                        .frame(width: 30, height: 30)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("定时任务")
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 10)
+
+            if isSearchVisible {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 13))
+                        .foregroundColor(theme.textTertiary)
+                    TextField("搜索会话或工作区...", text: $store.sessionSearchText)
+                        .font(.system(size: 14))
+                        .foregroundColor(theme.textPrimary)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                    if !store.sessionSearchText.isEmpty {
+                        Button {
+                            store.sessionSearchText = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 14))
+                                .foregroundColor(theme.textTertiary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(RoundedRectangle(cornerRadius: 10).fill(theme.surfaceElevated))
+                .padding(.horizontal, 14)
+                .padding(.bottom, 10)
+            }
+
+            // Host row with latency ms & green signal dot bar (Screenshot 2 signature detail!)
+            hostStatusHeader
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+
+            Divider()
+                .background(theme.divider)
+
+            // Scrollable workspace / session tree
+            ScrollView(.vertical, showsIndicators: false) {
+                LazyVStack(alignment: .leading, spacing: 4) {
+                    if store.isLoadingSessions && store.sessions.isEmpty {
+                        HStack {
+                            Spacer()
+                            ProgressView()
+                                .padding(.vertical, 32)
+                            Spacer()
+                        }
+                    } else if store.groupedWorkspaces.isEmpty {
+                        VStack(spacing: 8) {
+                            Image(systemName: "tray")
+                                .font(.system(size: 26))
+                                .foregroundColor(theme.textTertiary)
+                            Text(store.sidebarTab == .active ? "暂无会话" : "暂无已归档会话")
+                                .font(.system(size: 13))
+                                .foregroundColor(theme.textTertiary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 48)
+                    } else {
+                        ForEach(store.groupedWorkspaces, id: \.name) { group in
+                            workspaceSection(name: group.name, cwd: group.cwd, items: group.items)
+                        }
+                    }
+                }
+                .padding(.top, 8)
+                .padding(.bottom, 16)
+            }
+
+            Divider()
+                .background(theme.divider)
+
+            // Bottom footer: Logo + HermesGo + collapse + theme toggle + settings gear
+            HStack(spacing: 10) {
+                HermesLogoMark(size: 28)
+                Text("HermesGo")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(theme.textPrimary)
+
+                Spacer()
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        if store.expandedWorkspaces.isEmpty {
+                            store.expandedWorkspaces = Set(store.groupedWorkspaces.map { $0.name })
+                        } else {
+                            store.expandedWorkspaces.removeAll()
+                        }
+                    }
+                } label: {
+                    Image(systemName: store.expandedWorkspaces.isEmpty ? "chevron.down.2" : "chevron.up.2")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(theme.textSecondary)
+                        .frame(width: 34, height: 34)
+                        .background(Circle().fill(theme.surfaceElevated))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    store.toggleThemeQuick()
+                } label: {
+                    Image(systemName: colorScheme == .dark ? "moon.fill" : "sun.max.fill")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(theme.textPrimary)
+                        .frame(width: 34, height: 34)
+                        .background(Circle().fill(theme.surfaceElevated))
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("sidebar_theme_toggle")
+
+                Button {
+                    store.isSettingsPresented = true
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundColor(theme.textPrimary)
+                        .frame(width: 34, height: 34)
+                        .background(Circle().fill(theme.surfaceElevated))
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("sidebar_settings_button")
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+        }
+        .background(theme.sidebarBackground)
+        .sheet(isPresented: $showRenameSheet) {
+            renameSheetView
+        }
+    }
+
+    private var hostStatusHeader: some View {
+        HStack(spacing: 10) {
+            Button {
+                if let server = store.activeServer, !store.isDemoMode {
+                    Task { await store.connect(to: server) }
+                } else {
+                    store.isServerSetupPresented = true
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "server.rack")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundColor(store.connectionState.isConnected ? theme.textPrimary : theme.textTertiary)
+                    Text(store.activeServer?.name ?? "未配置主机")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(theme.textPrimary)
+                        .lineLimit(1)
+                }
+            }
+            .buttonStyle(.plain)
+
+            Spacer()
+
+            // Latency indicator + green segmented dots
+            if store.connectionState.isConnected, let ms = store.latencyMs {
+                VStack(spacing: 2) {
+                    Text("\(ms) ms")
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundColor(theme.textSecondary)
+                    HStack(spacing: 2) {
+                        ForEach(0..<10, id: \.self) { i in
+                            let activeBars = ms < 20 ? 10 : (ms < 60 ? 8 : (ms < 150 ? 6 : 4))
+                            let color: Color = ms < 100 ? theme.onlineGreen : theme.warningAmber
+                            RoundedRectangle(cornerRadius: 1)
+                                .fill(i < activeBars ? color : theme.textTertiary.opacity(0.3))
+                                .frame(width: 2.2, height: 3.5)
+                        }
+                    }
+                }
+            } else if case .connecting = store.connectionState {
+                ProgressView()
+                    .scaleEffect(0.7)
+            } else {
+                Text("离线")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(theme.dangerRed)
+            }
+
+            Button {
+                store.startNewSession()
+            } label: {
+                Image(systemName: "square.and.pencil")
+                    .font(.system(size: 16, weight: .regular))
+                    .foregroundColor(theme.textSecondary)
+                    .frame(width: 28, height: 28)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("sidebar_new_chat_button")
+        }
+    }
+
+    private func workspaceSection(name: String, cwd: String, items: [SessionSummary]) -> some View {
+        let isExpanded = store.expandedWorkspaces.contains(name) || !store.sessionSearchText.isEmpty
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 8) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        if store.expandedWorkspaces.contains(name) {
+                            store.expandedWorkspaces.remove(name)
+                        } else {
+                            store.expandedWorkspaces.insert(name)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 9) {
+                        Image(systemName: isExpanded ? "folder.fill" : "folder")
+                            .font(.system(size: 14, weight: .regular))
+                            .foregroundColor(theme.textSecondary)
+                        Text(name)
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundColor(theme.textPrimary)
+                            .lineLimit(1)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                Button {
+                    store.startNewSession(cwd: cwd)
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "plus.circle")
+                            .font(.system(size: 14))
+                        if isExpanded {
+                            Text("对话")
+                                .font(.system(size: 12))
+                        }
+                    }
+                    .foregroundColor(theme.textSecondary)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 9)
+
+            if isExpanded {
+                ForEach(items) { session in
+                    sessionRow(session)
+                }
+            }
+        }
+    }
+
+    private func sessionRow(_ session: SessionSummary) -> some View {
+        let isSelected = store.selectedSessionId == session.id
+        let isPinned = store.isPinned(session)
+        let showGreenDot = (session.unread == true) || (session.isActive == true)
+
+        return HStack(spacing: 8) {
+            if showGreenDot {
+                Circle()
+                    .fill(theme.onlineGreen)
+                    .frame(width: 6, height: 6)
+            } else {
+                Spacer().frame(width: 6)
+            }
+
+            Button {
+                Task { await store.openSession(id: session.id) }
+            } label: {
+                HStack(spacing: 6) {
+                    Text(session.displayTitle)
+                        .font(.system(size: 13.5, weight: isSelected ? .medium : .regular))
+                        .foregroundColor(isSelected ? theme.textPrimary : theme.textSecondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("session_row_\(session.id)")
+
+            if isSelected {
+                HStack(spacing: 10) {
+                    Menu {
+                        Button("重命名") {
+                            renamingSession = session
+                            renameDraft = session.displayTitle
+                            showRenameSheet = true
+                        }
+                        Button(session.archived == true ? "取消归档" : "归档") {
+                            Task { await store.archiveSession(session, archived: session.archived != true) }
+                        }
+                        Button("删除", role: .destructive) {
+                            Task { await store.deleteSession(session) }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 12))
+                            .foregroundColor(theme.textSecondary)
+                    }
+
+                    Button {
+                        Task { await store.deleteSession(session) }
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.system(size: 12))
+                            .foregroundColor(theme.textSecondary)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        store.togglePin(session)
+                    } label: {
+                        Image(systemName: isPinned ? "pin.fill" : "pin")
+                            .font(.system(size: 12))
+                            .foregroundColor(isPinned ? theme.accent : theme.textSecondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            } else {
+                Text(session.relativeTimeString)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(theme.textTertiary)
+                    .fixedSize()
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(isSelected ? theme.selectedRow : Color.clear)
+        )
+        .padding(.horizontal, 10)
+    }
+
+    private var renameSheetView: some View {
+        NavigationView {
+            VStack(spacing: 16) {
+                TextField("输入新的会话标题", text: $renameDraft)
+                    .textFieldStyle(.roundedBorder)
+                    .padding(.horizontal)
+                    .padding(.top, 20)
+                Spacer()
+            }
+            .navigationTitle("重命名会话")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { showRenameSheet = false }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        if let s = renamingSession {
+                            Task { await store.renameSession(s, to: renameDraft) }
+                        }
+                        showRenameSheet = false
+                    }
+                }
+            }
+        }
+        .navigationViewStyle(.stack)
+    }
+}

@@ -1,0 +1,183 @@
+name: Build HermesGo iOS IPA & UI Snapshots
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    name: Build Unsigned IPA (iOS 15.0+ / TrollStore)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen ldid
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned arm64 Release app
+        run: |
+          set -o pipefail
+          mkdir -p build
+          xcodebuild \
+            -project HermesGo.xcodeproj \
+            -scheme HermesGo \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            clean build | tee build/xcodebuild-release.log
+
+      - name: Package IPA for TrollStore
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/HermesGo.app"
+          test -d "$APP_PATH"
+          rm -rf build/Payload build/HermesGo-iOS15-TrollStore.ipa
+          mkdir -p build/Payload
+          cp -R "$APP_PATH" build/Payload/
+          # Remove any stale code signature and apply clean ad-hoc fake signature for TrollStore / sideloading
+          rm -rf build/Payload/HermesGo.app/_CodeSignature
+          ldid -S build/Payload/HermesGo.app/HermesGo
+          cd build
+          zip -qry HermesGo-iOS15-TrollStore.ipa Payload
+          ls -lh HermesGo-iOS15-TrollStore.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HermesGo-IPA
+          path: build/HermesGo-iOS15-TrollStore.ipa
+          retention-days: 30
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-build-log
+          path: build/xcodebuild-release.log
+
+  ui-screenshots:
+    name: Simulator UI Verification & Screenshots
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Select available iPhone Simulator
+        id: sim
+        run: |
+          SIM_ID=$(python3 - <<'PY'
+          import json, subprocess
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+          preferred = ["iPhone 16", "iPhone 16 Pro", "iPhone 15", "iPhone 15 Pro", "iPhone 14", "iPhone SE"]
+          candidates = []
+          for runtime, devices in data.get("devices", {}).items():
+              if "iOS" not in runtime:
+                  continue
+              for d in devices:
+                  if d.get("isAvailable"):
+                      candidates.append((runtime, d["name"], d["udid"]))
+          for pref in preferred:
+              matches = [c for c in candidates if c[1] == pref]
+              if matches:
+                  matches.sort(key=lambda x: x[0], reverse=True)
+                  print(matches[0][2])
+                  raise SystemExit(0)
+          if candidates:
+              candidates.sort(key=lambda x: x[0], reverse=True)
+              print(candidates[0][2])
+              raise SystemExit(0)
+          raise SystemExit(1)
+          PY
+          )
+          echo "udid=$SIM_ID" >> "$GITHUB_OUTPUT"
+          echo "Selected Simulator UDID: $SIM_ID"
+          xcrun simctl boot "$SIM_ID" || true
+          xcrun simctl ui "$SIM_ID" appearance dark || true
+          xcrun simctl status_bar "$SIM_ID" override --time "20:05" --batteryState charged --batteryLevel 100 --wifiBars 3 --cellularBars 4 || true
+
+      - name: Run XCUITest screenshot capture
+        run: |
+          set -o pipefail
+          rm -rf build/TestResults.xcresult build/screenshots build/screenshots_raw
+          mkdir -p build/screenshots
+          xcodebuild \
+            -project HermesGo.xcodeproj \
+            -scheme HermesGo \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination "id=${{ steps.sim.outputs.udid }}" \
+            -resultBundlePath build/TestResults.xcresult \
+            -derivedDataPath build/SimDerivedData \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGN_IDENTITY="-" \
+            DEVELOPMENT_TEAM="" \
+            test | tee build/xcodebuild-uitest.log
+
+      - name: Export PNG screenshots from xcresult
+        if: always()
+        run: |
+          mkdir -p build/screenshots_raw build/screenshots
+          if [ -d "build/TestResults.xcresult" ] && xcrun xcresulttool export attachments --path build/TestResults.xcresult --output-path build/screenshots_raw 2>/dev/null; then
+            python3 - <<'PY'
+          import json, os, shutil
+          manifest_path = "build/screenshots_raw/manifest.json"
+          if os.path.exists(manifest_path):
+              manifest = json.load(open(manifest_path))
+              for item in manifest:
+                  for att in item.get("attachments", []):
+                      src = os.path.join("build/screenshots_raw", att.get("exportedFileName", ""))
+                      suggested = att.get("suggestedHumanReadableName", "")
+                      if os.path.isfile(src) and src.lower().endswith(".png"):
+                          base = suggested.split("_0_")[0] if "_0_" in suggested else os.path.splitext(suggested)[0]
+                          if not base:
+                              base = os.path.splitext(os.path.basename(src))[0]
+                          dst = os.path.join("build/screenshots", base + ".png")
+                          shutil.copy2(src, dst)
+          # Fallback copy any pngs if manifest parsing yielded none
+          if not os.listdir("build/screenshots"):
+              for root, _, files in os.walk("build/screenshots_raw"):
+                  for f in files:
+                      if f.lower().endswith(".png"):
+                          shutil.copy2(os.path.join(root, f), os.path.join("build/screenshots", f))
+          PY
+          else
+            # Fallback for older xcresulttool
+            xcrun simctl io "${{ steps.sim.outputs.udid }}" screenshot build/screenshots/fallback_screen.png || true
+          fi
+          ls -lh build/screenshots
+
+      - name: Upload UI screenshots artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-screenshots
+          path: |
+            build/screenshots/*.png
+            build/xcodebuild-uitest.log
+          if-no-files-found: warn
+          retention-days: 14

@@ -1,0 +1,19 @@
+# Xcode & Build Artifacts
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+build/
+*.ipa
+*.dSYM.zip
+*.dSYM
+*.xcuserstate
+xcuserdata/
+
+# macOS / Windows
+.DS_Store
+Thumbs.db
+
+# Local secrets / test captures
+.env
+*.local
+screenshots_local/
