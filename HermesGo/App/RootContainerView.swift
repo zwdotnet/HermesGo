@@ -3,7 +3,9 @@ import SwiftUI
 struct RootContainerView: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.colorScheme) private var colorScheme
-    @GestureState private var dragTranslation: CGFloat = 0
+    // Use @State instead of @GestureState so release doesn't snap dragTranslation back to 0 before spring runs
+    @State private var dragTranslation: CGFloat = 0
+    @State private var dragAxisIsHorizontal: Bool? = nil
 
     private var theme: AppTheme {
         AppTheme(isDark: colorScheme == .dark)
@@ -71,44 +73,83 @@ struct RootContainerView: View {
             }
             .animation(.easeInOut(duration: 0.2), value: store.toastMessage)
             .simultaneousGesture(
-                DragGesture(minimumDistance: 22, coordinateSpace: .local)
-                    .updating($dragTranslation) { value, state, _ in
-                        let isHorizontal = abs(value.translation.width) > abs(value.translation.height) * 1.4
-                        guard isHorizontal else { return }
-                        if !store.isDrawerOpen && value.startLocation.x < 36 && value.translation.width > 0 {
-                            state = value.translation.width
-                        } else if store.isDrawerOpen && value.translation.width < 0 {
-                            state = value.translation.width
+                DragGesture(minimumDistance: 16, coordinateSpace: .local)
+                    .onChanged { value in
+                        let dx = value.translation.width
+                        let dy = value.translation.height
+                        if dragAxisIsHorizontal == nil {
+                            if abs(dx) > 10 || abs(dy) > 10 {
+                                dragAxisIsHorizontal = abs(dx) > abs(dy) * 1.35
+                            } else {
+                                return
+                            }
+                        }
+                        guard dragAxisIsHorizontal == true else { return }
+
+                        let next: CGFloat
+                        if !store.isDrawerOpen && value.startLocation.x < 40 {
+                            next = min(drawerWidth, max(0, dx))
+                        } else if store.isDrawerOpen {
+                            next = max(-drawerWidth, min(0, dx))
+                        } else {
+                            return
+                        }
+                        var t = Transaction()
+                        t.disablesAnimations = true
+                        withTransaction(t) {
+                            dragTranslation = next
                         }
                     }
                     .onEnded { value in
-                        let isHorizontal = abs(value.translation.width) > abs(value.translation.height) * 1.2
-                        guard isHorizontal else { return }
+                        let wasHorizontal = dragAxisIsHorizontal == true
+                        dragAxisIsHorizontal = nil
+                        guard wasHorizontal || dragTranslation != 0 else { return }
+
                         let predicted = value.predictedEndTranslation.width
-                        withAnimation(.interactiveSpring(response: 0.30, dampingFraction: 0.86)) {
-                            if !store.isDrawerOpen && value.startLocation.x < 36 && (value.translation.width > drawerWidth * 0.32 || predicted > 160) {
+                        var targetOpen = store.isDrawerOpen
+                        if !store.isDrawerOpen && value.startLocation.x < 40 {
+                            targetOpen = value.translation.width > drawerWidth * 0.28 || predicted > 150
+                        } else if store.isDrawerOpen {
+                            targetOpen = !(-value.translation.width > drawerWidth * 0.26 || predicted < -150)
+                        }
+
+                        withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.88)) {
+                            if targetOpen && !store.isDrawerOpen {
                                 store.activeOverlay = .none
-                                store.isDrawerOpen = true
-                            } else if store.isDrawerOpen && (-value.translation.width > drawerWidth * 0.28 || predicted < -160) {
-                                store.isDrawerOpen = false
                             }
+                            store.isDrawerOpen = targetOpen
+                            dragTranslation = 0
                         }
                     }
             )
+            .onChange(of: store.isDrawerOpen) { _ in
+                if dragAxisIsHorizontal == nil && dragTranslation != 0 {
+                    dragTranslation = 0
+                }
+            }
         }
         .sheet(isPresented: $store.isSettingsPresented) {
             SettingsView()
                 .environmentObject(store)
+                .environmentObject(store.telemetry)
                 .preferredColorScheme(store.colorSchemePreference.colorScheme)
         }
         .sheet(isPresented: $store.isServerSetupPresented) {
             ServerSetupView(editingProfile: nil)
                 .environmentObject(store)
+                .environmentObject(store.telemetry)
                 .preferredColorScheme(store.colorSchemePreference.colorScheme)
         }
         .sheet(isPresented: $store.isCronSheetPresented) {
             CronJobsView()
                 .environmentObject(store)
+                .environmentObject(store.telemetry)
+                .preferredColorScheme(store.colorSchemePreference.colorScheme)
+        }
+        .sheet(isPresented: $store.isNetworkReportPresented) {
+            NetworkReportView()
+                .environmentObject(store)
+                .environmentObject(store.telemetry)
                 .preferredColorScheme(store.colorSchemePreference.colorScheme)
         }
     }

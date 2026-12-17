@@ -4,8 +4,8 @@ import UIKit
 enum MarkdownBlock: Identifiable {
     case heading(id: Int, level: Int, text: String)
     case paragraph(id: Int, text: String)
-    case bulletItem(id: Int, text: String)
-    case numberedItem(id: Int, index: String, text: String)
+    case bulletItem(id: Int, indent: Int, text: String)
+    case numberedItem(id: Int, indent: Int, index: String, text: String)
     case blockquote(id: Int, text: String)
     case codeBlock(id: Int, language: String, code: String)
     case table(id: Int, headers: [String], rows: [[String]])
@@ -15,13 +15,20 @@ enum MarkdownBlock: Identifiable {
         switch self {
         case .heading(let id, _, _),
              .paragraph(let id, _),
-             .bulletItem(let id, _),
-             .numberedItem(let id, _, _),
+             .bulletItem(let id, _, _),
+             .numberedItem(let id, _, _, _),
              .blockquote(let id, _),
              .codeBlock(let id, _, _),
              .table(let id, _, _),
              .divider(let id):
             return id
+        }
+    }
+
+    var isList: Bool {
+        switch self {
+        case .bulletItem, .numberedItem: return true
+        default: return false
         }
     }
 }
@@ -32,21 +39,99 @@ struct FullscreenTablePayload: Identifiable {
     let rows: [[String]]
 }
 
-struct MarkdownRendererView: View {
+private final class CachedMarkdownBlocks: NSObject {
+    let blocks: [MarkdownBlock]
+    init(_ blocks: [MarkdownBlock]) { self.blocks = blocks }
+}
+
+private final class CachedInlineAttr: NSObject {
+    let attr: AttributedString
+    init(_ attr: AttributedString) { self.attr = attr }
+}
+
+/// DSH-inspired mobile-first Markdown renderer with cached block & inline parsing for silky iOS 15 scrolling.
+struct MarkdownRendererView: View, Equatable {
     let markdown: String
     let theme: AppTheme
     @State private var fullscreenTable: FullscreenTablePayload?
     @State private var copiedBlockId: Int?
 
+    static func == (lhs: MarkdownRendererView, rhs: MarkdownRendererView) -> Bool {
+        lhs.markdown == rhs.markdown && lhs.theme.isDark == rhs.theme.isDark
+    }
+
+    private static let blockCache: NSCache<NSString, CachedMarkdownBlocks> = {
+        let c = NSCache<NSString, CachedMarkdownBlocks>()
+        c.countLimit = 250
+        return c
+    }()
+
+    private static let inlineCache: NSCache<NSString, CachedInlineAttr> = {
+        let c = NSCache<NSString, CachedInlineAttr>()
+        c.countLimit = 800
+        return c
+    }()
+
+    private static let cjkBoldRegex = try? NSRegularExpression(pattern: #"\*\*([^\*\n]+?)\*\*"#)
+    private static let brRegex = try? NSRegularExpression(pattern: #"(?i)<br\s*/?>"#)
+
+    private var cachedBlocks: [MarkdownBlock] {
+        let key = markdown as NSString
+        if let hit = Self.blockCache.object(forKey: key) {
+            return hit.blocks
+        }
+        let parsed = Self.parse(markdown)
+        // Avoid caching tiny transient single-character streaming deltas
+        if markdown.count >= 4 {
+            Self.blockCache.setObject(CachedMarkdownBlocks(parsed), forKey: key)
+        }
+        return parsed
+    }
+
     var body: some View {
-        let blocks = Self.parse(markdown)
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(blocks) { block in
+        let blocks = cachedBlocks
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(blocks.enumerated()), id: \.element.id) { index, block in
+                let prev: MarkdownBlock? = index > 0 ? blocks[index - 1] : nil
                 blockView(block)
+                    .padding(.top, topSpacing(for: block, after: prev))
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .sheet(item: $fullscreenTable) { payload in
             FullscreenTableSheet(payload: payload, theme: theme)
+        }
+    }
+
+    // Generous vertical rhythm calibrated to DSH mobile reading hierarchy
+    private func topSpacing(for block: MarkdownBlock, after prev: MarkdownBlock?) -> CGFloat {
+        guard let prev = prev else { return 0 }
+        switch block {
+        case .heading(_, let level, _):
+            if level == 1 { return 24 }
+            if level == 2 { return 22 }
+            if level == 3 { return 18 }
+            return 14
+        case .divider:
+            return 18
+        case .bulletItem, .numberedItem:
+            if prev.isList { return 10 }
+            if case .heading = prev { return 10 }
+            return 12
+        case .codeBlock, .table:
+            if case .heading = prev { return 10 }
+            return 14
+        case .blockquote:
+            return 12
+        case .paragraph:
+            if case .heading(_, let level, _) = prev {
+                return level <= 2 ? 10 : 8
+            }
+            if prev.isList { return 14 }
+            if case .divider = prev { return 16 }
+            if case .table = prev { return 16 }
+            if case .codeBlock = prev { return 14 }
+            return 14
         }
     }
 
@@ -54,65 +139,79 @@ struct MarkdownRendererView: View {
     private func blockView(_ block: MarkdownBlock) -> some View {
         switch block {
         case .heading(_, let level, let text):
-            inlineText(text)
-                .font(.system(size: level == 1 ? 20 : (level == 2 ? 17.5 : 15.5), weight: .bold))
+            let size: CGFloat = level == 1 ? 22 : (level == 2 ? 19.5 : (level == 3 ? 17 : 16))
+            let weight: Font.Weight = level <= 2 ? .bold : .semibold
+            inlineText(text, baseFontSize: size, isBoldContext: true)
+                .font(.system(size: size, weight: weight))
                 .foregroundColor(theme.textPrimary)
-                .padding(.top, level == 1 ? 8 : 5)
-                .padding(.bottom, 1)
+                .lineSpacing(level <= 2 ? 5 : 4)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
 
         case .paragraph(_, let text):
-            inlineText(text)
-                .font(.system(size: 15.5))
+            inlineText(text, baseFontSize: 16, isBoldContext: false)
+                .font(.system(size: 16))
                 .foregroundColor(theme.textPrimary)
-                .lineSpacing(4.5)
+                .lineSpacing(6.5)
                 .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
 
-        case .bulletItem(_, let text):
-            HStack(alignment: .top, spacing: 8) {
-                Text("•")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundColor(theme.textSecondary)
-                    .padding(.top, 1)
-                inlineText(text)
-                    .font(.system(size: 15))
+        case .bulletItem(_, let indent, let text):
+            HStack(alignment: .top, spacing: 10) {
+                if indent > 0 {
+                    Circle()
+                        .stroke(theme.textTertiary, lineWidth: 1.1)
+                        .frame(width: 5, height: 5)
+                        .padding(.top, 8.5)
+                } else {
+                    Circle()
+                        .fill(theme.textTertiary)
+                        .frame(width: 5.5, height: 5.5)
+                        .padding(.top, 8.5)
+                }
+                inlineText(text, baseFontSize: 16, isBoldContext: false)
+                    .font(.system(size: 16))
                     .foregroundColor(theme.textPrimary)
-                    .lineSpacing(4)
+                    .lineSpacing(6.5)
                     .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
             }
-            .padding(.leading, 4)
+            .padding(.leading, CGFloat(min(indent, 3)) * 18 + 2)
 
-        case .numberedItem(_, let index, let text):
+        case .numberedItem(_, let indent, let index, let text):
             HStack(alignment: .top, spacing: 6) {
                 Text(index)
-                    .font(.system(size: 14.5, weight: .medium, design: .monospaced))
+                    .font(.system(size: 15.5, weight: .medium))
                     .foregroundColor(theme.textSecondary)
-                    .padding(.top, 1)
-                inlineText(text)
-                    .font(.system(size: 15))
+                    .frame(minWidth: 18, alignment: .leading)
+                inlineText(text, baseFontSize: 16, isBoldContext: false)
+                    .font(.system(size: 16))
                     .foregroundColor(theme.textPrimary)
-                    .lineSpacing(4)
+                    .lineSpacing(6.5)
                     .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
             }
-            .padding(.leading, 2)
+            .padding(.leading, CGFloat(min(indent, 3)) * 18)
 
         case .blockquote(_, let text):
-            HStack(spacing: 10) {
+            HStack(alignment: .top, spacing: 12) {
                 RoundedRectangle(cornerRadius: 1.5)
-                    .fill(theme.accent.opacity(0.6))
+                    .fill(theme.textTertiary.opacity(0.45))
                     .frame(width: 3)
-                inlineText(text)
-                    .font(.system(size: 14.5))
+                inlineText(text, baseFontSize: 15, isBoldContext: false)
+                    .font(.system(size: 15))
                     .foregroundColor(theme.textSecondary)
-                    .lineSpacing(3.5)
+                    .lineSpacing(5.5)
                     .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
             }
-            .padding(.vertical, 3)
+            .padding(.vertical, 2)
 
         case .codeBlock(let id, let language, let code):
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
                     Text(language.isEmpty ? "code" : language)
-                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
                         .foregroundColor(theme.textSecondary)
                     Spacer()
                     Button {
@@ -126,24 +225,25 @@ struct MarkdownRendererView: View {
                             Image(systemName: copiedBlockId == id ? "checkmark" : "doc.on.doc")
                                 .font(.system(size: 11))
                             Text(copiedBlockId == id ? "已复制" : "复制")
-                                .font(.system(size: 11.5))
+                                .font(.system(size: 12))
                         }
                         .foregroundColor(copiedBlockId == id ? theme.onlineGreen : theme.textSecondary)
                     }
                     .buttonStyle(.plain)
                 }
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 14)
                 .padding(.vertical, 8)
-                .background(theme.surfaceElevated.opacity(0.7))
+                .background(theme.surfaceElevated.opacity(0.75))
 
                 Divider().background(theme.divider)
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     Text(code)
-                        .font(.system(size: 13, design: .monospaced))
+                        .font(.system(size: 13.5, design: .monospaced))
                         .foregroundColor(theme.textPrimary)
+                        .lineSpacing(4)
                         .textSelection(.enabled)
-                        .padding(12)
+                        .padding(14)
                 }
             }
             .background(theme.codeBlockBackground)
@@ -161,38 +261,50 @@ struct MarkdownRendererView: View {
                         fullscreenTable = FullscreenTablePayload(headers: headers, rows: rows)
                     } label: {
                         Text("全屏查看")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.system(size: 12.5, weight: .medium))
                             .foregroundColor(theme.accent)
                     }
                     .buttonStyle(.plain)
                 }
 
+                // Stretch narrow tables to full available width (fixes right-side header band overhang)
+                let minTotalWidth = max(280, UIScreen.main.bounds.width - 36)
                 ScrollView(.horizontal, showsIndicators: false) {
-                    tableGrid(headers: headers, rows: rows)
+                    tableGrid(headers: headers, rows: rows, minTotalWidth: minTotalWidth)
                 }
-                .background(theme.surface.opacity(0.5))
+                .background(theme.isDark ? Color(hex: 0x16171B) : Color(hex: 0xFAFAFB))
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .stroke(theme.border, lineWidth: 0.8)
+                        .stroke(theme.divider, lineWidth: 0.8)
                 )
             }
 
         case .divider:
-            Divider().background(theme.divider).padding(.vertical, 4)
+            Rectangle()
+                .fill(theme.divider)
+                .frame(height: 0.8)
+                .frame(maxWidth: .infinity)
         }
     }
 
-    private func computeColumnWidths(headers: [String], rows: [[String]], colCount: Int) -> [CGFloat] {
-        (0..<colCount).map { c in
+    private func computeColumnWidths(headers: [String], rows: [[String]], colCount: Int, minTotalWidth: CGFloat) -> [CGFloat] {
+        var raw = (0..<colCount).map { c -> CGFloat in
             var maxLen = c < headers.count ? visualLength(headers[c]) : 4
-            for row in rows {
-                if c < row.count {
-                    maxLen = max(maxLen, visualLength(row[c].replacingOccurrences(of: "<br>", with: " ")))
+            for row in rows where c < row.count {
+                let cell = Self.replaceLineBreaks(row[c])
+                for seg in cell.components(separatedBy: "\n") {
+                    maxLen = max(maxLen, visualLength(seg))
                 }
             }
-            return min(210, max(82, CGFloat(maxLen) * 7.8 + 26))
+            return min(230, max(84, CGFloat(maxLen) * 8.2 + 28))
         }
+        let sum = raw.reduce(0, +)
+        if sum > 0 && sum < minTotalWidth {
+            let scale = minTotalWidth / sum
+            raw = raw.map { $0 * scale }
+        }
+        return raw
     }
 
     private func visualLength(_ text: String) -> Int {
@@ -203,56 +315,145 @@ struct MarkdownRendererView: View {
         return total
     }
 
-    private func tableGrid(headers: [String], rows: [[String]]) -> some View {
-        let colCount = max(headers.count, rows.map { $0.count }.max() ?? 1)
-        let widths = computeColumnWidths(headers: headers, rows: rows, colCount: colCount)
+    private func tableGrid(headers: [String], rows: [[String]], minTotalWidth: CGFloat) -> some View {
+        let colCount = max(1, max(headers.count, rows.map { $0.count }.max() ?? 1))
+        let widths = computeColumnWidths(headers: headers, rows: rows, colCount: colCount, minTotalWidth: minTotalWidth)
+        let totalWidth = widths.reduce(0, +)
         return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 0) {
+            HStack(alignment: .top, spacing: 0) {
                 ForEach(0..<colCount, id: \.self) { c in
                     let cell = c < headers.count ? headers[c] : ""
-                    inlineText(cell)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(theme.textSecondary)
+                    inlineText(cell, baseFontSize: 14, isBoldContext: true)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(theme.textPrimary)
                         .frame(width: widths[c], alignment: .leading)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 9)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
                 }
             }
-            .background(theme.surfaceElevated.opacity(0.55))
+            .frame(width: totalWidth, alignment: .leading)
+            .background(theme.isDark ? Color.white.opacity(0.04) : Color(hex: 0xF3F4F6))
 
             ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
-                Divider().background(theme.divider)
+                Rectangle()
+                    .fill(theme.divider)
+                    .frame(width: totalWidth, height: 0.7)
                 HStack(alignment: .top, spacing: 0) {
                     ForEach(0..<colCount, id: \.self) { c in
-                        let cell = c < row.count ? row[c].replacingOccurrences(of: "<br>", with: "\n") : ""
-                        inlineText(cell)
-                            .font(.system(size: 13.5))
+                        let cell = c < row.count ? Self.replaceLineBreaks(row[c]) : ""
+                        inlineText(cell, baseFontSize: 14.5, isBoldContext: false)
+                            .font(.system(size: 14.5))
                             .foregroundColor(theme.textPrimary)
+                            .lineSpacing(4)
                             .frame(width: widths[c], alignment: .leading)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 9)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 11)
                     }
                 }
+                .frame(width: totalWidth, alignment: .leading)
             }
         }
+        .frame(width: totalWidth, alignment: .leading)
     }
 
-    private func inlineText(_ raw: String) -> Text {
-        let cleaned = raw.replacingOccurrences(of: "<br>", with: "\n")
+    // MARK: - Inline Markdown (with CJK punctuation bold fix & subtle DSH inline code pill)
+
+    private func inlineText(_ raw: String, baseFontSize: CGFloat, isBoldContext: Bool) -> Text {
+        let cleaned = Self.replaceLineBreaks(raw)
+        let cacheKey = "\(theme.isDark ? "D" : "L")|\(Int(baseFontSize * 10))|\(isBoldContext ? "B" : "R")|\(cleaned)" as NSString
+        if let hit = Self.inlineCache.object(forKey: cacheKey) {
+            return Text(hit.attr)
+        }
+
+        // Pad inline backtick spans with thin space so background tint has clean breathing room like DSH
+        let prepared = Self.prepareInlineMarkdown(cleaned)
         if var attr = try? AttributedString(
-            markdown: cleaned,
+            markdown: prepared,
             options: AttributedString.MarkdownParsingOptions(
                 interpretedSyntax: .inlineOnlyPreservingWhitespace
             )
         ) {
-            for run in attr.runs {
-                if let intent = run.inlinePresentationIntent, intent.contains(.code) {
-                    attr[run.range].swiftUI.backgroundColor = theme.inlineCodeBackground
-                }
+            let codeSize = max(12.5, baseFontSize - 2.0)
+            let codeRanges = attr.runs.compactMap { $0.inlinePresentationIntent?.contains(.code) == true ? $0.range : nil }
+            let linkRanges = attr.runs.compactMap { $0.link != nil ? $0.range : nil }
+            for range in codeRanges {
+                attr[range].swiftUI.font = .system(size: codeSize, weight: isBoldContext ? .semibold : .regular, design: .monospaced)
+                attr[range].swiftUI.backgroundColor = theme.inlineCodeBackground
+            }
+            for range in linkRanges {
+                attr[range].swiftUI.foregroundColor = theme.accent
+                attr[range].swiftUI.underlineStyle = .single
+            }
+            // Fix leftover literal **「...」** / **（...）** that CommonMark flanking rules skipped
+            Self.applyFallbackCJKInlineEmphasis(&attr)
+            if cleaned.count >= 2 && cleaned.count < 2000 {
+                Self.inlineCache.setObject(CachedInlineAttr(attr), forKey: cacheKey)
             }
             return Text(attr)
         }
         return Text(cleaned)
+    }
+
+    private static func prepareInlineMarkdown(_ input: String) -> String {
+        guard input.contains("`") else { return input }
+        // Wrap single-backtick inline code contents with thin spaces without touching escaped backticks
+        var result = ""
+        result.reserveCapacity(input.count + 16)
+        var i = input.startIndex
+        while i < input.endIndex {
+            if input[i] == "`" {
+                let next = input.index(after: i)
+                if let close = input[next...].firstIndex(of: "`"), close > next {
+                    let inner = input[next..<close]
+                    if !inner.contains("\n") && !inner.isEmpty {
+                        result.append("`\u{2009}")
+                        result.append(contentsOf: inner)
+                        result.append("\u{2009}`")
+                        i = input.index(after: close)
+                        continue
+                    }
+                }
+            }
+            result.append(input[i])
+            i = input.index(after: i)
+        }
+        return result
+    }
+
+    private static func applyFallbackCJKInlineEmphasis(_ attr: inout AttributedString) {
+        let plain = String(attr.characters)
+        guard plain.contains("**"), let regex = cjkBoldRegex else { return }
+        let ns = plain as NSString
+        let matches = regex.matches(in: plain, range: NSRange(location: 0, length: ns.length))
+        for match in matches.reversed() {
+            guard match.numberOfRanges == 2,
+                  let fullRange = Range(match.range, in: plain),
+                  let innerRange = Range(match.range(at: 1), in: plain) else {
+                continue
+            }
+            let fullStartOff = plain.distance(from: plain.startIndex, to: fullRange.lowerBound)
+            let fullEndOff = plain.distance(from: plain.startIndex, to: fullRange.upperBound)
+            let innerStartOff = plain.distance(from: plain.startIndex, to: innerRange.lowerBound)
+            let innerEndOff = plain.distance(from: plain.startIndex, to: innerRange.upperBound)
+            let attrFullStart = attr.index(attr.startIndex, offsetByCharacters: fullStartOff)
+            let attrFullEnd = attr.index(attr.startIndex, offsetByCharacters: fullEndOff)
+            let attrInnerStart = attr.index(attr.startIndex, offsetByCharacters: innerStartOff)
+            let attrInnerEnd = attr.index(attr.startIndex, offsetByCharacters: innerEndOff)
+            // Skip matches inside code spans
+            let isCode = attr[attrFullStart..<attrFullEnd].runs.contains { $0.inlinePresentationIntent?.contains(.code) == true }
+            if isCode { continue }
+            var inner = AttributedString(attr[attrInnerStart..<attrInnerEnd])
+            var intent = inner.inlinePresentationIntent ?? []
+            intent.insert(.stronglyEmphasized)
+            inner.inlinePresentationIntent = intent
+            attr.replaceSubrange(attrFullStart..<attrFullEnd, with: inner)
+        }
+    }
+
+    private static func replaceLineBreaks(_ input: String) -> String {
+        guard input.contains("<"), let regex = brRegex else { return input }
+        let range = NSRange(input.startIndex..., in: input)
+        return regex.stringByReplacingMatches(in: input, range: range, withTemplate: "\n")
     }
 
     // MARK: - Block Parser
@@ -267,6 +468,24 @@ struct MarkdownRendererView: View {
         func makeId() -> Int {
             defer { nextId += 1 }
             return nextId
+        }
+
+        func leadingSpaces(_ s: String) -> Int {
+            var count = 0
+            for ch in s {
+                if ch == " " { count += 1 }
+                else if ch == "\t" { count += 2 }
+                else { break }
+            }
+            return count
+        }
+
+        func isNumberedStart(_ trimmed: String) -> (index: String, body: String)? {
+            guard let dotIdx = trimmed.firstIndex(of: "."), dotIdx > trimmed.startIndex else { return nil }
+            let prefix = trimmed[..<dotIdx]
+            let rest = trimmed[trimmed.index(after: dotIdx)...]
+            guard prefix.count <= 3, prefix.allSatisfy({ $0.isNumber }), rest.first == " " else { return nil }
+            return ("\(prefix).", String(rest.dropFirst()))
         }
 
         while i < lines.count {
@@ -299,10 +518,10 @@ struct MarkdownRendererView: View {
                 continue
             }
 
-            // Headings
+            // Headings (H1–H4)
             if trimmed.hasPrefix("#") {
                 let hashes = trimmed.prefix(while: { $0 == "#" })
-                let level = min(3, hashes.count)
+                let level = min(4, hashes.count)
                 let after = trimmed.dropFirst(hashes.count)
                 if after.first == " " {
                     blocks.append(.heading(id: makeId(), level: level, text: String(after.dropFirst())))
@@ -344,22 +563,20 @@ struct MarkdownRendererView: View {
                 continue
             }
 
-            // Bullet item
-            if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
-                blocks.append(.bulletItem(id: makeId(), text: String(trimmed.dropFirst(2))))
+            // Bullet item (supports nested indentation)
+            if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
+                let indent = leadingSpaces(line) / 2
+                blocks.append(.bulletItem(id: makeId(), indent: indent, text: String(trimmed.dropFirst(2))))
                 i += 1
                 continue
             }
 
             // Numbered item
-            if let dotIdx = trimmed.firstIndex(of: "."), dotIdx > trimmed.startIndex {
-                let prefix = trimmed[..<dotIdx]
-                let rest = trimmed[trimmed.index(after: dotIdx)...]
-                if prefix.allSatisfy({ $0.isNumber }) && rest.first == " " {
-                    blocks.append(.numberedItem(id: makeId(), index: "\(prefix).", text: String(rest.dropFirst())))
-                    i += 1
-                    continue
-                }
+            if let num = isNumberedStart(trimmed) {
+                let indent = leadingSpaces(line) / 2
+                blocks.append(.numberedItem(id: makeId(), indent: indent, index: num.index, text: num.body))
+                i += 1
+                continue
             }
 
             // Paragraph (collect consecutive plain lines)
@@ -368,8 +585,9 @@ struct MarkdownRendererView: View {
             while i < lines.count {
                 let nextTrim = lines[i].trimmingCharacters(in: .whitespaces)
                 if nextTrim.isEmpty || nextTrim.hasPrefix("```") || nextTrim.hasPrefix("#")
-                    || nextTrim.hasPrefix("- ") || nextTrim.hasPrefix("* ")
-                    || nextTrim.hasPrefix("> ") || nextTrim == "---" {
+                    || nextTrim.hasPrefix("- ") || nextTrim.hasPrefix("* ") || nextTrim.hasPrefix("• ")
+                    || nextTrim.hasPrefix("> ") || nextTrim == "---" || nextTrim == "***" || nextTrim == "___"
+                    || isNumberedStart(nextTrim) != nil {
                     break
                 }
                 if nextTrim.contains("|") && i + 1 < lines.count && isTableSeparator(lines[i + 1]) {
@@ -407,13 +625,13 @@ struct FullscreenTableSheet: View {
     var body: some View {
         NavigationView {
             ScrollView([.horizontal, .vertical]) {
-                let colCount = max(payload.headers.count, payload.rows.map { $0.count }.max() ?? 1)
+                let colCount = max(1, max(payload.headers.count, payload.rows.map { $0.count }.max() ?? 1))
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(spacing: 0) {
                         ForEach(0..<colCount, id: \.self) { c in
                             Text(c < payload.headers.count ? payload.headers[c] : "")
-                                .font(.system(size: 13.5, weight: .semibold))
-                                .foregroundColor(theme.textSecondary)
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(theme.textPrimary)
                                 .frame(width: 200, alignment: .leading)
                                 .padding(12)
                         }
@@ -424,10 +642,11 @@ struct FullscreenTableSheet: View {
                         Divider().background(theme.divider)
                         HStack(alignment: .top, spacing: 0) {
                             ForEach(0..<colCount, id: \.self) { c in
-                                let cell = c < row.count ? row[c].replacingOccurrences(of: "<br>", with: "\n") : ""
+                                let cell = c < row.count ? row[c].replacingOccurrences(of: "<br>", with: "\n").replacingOccurrences(of: "<br/>", with: "\n") : ""
                                 Text(cell)
-                                    .font(.system(size: 14))
+                                    .font(.system(size: 14.5))
                                     .foregroundColor(theme.textPrimary)
+                                    .lineSpacing(4)
                                     .textSelection(.enabled)
                                     .frame(width: 200, alignment: .leading)
                                     .padding(12)

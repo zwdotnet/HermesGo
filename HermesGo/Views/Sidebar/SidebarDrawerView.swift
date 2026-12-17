@@ -204,39 +204,13 @@ struct SidebarDrawerView: View {
 
             Spacer()
 
-            if store.connectionState.isConnected {
-                if let ms = store.latencyMs {
-                    VStack(spacing: 2) {
-                        Text("\(ms) ms")
-                            .font(.system(size: 10, weight: .medium, design: .monospaced))
-                            .foregroundColor(theme.textSecondary)
-                        HStack(spacing: 2) {
-                            ForEach(0..<10, id: \.self) { i in
-                                let activeBars = ms < 25 ? 10 : (ms < 70 ? 8 : (ms < 160 ? 6 : 4))
-                                let color: Color = ms < 100 ? theme.onlineGreen : theme.warningAmber
-                                RoundedRectangle(cornerRadius: 1)
-                                    .fill(i < activeBars ? color : theme.textTertiary.opacity(0.3))
-                                    .frame(width: 2.2, height: 3.5)
-                            }
-                        }
-                    }
-                } else {
-                    Text("在线")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(theme.onlineGreen)
+            SidebarLatencyBadge(
+                connectionState: store.connectionState,
+                theme: theme,
+                onTap: {
+                    store.isNetworkReportPresented = true
                 }
-            } else if store.connectionState.isConnectingOrReconnecting {
-                HStack(spacing: 5) {
-                    ProgressView().scaleEffect(0.62)
-                    Text("重连中")
-                        .font(.system(size: 11))
-                        .foregroundColor(theme.textSecondary)
-                }
-            } else {
-                Text("离线")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(theme.dangerRed)
-            }
+            )
 
             Button {
                 store.startNewSession()
@@ -450,5 +424,59 @@ struct SidebarDrawerView: View {
             }
         }
         .navigationViewStyle(.stack)
+    }
+}
+
+/// Isolated subview so 2-second ping updates only redraw this badge (never the full sidebar or chat list).
+private struct SidebarLatencyBadge: View {
+    @EnvironmentObject var telemetry: NetworkTelemetry
+    let connectionState: ConnectionState
+    let theme: AppTheme
+    let onTap: () -> Void
+
+    var body: some View {
+        Button(action: onTap) {
+            Group {
+                if connectionState.isConnected {
+                    if let ms = telemetry.latencyMs {
+                        VStack(spacing: 2) {
+                            Text("\(ms) ms")
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .foregroundColor(theme.textSecondary)
+                            HStack(spacing: 2) {
+                                ForEach(0..<10, id: \.self) { i in
+                                    let activeBars = ms < 25 ? 10 : (ms < 70 ? 8 : (ms < 160 ? 6 : 4))
+                                    let color: Color = ms < 100 ? theme.onlineGreen : theme.warningAmber
+                                    RoundedRectangle(cornerRadius: 1)
+                                        .fill(i < activeBars ? color : theme.textTertiary.opacity(0.3))
+                                        .frame(width: 2.2, height: 3.5)
+                                }
+                            }
+                        }
+                    } else {
+                        Text("在线")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(theme.onlineGreen)
+                    }
+                } else if connectionState.isConnectingOrReconnecting {
+                    HStack(spacing: 5) {
+                        ProgressView().scaleEffect(0.62)
+                        Text("重连中")
+                            .font(.system(size: 11))
+                            .foregroundColor(theme.textSecondary)
+                    }
+                } else {
+                    Text("离线")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(theme.dangerRed)
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("sidebar_ping_button")
+        .accessibilityLabel("网络报告")
     }
 }

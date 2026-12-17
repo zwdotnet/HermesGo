@@ -14,6 +14,7 @@ struct HermesGoApp: App {
         WindowGroup {
             RootContainerView()
                 .environmentObject(store)
+                .environmentObject(store.telemetry)
                 .preferredColorScheme(store.colorSchemePreference.colorScheme)
                 .onChange(of: scenePhase) { newPhase in
                     store.handleScenePhase(newPhase)

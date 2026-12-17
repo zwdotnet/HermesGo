@@ -7,7 +7,7 @@ final class HermesGoSnapshotTests: XCTestCase {
     }
 
     private func capture(_ name: String) {
-        RunLoop.current.run(until: Date().addingTimeInterval(0.65))
+        RunLoop.current.run(until: Date().addingTimeInterval(0.7))
         let screenshot = XCUIScreen.main.screenshot()
         let attachment = XCTAttachment(screenshot: screenshot)
         attachment.name = name
@@ -15,50 +15,45 @@ final class HermesGoSnapshotTests: XCTestCase {
         add(attachment)
     }
 
-    func testCaptureV011Screens() throws {
-        // 1. Clean Empty Home Screen
+    func testCaptureV012Screens() throws {
         let app = XCUIApplication()
-        app.launchArguments = ["--uitest-demo"]
+
+        // 1. Dark Chat: DSH typography + bold CJK + full-width table + staged image
+        app.launchArguments = ["--uitest-demo", "--uitest-chat", "--uitest-staged-image"]
         app.launch()
-        XCTAssertTrue(app.buttons["nav_drawer_button"].waitForExistence(timeout: 10))
-        capture("01_home_empty")
+        XCTAssertTrue(app.buttons["composer_model_button"].waitForExistence(timeout: 12))
+        capture("01_chat_dark_typography")
 
-        // 2. Sidebar Drawer (5-item folder cap + live 3ms + no dead stubs)
-        app.buttons["nav_drawer_button"].tap()
-        capture("06_sidebar_5cap")
-
-        // 3. Cron Jobs full-width sheet via Settings
-        if app.buttons["sidebar_settings_button"].waitForExistence(timeout: 5) {
-            app.buttons["sidebar_settings_button"].tap()
-            RunLoop.current.run(until: Date().addingTimeInterval(0.5))
-            if app.staticTexts["定时任务"].waitForExistence(timeout: 5) {
-                app.staticTexts["定时任务"].tap()
-                capture("07_cron_jobs")
-            }
+        // 2. Dark Reasoning Slider & Stage 2 Model Picker regression check
+        app.buttons["composer_model_button"].tap()
+        capture("06_reasoning_slider")
+        if app.buttons["model_settings_open_picker"].waitForExistence(timeout: 5) {
+            app.buttons["model_settings_open_picker"].tap()
+            capture("07_model_picker_dedup")
         }
         app.terminate()
 
-        // 4. Chat with 12-step process collapsed + staged image thumbnail inside composer
-        app.launchArguments = ["--uitest-demo", "--uitest-chat", "--uitest-staged-image"]
+        // 3. Light Chat: DSH light theme (pure white bg, grey bubble, typography) + 3-line wrapped composer
+        app.launchArguments = ["--uitest-demo", "--uitest-light", "--uitest-chat", "--uitest-long-draft"]
         app.launch()
-        XCTAssertTrue(app.buttons["composer_model_button"].waitForExistence(timeout: 10))
-        capture("02_chat_collapsed_process")
+        XCTAssertTrue(app.buttons["nav_drawer_button"].waitForExistence(timeout: 12))
+        capture("02_chat_light_typography")
 
-        // 5. Expand unified process container (bounded scrollable list)
-        if app.buttons["process_group_toggle"].waitForExistence(timeout: 5) {
-            app.buttons["process_group_toggle"].tap()
-            capture("03_chat_expanded_process")
-            app.buttons["process_group_toggle"].tap()
+        // 4. Open Sidebar -> tap ping badge -> Light Network Report (matching DSH screenshot 4)
+        app.buttons["nav_drawer_button"].tap()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.45))
+        if app.buttons["sidebar_ping_button"].waitForExistence(timeout: 5) {
+            app.buttons["sidebar_ping_button"].tap()
+            capture("03_network_report_light")
+
+            // 5. Scroll down to reveal channels & live diagnostics card, then open Diagnostic Log viewer
+            app.swipeUp()
+            capture("04_network_report_bottom")
+            if app.buttons["network_open_logs_button"].waitForExistence(timeout: 5) {
+                app.buttons["network_open_logs_button"].tap()
+                capture("05_diagnostic_logs")
+            }
         }
-
-        // 6. Stage 1: Reasoning Effort Slider popover (High purple particle gradient)
-        app.buttons["composer_model_button"].tap()
-        capture("04_reasoning_slider")
-
-        // 7. Stage 2: Full Model Picker (Nous hidden, duplicate model checked only once)
-        if app.buttons["model_settings_open_picker"].waitForExistence(timeout: 5) {
-            app.buttons["model_settings_open_picker"].tap()
-            capture("05_model_picker_dedup")
-        }
+        app.terminate()
     }
 }

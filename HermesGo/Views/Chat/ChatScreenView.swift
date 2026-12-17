@@ -10,8 +10,11 @@ struct ChatScreenView: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.colorScheme) private var colorScheme
 
-    @State private var inputHeight: CGFloat = 34
+    @State private var inputHeight: CGFloat = 36
     @State private var isAutoScrollEnabled: Bool = true
+    @State private var isUserDraggingList: Bool = false
+    @State private var isProgrammaticScrolling: Bool = false
+    @State private var scrollSettleTask: Task<Void, Never>?
     @State private var showImagePicker: Bool = false
     @State private var imagePickerSource: UIImagePickerController.SourceType = .photoLibrary
     @State private var compressUpload: Bool = true
@@ -296,13 +299,16 @@ struct ChatScreenView: View {
     private var messageListView: some View {
         ScrollViewReader { proxy in
             ScrollView(.vertical, showsIndicators: false) {
-                LazyVStack(alignment: .leading, spacing: 20) {
+                LazyVStack(alignment: .leading, spacing: 22) {
                     if store.isLoadingMessages && store.messages.isEmpty {
-                        HStack {
-                            Spacer()
-                            ProgressView().padding(.top, 48)
-                            Spacer()
+                        VStack(spacing: 10) {
+                            ProgressView()
+                            Text("加载会话中...")
+                                .font(.system(size: 13))
+                                .foregroundColor(theme.textTertiary)
                         }
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 96)
                     }
 
                     ForEach(store.messages) { message in
@@ -326,39 +332,112 @@ struct ChatScreenView: View {
                         HStack(spacing: 8) {
                             ProgressView().scaleEffect(0.7)
                             Text(status)
-                                .font(.system(size: 12.5))
+                                .font(.system(size: 13))
                                 .foregroundColor(theme.textSecondary)
                         }
                         .padding(.top, 2)
                     }
 
                     Color.clear
-                        .frame(height: 8)
+                        .frame(height: 12)
                         .id("BOTTOM_ANCHOR")
                         .onAppear { isAutoScrollEnabled = true }
-                        .onDisappear { isAutoScrollEnabled = false }
+                        .onDisappear {
+                            if !isProgrammaticScrolling {
+                                isAutoScrollEnabled = false
+                            }
+                        }
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 10)
-                .padding(.bottom, 16)
+                .padding(.horizontal, 18)
+                .padding(.top, 12)
+                .padding(.bottom, 20)
             }
-            .onTapGesture { hideKeyboard() }
-            .onChange(of: store.messages.count) { _ in
-                if isAutoScrollEnabled {
-                    withAnimation(.easeOut(duration: 0.2)) {
-                        proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
+            .background(theme.background)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 10)
+                    .onChanged { _ in
+                        isUserDraggingList = true
+                        isProgrammaticScrolling = false
+                        scrollSettleTask?.cancel()
                     }
+                    .onEnded { _ in
+                        isUserDraggingList = false
+                    }
+            )
+            .onTapGesture { hideKeyboard() }
+            .onAppear {
+                if !store.messages.isEmpty {
+                    performScrollToBottom(proxy: proxy, animated: false, settlePasses: true)
+                }
+            }
+            .onChange(of: store.selectedSessionId) { _ in
+                isAutoScrollEnabled = true
+                if !store.messages.isEmpty {
+                    performScrollToBottom(proxy: proxy, animated: false, settlePasses: true)
+                }
+            }
+            .onChange(of: store.scrollToBottomToken) { _ in
+                performScrollToBottom(proxy: proxy, animated: false, settlePasses: true)
+            }
+            .onChange(of: store.messages.count) { _ in
+                if isAutoScrollEnabled && !isUserDraggingList {
+                    performScrollToBottom(proxy: proxy, animated: false, settlePasses: true)
                 }
             }
             .onChange(of: store.messages.last?.text.count ?? 0) { _ in
-                if isAutoScrollEnabled && store.isStreaming {
+                if isAutoScrollEnabled && store.isStreaming && !isUserDraggingList {
                     proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: .hermesScrollToBottom)) { _ in
-                withAnimation(.easeOut(duration: 0.22)) {
-                    proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
+                performScrollToBottom(proxy: proxy, animated: true, settlePasses: true)
+            }
+            .onDisappear {
+                scrollSettleTask?.cancel()
+            }
+        }
+    }
+
+    /// Multi-pass scroll handles iOS 15 LazyVStack height estimation drift when switching into long chats.
+    private func performScrollToBottom(proxy: ScrollViewProxy, animated: Bool, settlePasses: Bool) {
+        scrollSettleTask?.cancel()
+        isAutoScrollEnabled = true
+        isProgrammaticScrolling = true
+        let lastId = store.messages.last?.id
+
+        let jump = {
+            if let lastId = lastId {
+                proxy.scrollTo(lastId, anchor: .bottom)
+            }
+            proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
+        }
+
+        if animated {
+            withAnimation(.easeOut(duration: 0.22)) { jump() }
+        } else {
+            jump()
+        }
+
+        guard settlePasses else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                isProgrammaticScrolling = false
+            }
+            return
+        }
+
+        scrollSettleTask = Task { @MainActor in
+            let delaysMs: [UInt64] = [60, 180, 380]
+            for delay in delaysMs {
+                try? await Task.sleep(nanoseconds: delay * 1_000_000)
+                if Task.isCancelled || isUserDraggingList { return }
+                if let currentLast = store.messages.last?.id {
+                    proxy.scrollTo(currentLast, anchor: .bottom)
                 }
+                proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
+            }
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            if !Task.isCancelled {
+                isProgrammaticScrolling = false
             }
         }
     }
@@ -378,14 +457,14 @@ struct ChatScreenView: View {
                     }
                     if !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Text(message.text)
-                            .font(.system(size: 15.5))
+                            .font(.system(size: 16))
                             .foregroundColor(theme.textPrimary)
-                            .lineSpacing(3.5)
+                            .lineSpacing(5)
                             .textSelection(.enabled)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 11)
                             .background(
-                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                RoundedRectangle(cornerRadius: 18, style: .continuous)
                                     .fill(theme.userBubble)
                             )
                     }
@@ -414,6 +493,7 @@ struct ChatScreenView: View {
 
                 if !message.text.isEmpty {
                     MarkdownRendererView(markdown: message.text, theme: theme)
+                        .equatable()
                 }
 
                 if let err = message.errorMessage, !err.isEmpty {
@@ -582,6 +662,7 @@ struct ChatScreenView: View {
                         Task { await store.sendCurrentMessage() }
                     }
                 )
+                .frame(maxWidth: .infinity)
                 .frame(height: inputHeight)
                 .padding(.horizontal, 4)
 
@@ -767,7 +848,7 @@ struct ChatScreenView: View {
     private var overlayPopovers: some View {
         let imgExtra: CGFloat = store.stagedImages.isEmpty ? 0 : 78
         let hasTelemetry = !isEmptyHome && store.usage.hasAnyMetric
-        let aboveComposerOffset: CGFloat = (hasTelemetry ? 124 : 106) + imgExtra + max(0, inputHeight - 34)
+        let aboveComposerOffset: CGFloat = (hasTelemetry ? 124 : 106) + imgExtra + max(0, inputHeight - 36)
         let aboveToolbarOffset: CGFloat = hasTelemetry ? 82 : 62
         Group {
             switch store.activeOverlay {

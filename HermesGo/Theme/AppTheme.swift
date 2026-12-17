@@ -28,11 +28,15 @@ struct AppTheme {
     let isDark: Bool
 
     var background: Color {
-        isDark ? Color(hex: 0x111113) : Color(hex: 0xF5F6F8)
+        isDark ? Color(hex: 0x111113) : Color(hex: 0xFFFFFF)
+    }
+
+    var groupedBackground: Color {
+        isDark ? Color(hex: 0x111113) : Color(hex: 0xF3F4F6)
     }
 
     var sidebarBackground: Color {
-        isDark ? Color(hex: 0x161618) : Color(hex: 0xECEEF2)
+        isDark ? Color(hex: 0x161618) : Color(hex: 0xF4F5F7)
     }
 
     var surface: Color {
@@ -40,7 +44,7 @@ struct AppTheme {
     }
 
     var surfaceElevated: Color {
-        isDark ? Color(hex: 0x242429) : Color(hex: 0xF0F2F6)
+        isDark ? Color(hex: 0x242429) : Color(hex: 0xF1F2F5)
     }
 
     var composerBackground: Color {
@@ -48,15 +52,15 @@ struct AppTheme {
     }
 
     var userBubble: Color {
-        isDark ? Color(hex: 0x25262B) : Color(hex: 0xE7EEFF)
+        isDark ? Color(hex: 0x23252B) : Color(hex: 0xF3F4F6)
     }
 
     var codeBlockBackground: Color {
-        isDark ? Color(hex: 0x18181C) : Color(hex: 0xF1F3F7)
+        isDark ? Color(hex: 0x18181C) : Color(hex: 0xF5F6F8)
     }
 
     var inlineCodeBackground: Color {
-        isDark ? Color(hex: 0x27282E) : Color(hex: 0xE6E9F0)
+        isDark ? Color(hex: 0x262830) : Color(hex: 0xF1F2F4)
     }
 
     var border: Color {
@@ -64,19 +68,19 @@ struct AppTheme {
     }
 
     var divider: Color {
-        isDark ? Color.white.opacity(0.06) : Color.black.opacity(0.06)
+        isDark ? Color.white.opacity(0.07) : Color.black.opacity(0.07)
     }
 
     var textPrimary: Color {
-        isDark ? Color(hex: 0xEAEAEF) : Color(hex: 0x141519)
+        isDark ? Color(hex: 0xECECEF) : Color(hex: 0x1A1A1C)
     }
 
     var textSecondary: Color {
-        isDark ? Color(hex: 0x95969E) : Color(hex: 0x5C5F6B)
+        isDark ? Color(hex: 0x95969E) : Color(hex: 0x5F6368)
     }
 
     var textTertiary: Color {
-        isDark ? Color(hex: 0x676870) : Color(hex: 0x8C909E)
+        isDark ? Color(hex: 0x676870) : Color(hex: 0x8E929B)
     }
 
     var accent: Color {

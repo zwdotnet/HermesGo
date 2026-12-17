@@ -4,6 +4,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @EnvironmentObject var store: AppStore
+    @EnvironmentObject var telemetry: NetworkTelemetry
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.presentationMode) private var presentationMode
 
@@ -14,7 +15,7 @@ struct SettingsView: View {
     var body: some View {
         NavigationView {
             ZStack {
-                theme.background.ignoresSafeArea()
+                theme.groupedBackground.ignoresSafeArea()
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 22) {
                         settingsGroup(title: "设备") {
@@ -83,10 +84,34 @@ struct SettingsView: View {
                             )
                         }
 
+                        settingsGroup(title: "诊断与日志") {
+                            NavigationLink(destination: NetworkReportContentView()) {
+                                settingsRow(
+                                    icon: "waveform.path.ecg",
+                                    title: "网络报告",
+                                    subtitle: "成功率、延迟抖动、按天统计与实时测速",
+                                    showChevron: true
+                                )
+                            }
+                            .buttonStyle(.plain)
+
+                            groupDivider
+
+                            NavigationLink(destination: DiagnosticLogView()) {
+                                settingsRow(
+                                    icon: "doc.text.magnifyingglass",
+                                    title: "运行与连接日志",
+                                    subtitle: "查看、复制与导出脱敏日志（支持文件 App 与巨魔提取）",
+                                    showChevron: true
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+
                         settingsGroup(title: "关于与连接") {
                             settingsRow(
                                 icon: "info.circle",
-                                title: "HermesGo v0.1.1",
+                                title: "HermesGo v0.1.2",
                                 subtitle: aboutSubtitle,
                                 showChevron: false
                             )
@@ -117,7 +142,7 @@ struct SettingsView: View {
 
     private var aboutSubtitle: String {
         let ver = store.serverVersion.isEmpty ? "未连接" : "v\(store.serverVersion)"
-        let lat = store.latencyMs.map { " · \($0) ms" } ?? ""
+        let lat = telemetry.latencyMs.map { " · \($0) ms" } ?? ""
         return "iOS 15+ 原生客户端 · 后端 \(ver)\(lat)"
     }
 
@@ -216,7 +241,7 @@ struct ServerManagementView: View {
 
     var body: some View {
         ZStack {
-            theme.background.ignoresSafeArea()
+            theme.groupedBackground.ignoresSafeArea()
             ScrollView {
                 VStack(spacing: 12) {
                     if store.servers.isEmpty {
@@ -317,7 +342,7 @@ struct ServerSetupView: View {
     var body: some View {
         NavigationView {
             ZStack {
-                theme.background.ignoresSafeArea()
+                theme.groupedBackground.ignoresSafeArea()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
                         VStack(spacing: 10) {
@@ -556,7 +581,7 @@ struct CronJobsContentView: View {
 
     var body: some View {
         ZStack {
-            theme.background.ignoresSafeArea()
+            theme.groupedBackground.ignoresSafeArea()
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(spacing: 12) {
                     if store.isLoadingCron && store.cronJobs.isEmpty {

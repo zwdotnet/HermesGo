@@ -578,7 +578,29 @@ struct ClarifyCardView: View {
     }
 }
 
-// MARK: - iOS 15 Auto-Growing Multiline TextView
+// MARK: - iOS 15 Auto-Growing Multiline TextView (Strict Horizontal Wrapping)
+
+final class WrappingUITextView: UITextView {
+    var onLayoutWidthChanged: ((CGFloat) -> Void)?
+    private var lastReportedWidth: CGFloat = 0
+
+    override var intrinsicContentSize: CGSize {
+        let width = bounds.width > 1 ? bounds.width : max(120, UIScreen.main.bounds.width - 64)
+        let fit = sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+        return CGSize(width: UIView.noIntrinsicMetric, height: fit.height)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let w = bounds.width
+        if w > 1 && abs(w - lastReportedWidth) > 0.5 {
+            lastReportedWidth = w
+            textContainer.size = CGSize(width: w - textContainerInset.left - textContainerInset.right, height: .greatestFiniteMagnitude)
+            invalidateIntrinsicContentSize()
+            onLayoutWidthChanged?(w)
+        }
+    }
+}
 
 struct AutoGrowingTextView: UIViewRepresentable {
     @Binding var text: String
@@ -588,58 +610,81 @@ struct AutoGrowingTextView: UIViewRepresentable {
     var placeholderColor: UIColor
     var enterToSend: Bool
     var onSend: () -> Void
-    var maxHeight: CGFloat = 128
+    var minHeight: CGFloat = 36
+    var maxHeight: CGFloat = 132
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
     }
 
-    func makeUIView(context: Context) -> UITextView {
-        let tv = UITextView()
+    func makeUIView(context: Context) -> WrappingUITextView {
+        let tv = WrappingUITextView()
         tv.delegate = context.coordinator
         tv.backgroundColor = .clear
-        tv.font = UIFont.systemFont(ofSize: 15.5)
+        tv.font = UIFont.systemFont(ofSize: 16)
         tv.textColor = textColor
         tv.tintColor = UIColor(red: 0.357, green: 0.553, blue: 0.949, alpha: 1.0)
         tv.isScrollEnabled = false
-        tv.textContainerInset = UIEdgeInsets(top: 6, left: 0, bottom: 6, right: 0)
+        tv.showsHorizontalScrollIndicator = false
+        tv.showsVerticalScrollIndicator = true
+        tv.alwaysBounceHorizontal = false
+        tv.textContainerInset = UIEdgeInsets(top: 7, left: 0, bottom: 7, right: 0)
         tv.textContainer.lineFragmentPadding = 0
+        tv.textContainer.lineBreakMode = .byWordWrapping
+        tv.textContainer.widthTracksTextView = true
+        tv.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        tv.setContentHuggingPriority(.defaultLow, for: .horizontal)
         tv.returnKeyType = enterToSend ? .send : .default
+        tv.onLayoutWidthChanged = { [weak tv, weak coord = context.coordinator] _ in
+            guard let tv = tv, let coord = coord else { return }
+            coord.parent.recalculateHeight(view: tv)
+        }
 
         let label = UILabel()
         label.text = placeholder
-        label.font = UIFont.systemFont(ofSize: 15.5)
+        label.font = UIFont.systemFont(ofSize: 16)
         label.textColor = placeholderColor
         label.numberOfLines = 1
+        label.lineBreakMode = .byTruncatingTail
         label.translatesAutoresizingMaskIntoConstraints = false
         tv.addSubview(label)
         NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: tv.leadingAnchor),
-            label.trailingAnchor.constraint(lessThanOrEqualTo: tv.trailingAnchor),
-            label.topAnchor.constraint(equalTo: tv.topAnchor, constant: 6)
+            label.leadingAnchor.constraint(equalTo: tv.frameLayoutGuide.leadingAnchor),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: tv.frameLayoutGuide.trailingAnchor),
+            label.topAnchor.constraint(equalTo: tv.frameLayoutGuide.topAnchor, constant: 7)
         ])
         context.coordinator.placeholderLabel = label
         return tv
     }
 
-    func updateUIView(_ uiView: UITextView, context: Context) {
+    func updateUIView(_ uiView: WrappingUITextView, context: Context) {
         context.coordinator.parent = self
-        if uiView.text != text {
+        if uiView.text != text && uiView.markedTextRange == nil {
             uiView.text = text
         }
         uiView.textColor = textColor
         uiView.returnKeyType = enterToSend ? .send : .default
         context.coordinator.placeholderLabel?.text = placeholder
         context.coordinator.placeholderLabel?.textColor = placeholderColor
-        context.coordinator.placeholderLabel?.isHidden = !text.isEmpty
+        context.coordinator.placeholderLabel?.isHidden = !uiView.text.isEmpty
         recalculateHeight(view: uiView)
     }
 
-    private func recalculateHeight(view: UITextView) {
-        let width = view.bounds.width > 0 ? view.bounds.width : UIScreen.main.bounds.width - 60
+    func recalculateHeight(view: UITextView) {
+        let maxContainerWidth = max(120, UIScreen.main.bounds.width - 60)
+        let width = (view.bounds.width > 1 && view.bounds.width <= maxContainerWidth + 40)
+            ? view.bounds.width
+            : maxContainerWidth
+        let textWidth = max(40, width - view.textContainerInset.left - view.textContainerInset.right)
+        if abs(view.textContainer.size.width - textWidth) > 0.5 {
+            view.textContainer.size = CGSize(width: textWidth, height: .greatestFiniteMagnitude)
+        }
         let fitting = view.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
-        let clamped = min(maxHeight, max(34, fitting.height))
-        view.isScrollEnabled = fitting.height > maxHeight
+        let clamped = min(maxHeight, max(minHeight, ceil(fitting.height)))
+        let shouldScroll = fitting.height > maxHeight + 1
+        if view.isScrollEnabled != shouldScroll {
+            view.isScrollEnabled = shouldScroll
+        }
         if abs(calculatedHeight - clamped) > 0.5 {
             DispatchQueue.main.async {
                 self.calculatedHeight = clamped
@@ -656,14 +701,17 @@ struct AutoGrowingTextView: UIViewRepresentable {
         }
 
         func textViewDidChange(_ textView: UITextView) {
-            parent.text = textView.text
-            placeholderLabel?.isHidden = !textView.text.isEmpty
+            parent.text = textView.text ?? ""
+            placeholderLabel?.isHidden = !(textView.text ?? "").isEmpty
             parent.recalculateHeight(view: textView)
+            if textView.isScrollEnabled {
+                textView.scrollRangeToVisible(textView.selectedRange)
+            }
         }
 
         func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
-            if parent.enterToSend && text == "\n" {
-                let trimmed = textView.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if parent.enterToSend && text == "\n" && textView.markedTextRange == nil {
+                let trimmed = (textView.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
                     parent.onSend()
                     return false

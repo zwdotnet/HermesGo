@@ -1,0 +1,715 @@
+import Foundation
+import SwiftUI
+
+// MARK: - Log Level
+
+enum AppLogLevel: String, CaseIterable, Identifiable {
+    case info = "INFO"
+    case net = "NET"
+    case rpc = "RPC"
+    case warn = "WARN"
+    case error = "ERROR"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .info: return "信息"
+        case .net: return "网络"
+        case .rpc: return "RPC"
+        case .warn: return "警告"
+        case .error: return "错误"
+        }
+    }
+}
+
+// MARK: - Rotating File-Backed Diagnostic Logger
+
+final class AppLogger {
+    static let shared = AppLogger()
+
+    private let queue = DispatchQueue(label: "dev.hermesgo.logger", qos: .utility)
+    private let maxFileBytes: UInt64 = 1_024 * 1_024 // 1 MB active + 1 MB backup
+    private let fileManager = FileManager.default
+    private let timestampFormatter: DateFormatter
+
+    let logsDirectoryURL: URL
+    let activeLogURL: URL
+    let backupLogURL: URL
+
+    /// In-memory ring buffer so `--uitest-demo` and instant tail views stay responsive without disk I/O
+    private var memoryLines: [String] = []
+    private let maxMemoryLines = 600
+    var isDemoMode: Bool = false
+
+    private init() {
+        let docs = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        self.logsDirectoryURL = docs.appendingPathComponent("Logs", isDirectory: true)
+        self.activeLogURL = logsDirectoryURL.appendingPathComponent("hermesgo.log")
+        self.backupLogURL = logsDirectoryURL.appendingPathComponent("hermesgo.log.1")
+
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        self.timestampFormatter = df
+
+        try? fileManager.createDirectory(at: logsDirectoryURL, withIntermediateDirectories: true)
+        // Load last ~200 lines into memory so prior session logs are immediately visible
+        self.memoryLines = Self.readTailLines(from: activeLogURL, maxBytes: 48 * 1024, maxLines: 250)
+    }
+
+    var exactFilePath: String {
+        activeLogURL.path
+    }
+
+    var relativeDisplayPath: String {
+        "Documents/Logs/hermesgo.log"
+    }
+
+    func log(_ level: AppLogLevel, _ category: String, _ message: String) {
+        let sanitized = Self.redactSecrets(message)
+        let now = Date()
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            let ts = self.timestampFormatter.string(from: now)
+            let singleLine = sanitized.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: " \\n ")
+            let line = "[\(ts)] [\(level.rawValue)] [\(category)] \(singleLine)"
+
+            self.memoryLines.append(line)
+            if self.memoryLines.count > self.maxMemoryLines {
+                self.memoryLines.removeFirst(self.memoryLines.count - self.maxMemoryLines)
+            }
+
+            guard !self.isDemoMode else { return }
+            self.appendLineToDisk(line + "\n")
+        }
+    }
+
+    func info(_ category: String, _ message: String) { log(.info, category, message) }
+    func net(_ category: String, _ message: String) { log(.net, category, message) }
+    func rpc(_ category: String, _ message: String) { log(.rpc, category, message) }
+    func warn(_ category: String, _ message: String) { log(.warn, category, message) }
+    func error(_ category: String, _ message: String) { log(.error, category, message) }
+
+    private func appendLineToDisk(_ lineWithNewline: String) {
+        guard let data = lineWithNewline.data(using: .utf8) else { return }
+        if !fileManager.fileExists(atPath: logsDirectoryURL.path) {
+            try? fileManager.createDirectory(at: logsDirectoryURL, withIntermediateDirectories: true)
+        }
+        if let attrs = try? fileManager.attributesOfItem(atPath: activeLogURL.path),
+           let size = attrs[.size] as? UInt64,
+           size + UInt64(data.count) > maxFileBytes {
+            try? fileManager.removeItem(at: backupLogURL)
+            try? fileManager.moveItem(at: activeLogURL, to: backupLogURL)
+        }
+        if !fileManager.fileExists(atPath: activeLogURL.path) {
+            fileManager.createFile(atPath: activeLogURL.path, contents: data)
+            return
+        }
+        if let handle = try? FileHandle(forWritingTo: activeLogURL) {
+            defer { try? handle.close() }
+            if #available(iOS 13.4, *) {
+                _ = try? handle.seekToEnd()
+                try? handle.write(contentsOf: data)
+            } else {
+                handle.seekToEndOfFile()
+                handle.write(data)
+            }
+        }
+    }
+
+    func readRecentLines(maxLines: Int = 500) -> [String] {
+        queue.sync {
+            if isDemoMode || memoryLines.count >= maxLines {
+                return Array(memoryLines.suffix(maxLines))
+            }
+            var combined = Self.readTailLines(from: backupLogURL, maxBytes: 40 * 1024, maxLines: maxLines)
+            combined.append(contentsOf: Self.readTailLines(from: activeLogURL, maxBytes: 140 * 1024, maxLines: maxLines))
+            if combined.isEmpty {
+                return Array(memoryLines.suffix(maxLines))
+            }
+            return Array(combined.suffix(maxLines))
+        }
+    }
+
+    func copyableTailText(maxLines: Int = 400) -> String {
+        let header = "=== HermesGo Diagnostic Log (\(relativeDisplayPath)) ==="
+        let lines = readRecentLines(maxLines: maxLines)
+        return ([header] + lines).joined(separator: "\n")
+    }
+
+    func exportFileURLs() -> [URL] {
+        queue.sync {
+            var urls: [URL] = []
+            if fileManager.fileExists(atPath: activeLogURL.path) {
+                urls.append(activeLogURL)
+            }
+            if fileManager.fileExists(atPath: backupLogURL.path) {
+                urls.append(backupLogURL)
+            }
+            let metricsURL = NetworkMetricsStore.shared.metricsFileURL
+            if fileManager.fileExists(atPath: metricsURL.path) {
+                urls.append(metricsURL)
+            }
+            return urls
+        }
+    }
+
+    func totalSizeDescription() -> String {
+        queue.sync {
+            var total: UInt64 = 0
+            for url in [activeLogURL, backupLogURL, NetworkMetricsStore.shared.metricsFileURL] {
+                if let attrs = try? fileManager.attributesOfItem(atPath: url.path),
+                   let size = attrs[.size] as? UInt64 {
+                    total += size
+                }
+            }
+            if total < 1024 { return "\(total) B" }
+            if total < 1024 * 1024 { return String(format: "%.1f KB", Double(total) / 1024.0) }
+            return String(format: "%.2f MB", Double(total) / (1024.0 * 1024.0))
+        }
+    }
+
+    func clearLogs() {
+        queue.sync {
+            memoryLines.removeAll()
+            guard !isDemoMode else { return }
+            try? fileManager.removeItem(at: activeLogURL)
+            try? fileManager.removeItem(at: backupLogURL)
+        }
+        info("Logger", "日志已清空")
+    }
+
+    func seedDemoLines() {
+        queue.sync {
+            isDemoMode = true
+            let base = Date()
+            let items: [(Double, AppLogLevel, String, String)] = [
+                (-180, .info, "App", "HermesGo v0.1.2 (3) started"),
+                (-179.8, .net, "HTTP", "GET /api/health -> 200 (4 ms)"),
+                (-179.6, .net, "HTTP", "POST /api/auth/ws-ticket -> 200 (3 ms)"),
+                (-179.5, .net, "WS", "connecting ws://server.local/api/ws"),
+                (-179.4, .net, "WS", "connected (protocol=none)"),
+                (-179.3, .rpc, "WS", "-> client.capabilities keys=[client, server_requests]"),
+                (-179.3, .rpc, "WS", "-> runtime.describe keys=[]"),
+                (-179.1, .net, "HTTP", "GET /api/sessions -> 200 (8 ms, 4.2 KB)"),
+                (-178.9, .rpc, "WS", "<- session.resume ok sid=local-8a2f... rev=12 gen=4 (210 ms)"),
+                (-120.0, .net, "Ping", "WS probe ok rtt=3 ms channel=wifi"),
+                (-42.5, .rpc, "WS", "-> prompt.submit sid=local-8a2f... submission_id=9c31... textLen=28"),
+                (-42.3, .rpc, "WS", "<- prompt.submit ok status=admitted gen=5 (14 ms)"),
+                (-18.2, .warn, "Ping", "slow WS probe rtt=118 ms channel=wifi"),
+                (-12.0, .net, "Ping", "WS probe ok rtt=3 ms channel=wifi")
+            ]
+            memoryLines = items.map { offset, level, cat, msg in
+                let ts = timestampFormatter.string(from: base.addingTimeInterval(offset))
+                return "[\(ts)] [\(level.rawValue)] [\(cat)] \(msg)"
+            }
+        }
+    }
+
+    // MARK: - Formatting & Redaction
+
+    static func summarizeParams(_ params: [String: Any]) -> String {
+        guard !params.isEmpty else { return "{}" }
+        let sensitiveKeys: Set<String> = ["password", "api_key", "token", "secret", "ticket", "authorization", "cookie", "data_base64", "grant"]
+        let parts = params.keys.sorted().map { key -> String in
+            let lower = key.lowercased()
+            if sensitiveKeys.contains(lower) || lower.contains("token") || lower.contains("secret") || lower.contains("password") {
+                return "\(key)=[REDACTED]"
+            }
+            let val = params[key]
+            if let s = val as? String {
+                if key == "text" || key == "content" || key == "answer" || key == "api_text" {
+                    return "\(key)=<\(s.count) chars>"
+                }
+                if s.hasPrefix("data:image/") {
+                    return "\(key)=<data-uri \(s.count) chars>"
+                }
+                if s.count > 64 {
+                    return "\(key)=\"\(s.prefix(48))...(\(s.count))\""
+                }
+                return "\(key)=\"\(s)\""
+            }
+            if let b = val as? Bool { return "\(key)=\(b)" }
+            if let n = val as? NSNumber { return "\(key)=\(n)" }
+            if let arr = val as? [Any] { return "\(key)=[\(arr.count) items]" }
+            if let dict = val as? [String: Any] { return "\(key)={\(dict.keys.sorted().joined(separator: ","))}" }
+            return "\(key)=<any>"
+        }
+        return "{" + parts.joined(separator: ", ") + "}"
+    }
+
+    static func redactSecrets(_ input: String) -> String {
+        var text = input
+        // Redact query secrets: ?ticket=... or &token=...
+        let patterns = [
+            #"(?i)([?&](?:ticket|token|api_key|key|secret|password)=)[^&\s\"]+"#,
+            #"(?i)(Bearer\s+)[A-Za-z0-9._\-~+/=]+"#,
+            #"(?i)("?(?:password|api_key|token|secret|ticket)"?\s*[:=]\s*"?)[^",}\s]+"#
+        ]
+        for pattern in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern) {
+                let range = NSRange(text.startIndex..., in: text)
+                text = regex.stringByReplacingMatches(in: text, range: range, withTemplate: "$1[REDACTED]")
+            }
+        }
+        if let dataUriRegex = try? NSRegularExpression(pattern: #"data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]{32,}"#) {
+            let range = NSRange(text.startIndex..., in: text)
+            text = dataUriRegex.stringByReplacingMatches(in: text, range: range, withTemplate: "[data-uri-redacted]")
+        }
+        return text
+    }
+
+    private static func readTailLines(from url: URL, maxBytes: UInt64, maxLines: Int) -> [String] {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return [] }
+        defer { try? handle.close() }
+        let fileSize: UInt64
+        if #available(iOS 13.4, *) {
+            fileSize = (try? handle.seekToEnd()) ?? 0
+        } else {
+            fileSize = handle.seekToEndOfFile()
+        }
+        guard fileSize > 0 else { return [] }
+        let offset = fileSize > maxBytes ? fileSize - maxBytes : 0
+        if #available(iOS 13.4, *) {
+            try? handle.seek(toOffset: offset)
+        } else {
+            handle.seek(toFileOffset: offset)
+        }
+        let data = handle.readDataToEndOfFile()
+        guard let content = String(data: data, encoding: .utf8) else { return [] }
+        var lines = content.components(separatedBy: "\n").filter { !$0.isEmpty }
+        if offset > 0 && !lines.isEmpty {
+            lines.removeFirst() // drop partial leading line
+        }
+        return Array(lines.suffix(maxLines))
+    }
+}
+
+// MARK: - Live Telemetry (Isolated ObservableObject so 2s pings never re-render chat views)
+
+enum NetworkChannelKind: String, Codable, CaseIterable {
+    case wifi
+    case cellular
+    case wired
+    case other
+
+    var displayName: String {
+        switch self {
+        case .wifi: return "局域网 Wi-Fi"
+        case .cellular: return "蜂窝流量"
+        case .wired: return "有线网络"
+        case .other: return "VPN / 其他"
+        }
+    }
+
+    var shortName: String {
+        switch self {
+        case .wifi: return "Wi-Fi"
+        case .cellular: return "蜂窝"
+        case .wired: return "有线"
+        case .other: return "VPN/其他"
+        }
+    }
+
+    var iconName: String {
+        switch self {
+        case .wifi: return "wifi"
+        case .cellular: return "antenna.radiowaves.left.and.right"
+        case .wired: return "cable.connector"
+        case .other: return "network"
+        }
+    }
+}
+
+struct LiveDiagnosticResult: Equatable {
+    let measuredAt: Date
+    let wsPingSamples: [Int]
+    let wsError: String?
+    let rpcPingMs: Int?
+    let rpcError: String?
+    let httpHealthMs: Int?
+    let httpError: String?
+
+    var wsAvgMs: Int? {
+        guard !wsPingSamples.isEmpty else { return nil }
+        return Int((Double(wsPingSamples.reduce(0, +)) / Double(wsPingSamples.count)).rounded())
+    }
+
+    var wsMinMs: Int? { wsPingSamples.min() }
+    var wsMaxMs: Int? { wsPingSamples.max() }
+
+    var wsJitterMs: Int? {
+        guard wsPingSamples.count >= 2 else { return nil }
+        var diffSum = 0
+        for i in 1..<wsPingSamples.count {
+            diffSum += abs(wsPingSamples[i] - wsPingSamples[i - 1])
+        }
+        return Int((Double(diffSum) / Double(wsPingSamples.count - 1)).rounded())
+    }
+}
+
+@MainActor
+final class NetworkTelemetry: ObservableObject {
+    @Published var latencyMs: Int?
+    @Published var lastRpcPingMs: Int?
+    @Published var channel: NetworkChannelKind = .wifi
+    @Published var isNetworkSatisfied: Bool = true
+    @Published var reconnectCount: Int = 0
+    @Published var lastDisconnectReason: String?
+    @Published var lastErrorSummary: String?
+    @Published var recentSamples: [Int] = [] // last 30 successful RTTs in ms
+    @Published var lastDiagnostic: LiveDiagnosticResult?
+    @Published var isRunningDiagnostic: Bool = false
+
+    func recordSuccess(_ ms: Int) {
+        if latencyMs != ms {
+            latencyMs = ms
+        }
+        recentSamples.append(ms)
+        if recentSamples.count > 30 {
+            recentSamples.removeFirst(recentSamples.count - 30)
+        }
+    }
+
+    var currentJitterMs: Int? {
+        guard recentSamples.count >= 2 else { return nil }
+        var diffSum = 0
+        for i in 1..<recentSamples.count {
+            diffSum += abs(recentSamples[i] - recentSamples[i - 1])
+        }
+        return Int((Double(diffSum) / Double(recentSamples.count - 1)).rounded())
+    }
+}
+
+// MARK: - Persistent Network Metrics Store (Status, RTT & Channel Only — No URLs or Content)
+
+struct NetworkProbeSample: Codable {
+    let ts: TimeInterval
+    let ok: Bool
+    let rttMs: Int?
+    let channel: String
+}
+
+enum NetworkHealthGrade {
+    case good
+    case fluctuating
+    case issue
+    case empty
+
+    var label: String {
+        switch self {
+        case .good: return "正常"
+        case .fluctuating: return "有波动"
+        case .issue: return "有问题"
+        case .empty: return "暂无数据"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .good: return Color(hex: 0x22C55E)
+        case .fluctuating: return Color(hex: 0xF59E0B)
+        case .issue: return Color(hex: 0xEF4444)
+        case .empty: return Color(hex: 0x8E8E93)
+        }
+    }
+}
+
+struct DailyMetricBucket: Identifiable {
+    let id: String
+    let label: String
+    let total: Int
+    let success: Int
+
+    var rate: Int {
+        guard total > 0 else { return 0 }
+        return Int((Double(success) * 100.0 / Double(total)).rounded())
+    }
+}
+
+struct ChannelMetricBucket: Identifiable {
+    let id: String
+    let channel: NetworkChannelKind
+    let total: Int
+    let success: Int
+    let avgMs: Int?
+
+    var rate: Int {
+        guard total > 0 else { return 0 }
+        return Int((Double(success) * 100.0 / Double(total)).rounded())
+    }
+}
+
+struct NetworkReportSummary {
+    let days: Int
+    let grade: NetworkHealthGrade
+    let headline: String
+    let dateRangeText: String
+    let totalCount: Int
+    let successCount: Int
+    let successRate: Int
+    let avgMs: Int?
+    let minMs: Int?
+    let maxMs: Int?
+    let jitterMs: Int?
+    let dailyBuckets: [DailyMetricBucket]
+    let channelBuckets: [ChannelMetricBucket]
+    let insights: [String]
+}
+
+final class NetworkMetricsStore {
+    static let shared = NetworkMetricsStore()
+
+    private let queue = DispatchQueue(label: "dev.hermesgo.netmetrics", qos: .utility)
+    private let fileManager = FileManager.default
+    private let maxSamples = 12_000
+    private let retentionSeconds: TimeInterval = 30 * 24 * 3600
+    private var samples: [NetworkProbeSample] = []
+    private var isDirty = false
+    private var lastFlush: Date = .distantPast
+    var isDemoMode: Bool = false
+
+    let metricsFileURL: URL
+
+    private init() {
+        let docs = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        let dir = docs.appendingPathComponent("Logs", isDirectory: true)
+        try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+        self.metricsFileURL = dir.appendingPathComponent("network-metrics.json")
+
+        if let data = try? Data(contentsOf: metricsFileURL),
+           let decoded = try? JSONDecoder().decode([NetworkProbeSample].self, from: data) {
+            let cutoff = Date().timeIntervalSince1970 - retentionSeconds
+            self.samples = decoded.filter { $0.ts >= cutoff }
+        }
+    }
+
+    func record(ok: Bool, rttMs: Int?, channel: NetworkChannelKind) {
+        let now = Date()
+        queue.async { [weak self] in
+            guard let self = self, !self.isDemoMode else { return }
+            self.samples.append(NetworkProbeSample(ts: now.timeIntervalSince1970, ok: ok, rttMs: rttMs, channel: channel.rawValue))
+            if self.samples.count > self.maxSamples {
+                let cutoff = now.timeIntervalSince1970 - self.retentionSeconds
+                self.samples.removeAll(where: { $0.ts < cutoff })
+                if self.samples.count > self.maxSamples {
+                    // Thin out oldest half to keep both recent detail and 30-day span
+                    let keepRecent = self.maxSamples / 2
+                    let oldPart = self.samples.prefix(self.samples.count - keepRecent)
+                    let thinnedOld = oldPart.enumerated().compactMap { $0.offset % 2 == 0 ? $0.element : nil }
+                    self.samples = thinnedOld + self.samples.suffix(keepRecent)
+                }
+            }
+            self.isDirty = true
+            if !ok || now.timeIntervalSince(self.lastFlush) >= 15 {
+                self.flushLocked(now: now)
+            }
+        }
+    }
+
+    func flush() {
+        queue.async { [weak self] in
+            guard let self = self, !self.isDemoMode, self.isDirty else { return }
+            self.flushLocked(now: Date())
+        }
+    }
+
+    private func flushLocked(now: Date) {
+        guard let data = try? JSONEncoder().encode(samples) else { return }
+        try? data.write(to: metricsFileURL, options: .atomic)
+        isDirty = false
+        lastFlush = now
+    }
+
+    func clear() {
+        queue.sync {
+            samples.removeAll()
+            isDirty = false
+            guard !isDemoMode else { return }
+            try? fileManager.removeItem(at: metricsFileURL)
+        }
+    }
+
+    func seedDemoSamples() {
+        queue.sync {
+            isDemoMode = true
+            let now = Date().timeIntervalSince1970
+            var seeded: [NetworkProbeSample] = []
+            // Yesterday: 310 wifi samples, 100% ok, 2-8ms
+            let yesterday = now - 20 * 3600
+            for i in 0..<310 {
+                let rtt = 2 + ((i * 7) % 6)
+                seeded.append(NetworkProbeSample(ts: yesterday + Double(i * 10), ok: true, rttMs: rtt, channel: "wifi"))
+            }
+            // Today: 295 wifi + 10 cellular samples, 1 timeout + 1 spike
+            let today = now - 3600
+            for i in 0..<295 {
+                if i == 142 {
+                    seeded.append(NetworkProbeSample(ts: today + Double(i * 10), ok: false, rttMs: nil, channel: "wifi"))
+                } else if i == 200 {
+                    seeded.append(NetworkProbeSample(ts: today + Double(i * 10), ok: true, rttMs: 112, channel: "wifi"))
+                } else {
+                    let rtt = 2 + ((i * 5) % 5)
+                    seeded.append(NetworkProbeSample(ts: today + Double(i * 10), ok: true, rttMs: rtt, channel: "wifi"))
+                }
+            }
+            for i in 0..<10 {
+                seeded.append(NetworkProbeSample(ts: today + 3000 + Double(i * 12), ok: true, rttMs: 36 + (i % 9), channel: "cellular"))
+            }
+            samples = seeded
+        }
+    }
+
+    func summary(days: Int) -> NetworkReportSummary {
+        let now = Date()
+        let cutoff = now.timeIntervalSince1970 - TimeInterval(days * 24 * 3600)
+        let filtered: [NetworkProbeSample] = queue.sync {
+            samples.filter { $0.ts >= cutoff }.sorted { $0.ts < $1.ts }
+        }
+
+        guard !filtered.isEmpty else {
+            return NetworkReportSummary(
+                days: days,
+                grade: .empty,
+                headline: "还没有足够的连接采样数据。",
+                dateRangeText: "连接服务器后每 2 秒自动记录一次状态",
+                totalCount: 0,
+                successCount: 0,
+                successRate: 0,
+                avgMs: nil,
+                minMs: nil,
+                maxMs: nil,
+                jitterMs: nil,
+                dailyBuckets: [],
+                channelBuckets: [],
+                insights: ["保持 App 连接到 Hermes 服务几秒后，即可查看成功率、延迟和抖动统计。"]
+            )
+        }
+
+        let total = filtered.count
+        let successes = filtered.filter { $0.ok }
+        let successCount = successes.count
+        let failCount = total - successCount
+        let rate = Int((Double(successCount) * 100.0 / Double(total)).rounded())
+        let rtts = successes.compactMap { $0.rttMs }
+        let avgMs = rtts.isEmpty ? nil : Int((Double(rtts.reduce(0, +)) / Double(rtts.count)).rounded())
+        let minMs = rtts.min()
+        let maxMs = rtts.max()
+
+        var jitterMs: Int? = nil
+        if rtts.count >= 2 {
+            var diffSum = 0
+            for i in 1..<rtts.count {
+                diffSum += abs(rtts[i] - rtts[i - 1])
+            }
+            jitterMs = Int((Double(diffSum) / Double(rtts.count - 1)).rounded())
+        }
+
+        // Daily buckets
+        let dayKeyFmt = DateFormatter()
+        dayKeyFmt.locale = Locale(identifier: "en_US_POSIX")
+        dayKeyFmt.dateFormat = "yyyy-MM-dd"
+        let dayLabelFmt = DateFormatter()
+        dayLabelFmt.locale = Locale(identifier: "en_US_POSIX")
+        dayLabelFmt.dateFormat = "MM/dd"
+
+        var dayMap: [String: (label: String, total: Int, success: Int)] = [:]
+        var dayOrder: [String] = []
+        for s in filtered {
+            let d = Date(timeIntervalSince1970: s.ts)
+            let key = dayKeyFmt.string(from: d)
+            if dayMap[key] == nil {
+                dayOrder.append(key)
+                dayMap[key] = (dayLabelFmt.string(from: d), 0, 0)
+            }
+            dayMap[key]?.total += 1
+            if s.ok { dayMap[key]?.success += 1 }
+        }
+        let dailyBuckets = dayOrder.compactMap { key -> DailyMetricBucket? in
+            guard let item = dayMap[key] else { return nil }
+            return DailyMetricBucket(id: key, label: item.label, total: item.total, success: item.success)
+        }
+
+        // Channel buckets
+        var chMap: [NetworkChannelKind: (total: Int, success: Int, rttSum: Int, rttCount: Int)] = [:]
+        for s in filtered {
+            let ch = NetworkChannelKind(rawValue: s.channel) ?? .other
+            var cur = chMap[ch] ?? (0, 0, 0, 0)
+            cur.total += 1
+            if s.ok {
+                cur.success += 1
+                if let r = s.rttMs {
+                    cur.rttSum += r
+                    cur.rttCount += 1
+                }
+            }
+            chMap[ch] = cur
+        }
+        let channelBuckets = NetworkChannelKind.allCases.compactMap { ch -> ChannelMetricBucket? in
+            guard let cur = chMap[ch], cur.total > 0 else { return nil }
+            let avg = cur.rttCount > 0 ? Int((Double(cur.rttSum) / Double(cur.rttCount)).rounded()) : nil
+            return ChannelMetricBucket(id: ch.rawValue, channel: ch, total: cur.total, success: cur.success, avgMs: avg)
+        }.sorted { $0.total > $1.total }
+
+        let firstDate = Date(timeIntervalSince1970: filtered.first!.ts)
+        let lastDate = Date(timeIntervalSince1970: filtered.last!.ts)
+        let firstLabel = dayLabelFmt.string(from: firstDate)
+        let lastLabel = dayLabelFmt.string(from: lastDate)
+        let dateRange = firstLabel == lastLabel
+            ? "数据范围 \(firstLabel) · 只统计 App 连接服务器时的采样"
+            : "数据范围 \(firstLabel)–\(lastLabel) · 只统计 App 连接服务器时的采样"
+
+        // Grade & headline
+        let highSpikes = rtts.filter { $0 >= 100 }.count
+        let grade: NetworkHealthGrade
+        let headline: String
+        if failCount >= 3 || (total >= 20 && rate < 97) {
+            grade = .issue
+            headline = "有 \(failCount) 次探测未应答，先确认服务器在线、Hermes 在跑或 VPN 正常。"
+        } else if failCount > 0 || (jitterMs ?? 0) >= 25 || (avgMs ?? 0) >= 120 {
+            grade = .fluctuating
+            headline = failCount > 0
+                ? "偶发 \(failCount) 次超时或波动，整体链路仍可用。"
+                : "连接在线，但延迟存在一定波动（抖动 \(jitterMs ?? 0) ms）。"
+        } else {
+            grade = .good
+            headline = "连接稳定顺畅，平均延迟 \(avgMs ?? 0) ms。"
+        }
+
+        // Insights
+        var insights: [String] = []
+        if let cell = chMap[.cellular], cell.total > 0 {
+            let cellAvg = cell.rttCount > 0 ? Int((Double(cell.rttSum) / Double(cell.rttCount)).rounded()) : 0
+            insights.append("这段时间有 \(cell.total) 次在蜂窝流量下采样（平均 \(cellAvg) ms），外网走 WireGuard 延迟通常高于局域网。")
+        }
+        if highSpikes > 0 {
+            insights.append("共有 \(highSpikes) 次探测延迟超过 100 ms（最高 \(maxMs ?? 0) ms），可点下方「立即探测」对比 WS 底层与 Gateway RPC 耗时。")
+        }
+        if failCount > 0 {
+            insights.append("出现 \(failCount) 次探测失败，多数与切后台挂起、Wi-Fi/流量切换或服务端瞬时繁忙有关。")
+        }
+        if insights.isEmpty {
+            insights.append("近 \(days) 天采样全部正常，未检测到明显丢包或高延迟抖动。")
+        }
+
+        return NetworkReportSummary(
+            days: days,
+            grade: grade,
+            headline: headline,
+            dateRangeText: dateRange,
+            totalCount: total,
+            successCount: successCount,
+            successRate: rate,
+            avgMs: avgMs,
+            minMs: minMs,
+            maxMs: maxMs,
+            jitterMs: jitterMs,
+            dailyBuckets: dailyBuckets,
+            channelBuckets: channelBuckets,
+            insights: insights
+        )
+    }
+}

@@ -34,8 +34,11 @@ final class AppStore: ObservableObject {
     // MARK: - Services
     let http = HermesHTTPClient()
     let ws = HermesWebSocketClient()
+    let telemetry = NetworkTelemetry()
     private var pathMonitor: NWPathMonitor?
-    private var lastNetworkSignature: String = ""
+    private var lastNetworkChannel: NetworkChannelKind?
+    private var lastNetworkSatisfied: Bool?
+    private var lastNetworkRawSignature: String = ""
 
     // MARK: - Mode
     let isDemoMode: Bool
@@ -44,7 +47,6 @@ final class AppStore: ObservableObject {
     @Published var servers: [ServerProfile] = []
     @Published var activeServerId: UUID?
     @Published var connectionState: ConnectionState = .disconnected
-    @Published var latencyMs: Int?
     @Published var serverVersion: String = ""
     @Published var serverCommit: String = ""
     @Published var currentUserDisplay: String = ""
@@ -55,6 +57,7 @@ final class AppStore: ObservableObject {
     @Published var isSettingsPresented: Bool = false
     @Published var isServerSetupPresented: Bool = false
     @Published var isCronSheetPresented: Bool = false
+    @Published var isNetworkReportPresented: Bool = false
     @Published var activeOverlay: ComposerOverlay = .none
     @Published var toastMessage: String?
 
@@ -65,7 +68,9 @@ final class AppStore: ObservableObject {
     @Published var defaultWorkspaceCwd: String = ""
     @Published var selectedSessionId: String?
     @Published var activeRuntimeSessionId: String?
+    @Published var activeSessionRevision: Int = 0
     @Published var activeExecutionGeneration: Int = 0
+    @Published var scrollToBottomToken: Int = 0
     @Published var isLoadingSessions: Bool = false
     @Published var isLoadingMessages: Bool = false
     @Published var sessionSearchText: String = ""
@@ -128,6 +133,10 @@ final class AppStore: ObservableObject {
     private var reconnectAttempt: Int = 0
     private var toastTask: Task<Void, Never>?
     private var lastStreamMessageId: String?
+    private var sessionMessagesCache: [String: [ChatMessage]] = [:]
+    private var sessionCacheOrder: [String] = []
+    private let maxCachedSessions = 16
+    private var sessionOpenToken: Int = 0
 
     var activeServer: ServerProfile? {
         servers.first(where: { $0.id == activeServerId }) ?? servers.first
@@ -300,6 +309,7 @@ final class AppStore: ObservableObject {
         if demoMode {
             seedDemoData()
         } else {
+            AppLogger.shared.info("App", "HermesGo v0.1.2 (3) launched")
             startNetworkMonitor()
             if let server = activeServer {
                 Task { await connect(to: server, userInitiated: true) }
@@ -391,11 +401,12 @@ final class AppStore: ObservableObject {
             } else {
                 // Verify socket didn't silently die while suspended in background
                 Task {
-                    let start = CFAbsoluteTimeGetCurrent()
                     do {
-                        _ = try await ws.request(method: "gateway.ping", params: [:], timeoutSeconds: 3)
-                        latencyMs = max(1, Int(((CFAbsoluteTimeGetCurrent() - start) * 1000.0).rounded()))
+                        let ms = try await ws.sendProtocolPing(timeoutSeconds: 3)
+                        telemetry.recordSuccess(ms)
+                        AppLogger.shared.net("App", "foreground resume ping ok (\(ms) ms)")
                     } catch {
+                        AppLogger.shared.warn("App", "foreground resume ping failed: \(error.localizedDescription), reconnecting")
                         if shouldAutoReconnect {
                             reconnectAttempt = 0
                             await connect(to: server, userInitiated: false, silentToast: true)
@@ -407,6 +418,8 @@ final class AppStore: ObservableObject {
             isInBackground = true
             ws.setPausedForBackground(true)
             reconnectTask?.cancel()
+            NetworkMetricsStore.shared.flush()
+            AppLogger.shared.net("App", "entered background")
         case .inactive:
             break
         @unknown default:
@@ -414,19 +427,56 @@ final class AppStore: ObservableObject {
         }
     }
 
+    private static func classifyChannel(_ path: NWPath) -> NetworkChannelKind {
+        if path.usesInterfaceType(.wiredEthernet) { return .wired }
+        if path.usesInterfaceType(.wifi) { return .wifi }
+        if path.usesInterfaceType(.cellular) { return .cellular }
+        return .other
+    }
+
     private func startNetworkMonitor() {
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
-            let interfaces = path.availableInterfaces.map { "\($0.name):\($0.type)" }.sorted().joined(separator: ",")
-            let sig = "\(path.status)-\(interfaces)"
+            let channel = Self.classifyChannel(path)
+            let satisfied = (path.status == .satisfied)
+            // Ignore noisy local-only interfaces (awdl/llw/lo) so AirDrop churn never tears down healthy WS
+            let meaningfulIfaces = path.availableInterfaces
+                .filter { !$0.name.hasPrefix("awdl") && !$0.name.hasPrefix("llw") && !$0.name.hasPrefix("lo") }
+                .map { "\($0.name):\($0.type)" }
+                .sorted()
+                .joined(separator: ",")
+            let sig = "\(satisfied)-\(channel.rawValue)-\(meaningfulIfaces)"
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
-                let changed = !self.lastNetworkSignature.isEmpty && self.lastNetworkSignature != sig
-                self.lastNetworkSignature = sig
-                guard changed, !self.isInBackground, self.shouldAutoReconnect, let server = self.activeServer else { return }
-                if path.status == .satisfied {
+                let prevChannel = self.lastNetworkChannel
+                let prevSatisfied = self.lastNetworkSatisfied
+                let prevSig = self.lastNetworkRawSignature
+                self.lastNetworkChannel = channel
+                self.lastNetworkSatisfied = satisfied
+                self.lastNetworkRawSignature = sig
+                self.telemetry.channel = channel
+                self.telemetry.isNetworkSatisfied = satisfied
+
+                guard prevChannel != nil else { return }
+                let primaryChanged = (prevChannel != channel) || (prevSatisfied != satisfied)
+                let routeChanged = (prevSig != sig)
+                guard primaryChanged || routeChanged else { return }
+                AppLogger.shared.net("NWPath", "changed satisfied=\(satisfied) channel=\(channel.rawValue) ifaces=[\(meaningfulIfaces)]")
+
+                guard !self.isInBackground, self.shouldAutoReconnect, let server = self.activeServer, satisfied else { return }
+                if !self.ws.isConnected || primaryChanged {
                     self.reconnectAttempt = 0
                     await self.connect(to: server, userInitiated: false, silentToast: true)
+                } else if routeChanged {
+                    // e.g. WireGuard utun added/removed while staying on same Wi-Fi/cellular: probe before dropping
+                    do {
+                        let ms = try await self.ws.sendProtocolPing(timeoutSeconds: 1.8)
+                        self.telemetry.recordSuccess(ms)
+                    } catch {
+                        AppLogger.shared.warn("NWPath", "probe failed after route change, reconnecting")
+                        self.reconnectAttempt = 0
+                        await self.connect(to: server, userInitiated: false, silentToast: true)
+                    }
                 }
             }
         }
@@ -515,14 +565,19 @@ final class AppStore: ObservableObject {
         }
 
         let secret = overrideSecret ?? KeychainStore.load(forKey: profile.keychainSecretKey) ?? ""
+        let serverChanged = (activeServerId != profile.id)
         activeServerId = profile.id
+        if serverChanged {
+            clearSessionCache()
+        }
         saveServers()
         connectionState = reconnectAttempt > 0 ? .reconnecting(attempt: reconnectAttempt) : .connecting
         http.configure(baseURL: baseURL, authMode: profile.authMode, secret: secret, profileName: profile.profileName)
+        AppLogger.shared.net("Conn", "connect attempt=\(reconnectAttempt) userInitiated=\(userInitiated) server=\(profile.name) auth=\(profile.authMode.rawValue)")
 
         do {
             let (health, ms) = try await http.checkHealth(timeout: 6)
-            latencyMs = ms
+            telemetry.latencyMs = ms
             serverVersion = health.displayVersion ?? health.version ?? ""
             serverCommit = String((health.commit ?? "").prefix(7))
 
@@ -552,9 +607,13 @@ final class AppStore: ObservableObject {
                 bearerToken: (profile.authMode == .bearerToken) ? secret : nil
             )
             ws.setPausedForBackground(isInBackground)
+            if reconnectAttempt > 0 {
+                telemetry.reconnectCount += 1
+            }
             reconnectAttempt = 0
             connectionState = .connected(version: serverVersion)
             isServerSetupPresented = false
+            AppLogger.shared.net("Conn", "connected Hermes v\(serverVersion) (\(serverCommit))")
 
             async let sTask: Void = refreshSessions()
             async let wTask: Void = refreshWorkspaces()
@@ -562,22 +621,26 @@ final class AppStore: ObservableObject {
             _ = await (sTask, wTask, mTask)
 
             if let existing = selectedSessionId {
-                await attachRuntimeSession(storedId: existing, showError: false)
+                Task { await attachRuntimeSession(storedId: existing, showError: false) }
             }
         } catch let httpErr as HermesHTTPError {
+            telemetry.lastErrorSummary = httpErr.localizedDescription
+            AppLogger.shared.error("Conn", "connect HTTP error: \(httpErr.localizedDescription)")
             if case .unauthorized = httpErr {
                 shouldAutoReconnect = false
-                latencyMs = nil
+                telemetry.latencyMs = nil
                 connectionState = .error(httpErr.localizedDescription)
                 showToast(httpErr.localizedDescription)
             } else {
-                latencyMs = nil
+                telemetry.latencyMs = nil
                 connectionState = .error(httpErr.localizedDescription)
                 if !silentToast { showToast(httpErr.localizedDescription) }
                 scheduleReconnect()
             }
         } catch {
-            latencyMs = nil
+            telemetry.lastErrorSummary = error.localizedDescription
+            AppLogger.shared.error("Conn", "connect error: \(error.localizedDescription)")
+            telemetry.latencyMs = nil
             connectionState = .error(error.localizedDescription)
             if !silentToast { showToast(error.localizedDescription) }
             scheduleReconnect()
@@ -590,8 +653,11 @@ final class AppStore: ObservableObject {
         reconnectAttempt = 0
         ws.disconnect(notify: false)
         connectionState = .disconnected
-        latencyMs = nil
+        telemetry.latencyMs = nil
         activeRuntimeSessionId = nil
+        activeSessionRevision = 0
+        activeExecutionGeneration = 0
+        clearSessionCache()
     }
 
     private func scheduleReconnect() {
@@ -601,12 +667,82 @@ final class AppStore: ObservableObject {
         let delays: [Double] = [1, 2, 3, 5, 8, 12, 15]
         let delay = delays[min(reconnectAttempt - 1, delays.count - 1)]
         connectionState = .reconnecting(attempt: reconnectAttempt)
-        latencyMs = nil
+        telemetry.latencyMs = nil
+        AppLogger.shared.net("Conn", "scheduling reconnect #\(reconnectAttempt) in \(Int(delay))s")
         reconnectTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard !Task.isCancelled, let self = self, self.shouldAutoReconnect, !self.isInBackground else { return }
             await self.connect(to: server, userInitiated: false, silentToast: true)
         }
+    }
+
+    func runLiveNetworkDiagnostics() async -> LiveDiagnosticResult {
+        telemetry.isRunningDiagnostic = true
+        defer { telemetry.isRunningDiagnostic = false }
+
+        if isDemoMode {
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            let demo = LiveDiagnosticResult(
+                measuredAt: Date(),
+                wsPingSamples: [2, 3, 3, 4, 2],
+                wsError: nil,
+                rpcPingMs: 9,
+                rpcError: nil,
+                httpHealthMs: 6,
+                httpError: nil
+            )
+            telemetry.lastDiagnostic = demo
+            return demo
+        }
+
+        AppLogger.shared.net("Diag", "starting live network probe")
+        var wsSamples: [Int] = []
+        var wsErr: String? = nil
+        if ws.isConnected {
+            do {
+                wsSamples = try await ws.measureWSPing(samples: 5, timeoutSeconds: 3.0)
+                if let last = wsSamples.last { telemetry.recordSuccess(last) }
+            } catch {
+                wsErr = error.localizedDescription
+            }
+        } else {
+            wsErr = "未连接"
+        }
+
+        var rpcMs: Int? = nil
+        var rpcErr: String? = nil
+        if ws.isConnected {
+            do {
+                rpcMs = try await ws.measureRPCPing(timeoutSeconds: 4.0)
+                telemetry.lastRpcPingMs = rpcMs
+            } catch {
+                rpcErr = error.localizedDescription
+            }
+        } else {
+            rpcErr = "未连接"
+        }
+
+        var httpMs: Int? = nil
+        var httpErr: String? = nil
+        do {
+            let (_, ms) = try await http.checkHealth(timeout: 4.0)
+            httpMs = ms
+        } catch {
+            httpErr = error.localizedDescription
+        }
+
+        let res = LiveDiagnosticResult(
+            measuredAt: Date(),
+            wsPingSamples: wsSamples,
+            wsError: wsErr,
+            rpcPingMs: rpcMs,
+            rpcError: rpcErr,
+            httpHealthMs: httpMs,
+            httpError: httpErr
+        )
+        telemetry.lastDiagnostic = res
+        AppLogger.shared.net("Diag", "done ws=\(wsSamples) rpc=\(rpcMs.map(String.init) ?? (rpcErr ?? "-")) http=\(httpMs.map(String.init) ?? (httpErr ?? "-"))")
+        return res
     }
 
     // MARK: - Workspaces & Sessions
@@ -660,11 +796,34 @@ final class AppStore: ObservableObject {
         }
     }
 
+    private func cacheMessages(_ msgs: [ChatMessage], for sessionId: String) {
+        sessionMessagesCache[sessionId] = msgs
+        sessionCacheOrder.removeAll(where: { $0 == sessionId })
+        sessionCacheOrder.append(sessionId)
+        while sessionCacheOrder.count > maxCachedSessions {
+            let evicted = sessionCacheOrder.removeFirst()
+            sessionMessagesCache.removeValue(forKey: evicted)
+        }
+    }
+
+    private func clearSessionCache() {
+        sessionMessagesCache.removeAll()
+        sessionCacheOrder.removeAll()
+    }
+
+    func requestScrollToBottom() {
+        scrollToBottomToken &+= 1
+    }
+
     func startNewSession(cwd: String? = nil) {
+        sessionOpenToken &+= 1
         activeOverlay = .none
-        isDrawerOpen = false
+        withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.88)) {
+            isDrawerOpen = false
+        }
         selectedSessionId = nil
         activeRuntimeSessionId = nil
+        activeSessionRevision = 0
         activeExecutionGeneration = 0
         messages = []
         isStreaming = false
@@ -681,32 +840,25 @@ final class AppStore: ObservableObject {
     }
 
     func openSession(id: String) async {
+        let isSameSession = (selectedSessionId == id && !messages.isEmpty)
+        sessionOpenToken &+= 1
+        let myToken = sessionOpenToken
+
         activeOverlay = .none
-        isDrawerOpen = false
-        selectedSessionId = id
-        activeRuntimeSessionId = nil
-        activeExecutionGeneration = 0
-        pendingApprovals = []
-        pendingClarifies = []
-        statusLine = nil
-        lastStreamMessageId = nil
-        isStreaming = false
-        usage = SessionUsage()
-
-        if isDemoMode {
-            loadDemoMessages(for: id)
-            return
+        withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.88)) {
+            isDrawerOpen = false
         }
-
-        isLoadingMessages = true
-        defer { isLoadingMessages = false }
-
-        do {
-            let loaded = try await http.fetchSessionMessages(sessionId: id)
-            messages = loaded
-            updateTurnCount()
-        } catch {
-            showToast("加载历史消息失败: \(error.localizedDescription)")
+        selectedSessionId = id
+        if !isSameSession {
+            activeRuntimeSessionId = nil
+            activeSessionRevision = 0
+            activeExecutionGeneration = 0
+            pendingApprovals = []
+            pendingClarifies = []
+            statusLine = nil
+            lastStreamMessageId = nil
+            isStreaming = false
+            usage = SessionUsage()
         }
 
         if let summary = selectedSession {
@@ -723,8 +875,54 @@ final class AppStore: ObservableObject {
             }
         }
 
-        if ws.isConnected {
-            await attachRuntimeSession(storedId: id, showError: false)
+        if isDemoMode {
+            loadDemoMessages(for: id)
+            requestScrollToBottom()
+            return
+        }
+
+        // Show cached transcript immediately (zero blank flash) and refresh in the background
+        let cached = sessionMessagesCache[id]
+        if let cached = cached {
+            if !isSameSession {
+                messages = cached
+                updateTurnCount()
+            }
+            isLoadingMessages = false
+            requestScrollToBottom()
+        } else if !isSameSession {
+            messages = []
+            isLoadingMessages = true
+        }
+
+        // Attach runtime session concurrently so 2-3s gateway warmup never delays showing history
+        if ws.isConnected && activeRuntimeSessionId == nil {
+            Task { [weak self] in
+                await self?.attachRuntimeSession(storedId: id, showError: false)
+            }
+        }
+
+        let start = DispatchTime.now().uptimeNanoseconds
+        do {
+            let loaded = try await http.fetchSessionMessages(sessionId: id)
+            guard sessionOpenToken == myToken, selectedSessionId == id else { return }
+            let elapsed = max(1, Int((Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000.0).rounded()))
+            cacheMessages(loaded, for: id)
+            let changed = (loaded.count != messages.count) || (loaded.last?.id != messages.last?.id) || (loaded.last?.text != messages.last?.text)
+            if cached == nil || changed {
+                messages = loaded
+                updateTurnCount()
+                requestScrollToBottom()
+            }
+            isLoadingMessages = false
+            AppLogger.shared.info("Session", "opened sid=\(id.prefix(16)) msgs=\(loaded.count) cached=\(cached != nil) (\(elapsed) ms)")
+        } catch {
+            guard sessionOpenToken == myToken else { return }
+            isLoadingMessages = false
+            AppLogger.shared.error("Session", "fetch messages failed sid=\(id.prefix(16)): \(error.localizedDescription)")
+            if cached == nil {
+                showToast("加载历史消息失败: \(error.localizedDescription)")
+            }
         }
     }
 
@@ -739,10 +937,13 @@ final class AppStore: ObservableObject {
             if let profile = activeServer?.profileName, !profile.isEmpty {
                 params["profile"] = profile
             }
-            let res = try await ws.request(method: "session.resume", params: params, timeoutSeconds: 25)
+            let res = try await ws.request(method: "session.resume", params: params, timeoutSeconds: 30)
             guard selectedSessionId == storedId || selectedSessionId == nil else { return nil }
             let runtimeId = (res["session_id"] as? String) ?? storedId
             activeRuntimeSessionId = runtimeId
+            if let rev = res["revision"] as? Int {
+                activeSessionRevision = rev
+            }
             if let gen = res["execution_generation"] as? Int {
                 activeExecutionGeneration = gen
             }
@@ -758,6 +959,7 @@ final class AppStore: ObservableObject {
             return runtimeId
         } catch {
             activeRuntimeSessionId = nil
+            AppLogger.shared.error("Session", "attach/resume failed sid=\(storedId.prefix(16)): \(error.localizedDescription)")
             if showError {
                 showToast("恢复会话失败: \(error.localizedDescription)")
             }
@@ -878,6 +1080,7 @@ final class AppStore: ObservableObject {
             images: localImages
         ))
         updateTurnCount()
+        requestScrollToBottom()
 
         if !isStreaming {
             let assistantMsg = ChatMessage(role: .assistant, text: "", isStreaming: true)
@@ -886,10 +1089,15 @@ final class AppStore: ObservableObject {
             isStreaming = true
             statusLine = "正在思考..."
         }
+        if let sid = selectedSessionId {
+            cacheMessages(messages, for: sid)
+        }
 
         do {
+            // Canonical AuthorityConnection.submission() requires a non-empty submission_id (or input_id)
             var params: [String: Any] = [
                 "session_id": runtimeId,
+                "submission_id": UUID().uuidString.lowercased(),
                 "text": outgoingText.isEmpty ? "请查看我发送的图片" : outgoingText
             ]
             if !readyImages.isEmpty {
@@ -901,9 +1109,12 @@ final class AppStore: ObservableObject {
             if let profile = activeServer?.profileName, !profile.isEmpty {
                 params["profile"] = profile
             }
-            let res = try await ws.request(method: "prompt.submit", params: params, timeoutSeconds: 25)
+            let res = try await ws.request(method: "prompt.submit", params: params, timeoutSeconds: 30)
             if let gen = res["execution_generation"] as? Int {
                 activeExecutionGeneration = gen
+            }
+            if let rev = res["revision"] as? Int {
+                activeSessionRevision = rev
             }
             if let status = res["status"] as? String, status == "queued" {
                 showToast("已加入队列，当前步骤结束后自动执行")
@@ -913,6 +1124,9 @@ final class AppStore: ObservableObject {
             isStreaming = false
             statusLine = nil
             appendErrorToCurrentAssistant(error.localizedDescription)
+            if let sid = selectedSessionId {
+                cacheMessages(messages, for: sid)
+            }
         }
     }
 
@@ -999,6 +1213,7 @@ final class AppStore: ObservableObject {
         // Create a brand new canonical session (source MUST be one of cli/tui/gui/acp/tool/oneshot)
         do {
             var params: [String: Any] = [
+                "request_id": UUID().uuidString.lowercased(),
                 "source": "gui"
             ]
             if !selectedWorkspaceCwd.isEmpty {
@@ -1017,11 +1232,14 @@ final class AppStore: ObservableObject {
             if let profile = activeServer?.profileName, !profile.isEmpty {
                 params["profile"] = profile
             }
-            let res = try await ws.request(method: "session.create", params: params, timeoutSeconds: 25)
+            let res = try await ws.request(method: "session.create", params: params, timeoutSeconds: 30)
             guard let runtimeId = res["session_id"] as? String else { return nil }
             let storedId = (res["stored_session_id"] as? String) ?? runtimeId
             activeRuntimeSessionId = runtimeId
             selectedSessionId = storedId
+            if let rev = res["revision"] as? Int {
+                activeSessionRevision = rev
+            }
             if let gen = res["execution_generation"] as? Int {
                 activeExecutionGeneration = gen
             }
@@ -1124,21 +1342,33 @@ final class AppStore: ObservableObject {
         }
 
         if let runtimeId = activeRuntimeSessionId, ws.isConnected {
-            var value = model
-            if !provider.isEmpty { value += " --provider \(provider)" }
-            if currentModelSupportsReasoning { value += " --reasoning \(reasoningEffort.rawValue)" }
-            var params: [String: Any] = [
-                "key": "model",
-                "value": value,
-                "session_id": runtimeId,
-                "confirm_expensive_model": true
-            ]
-            if let profile = activeServer?.profileName, !profile.isEmpty {
-                params["profile"] = profile
-            }
+            // Canonical gateway requires session.mutate (operation=model); config.set model raises use_session_mutation_model
+            var payload: [String: Any] = ["model": model]
+            if !provider.isEmpty { payload["provider"] = provider }
+            if currentModelSupportsReasoning { payload["reasoning"] = reasoningEffort.rawValue }
             do {
-                _ = try await ws.request(method: "config.set", params: params, timeoutSeconds: 20)
+                try await mutateLiveSession(runtimeId: runtimeId, operation: "model", payload: payload)
                 showToast("已切换为 \(currentModelShortName)")
+            } catch let wsErr as HermesWSError where wsErr.rpcCode == -32601 {
+                // Fallback for older standalone serve backends
+                var value = model
+                if !provider.isEmpty { value += " --provider \(provider)" }
+                if currentModelSupportsReasoning { value += " --reasoning \(reasoningEffort.rawValue)" }
+                var params: [String: Any] = [
+                    "key": "model",
+                    "value": value,
+                    "session_id": runtimeId,
+                    "confirm_expensive_model": true
+                ]
+                if let profile = activeServer?.profileName, !profile.isEmpty {
+                    params["profile"] = profile
+                }
+                do {
+                    _ = try await ws.request(method: "config.set", params: params, timeoutSeconds: 20)
+                    showToast("已切换为 \(currentModelShortName)")
+                } catch {
+                    showToast("切换模型失败: \(error.localizedDescription)")
+                }
             } catch {
                 showToast("切换模型失败: \(error.localizedDescription)")
             }
@@ -1152,20 +1382,55 @@ final class AppStore: ObservableObject {
         }
     }
 
+    private func mutateLiveSession(runtimeId: String, operation: String, payload: [String: Any]) async throws {
+        var attempt = 0
+        var rev = activeSessionRevision
+        var gen = activeExecutionGeneration
+        while true {
+            var params: [String: Any] = [
+                "session_id": runtimeId,
+                "request_id": UUID().uuidString.lowercased(),
+                "expected_revision": rev,
+                "expected_generation": gen,
+                "operation": operation,
+                "payload": payload
+            ]
+            if let profile = activeServer?.profileName, !profile.isEmpty {
+                params["profile"] = profile
+            }
+            do {
+                let res = try await ws.request(method: "session.mutate", params: params, timeoutSeconds: 20)
+                if let newRev = res["revision"] as? Int { activeSessionRevision = newRev }
+                else { activeSessionRevision = rev + 1 }
+                if let newGen = res["execution_generation"] as? Int { activeExecutionGeneration = newGen }
+                return
+            } catch let wsErr as HermesWSError where attempt == 0 {
+                let reason = wsErr.rpcMeta?.reason ?? ""
+                if (reason == "revision_conflict" || reason == "stale_generation"),
+                   let freshRev = wsErr.rpcMeta?.revision {
+                    attempt += 1
+                    rev = freshRev
+                    if let freshGen = wsErr.rpcMeta?.executionGeneration { gen = freshGen }
+                    activeSessionRevision = rev
+                    activeExecutionGeneration = gen
+                    continue
+                }
+                throw wsErr
+            }
+        }
+    }
+
     func setReasoningEffort(_ level: ReasoningEffortLevel) async {
         guard level != reasoningEffort else { return }
         reasoningEffort = level
         if isDemoMode { return }
-        guard ws.isConnected else { return }
+        // Canonical config.set key=reasoning requires a live session_id; on empty home, keep locally for session.create
+        guard ws.isConnected, let runtimeId = activeRuntimeSessionId else { return }
         var params: [String: Any] = [
             "key": "reasoning",
-            "value": level.rawValue
+            "value": level.rawValue,
+            "session_id": runtimeId
         ]
-        if let runtimeId = activeRuntimeSessionId {
-            params["session_id"] = runtimeId
-        } else {
-            params["scope"] = "global"
-        }
         if let profile = activeServer?.profileName, !profile.isEmpty {
             params["profile"] = profile
         }
@@ -1311,14 +1576,25 @@ final class AppStore: ObservableObject {
     private func setupWebSocketCallbacks() {
         ws.onLatencyMeasured = { [weak self] ms in
             Task { @MainActor in
-                self?.latencyMs = ms
+                self?.telemetry.recordSuccess(ms)
             }
         }
-        ws.onDisconnect = { [weak self] _ in
+        ws.onPingSample = { [weak self] ok, rttMs, isAppLayer in
+            Task { @MainActor in
+                guard let self = self else { return }
+                if isAppLayer {
+                    if ok, let ms = rttMs { self.telemetry.lastRpcPingMs = ms }
+                    return
+                }
+                NetworkMetricsStore.shared.record(ok: ok, rttMs: rttMs, channel: self.telemetry.channel)
+            }
+        }
+        ws.onDisconnect = { [weak self] _, reason in
             Task { @MainActor in
                 guard let self = self else { return }
                 self.activeRuntimeSessionId = nil
-                self.latencyMs = nil
+                self.telemetry.latencyMs = nil
+                self.telemetry.lastDisconnectReason = reason
                 if self.shouldAutoReconnect && !self.isInBackground {
                     self.scheduleReconnect()
                 } else {
@@ -1355,16 +1631,17 @@ final class AppStore: ObservableObject {
         if type == "gateway.ready" {
             reconnectAttempt = 0
             connectionState = .connected(version: serverVersion)
-            // Advertise capabilities so gateway delivers server requests & recognizes mobile client
+            // Advertise capabilities & call runtime.describe so canonical explicit-attachments contract is negotiated
             Task {
                 _ = try? await ws.request(method: "client.capabilities", params: [
                     "server_requests": true,
                     "client": [
                         "name": "hermesgo",
-                        "version": "0.1.1",
+                        "version": "0.1.2",
                         "kind": "mobile"
                     ]
                 ], timeoutSeconds: 8)
+                _ = try? await ws.request(method: "runtime.describe", params: [:], timeoutSeconds: 8)
             }
             return
         }
@@ -1491,6 +1768,9 @@ final class AppStore: ObservableObject {
             }
             lastStreamMessageId = nil
             updateTurnCount()
+            if let sid = selectedSessionId {
+                cacheMessages(messages, for: sid)
+            }
             Task { await refreshSessions() }
 
         case "session.usage":
@@ -1502,6 +1782,10 @@ final class AppStore: ObservableObject {
 
         case "session.info":
             applySessionLiveInfo(payload)
+
+        case "session.updated":
+            if let rev = payload["revision"] as? Int { activeSessionRevision = rev }
+            if let gen = payload["execution_generation"] as? Int { activeExecutionGeneration = gen }
 
         case "approval.request":
             ingestCanonicalPendingPrompt(payload.merging(["kind": "approval"]) { cur, _ in cur }, sessionId: sessionId ?? activeRuntimeSessionId ?? "")
@@ -1680,6 +1964,7 @@ final class AppStore: ObservableObject {
         if let p = info["provider"] as? String, !p.isEmpty { currentProvider = p }
         if let cwd = info["cwd"] as? String, !cwd.isEmpty { selectedWorkspaceCwd = cwd }
         if let running = info["running"] as? Bool { isStreaming = running }
+        if let rev = info["revision"] as? Int { activeSessionRevision = rev }
         if let gen = info["execution_generation"] as? Int { activeExecutionGeneration = gen }
         if let modeStr = info["approval_mode"] as? String, let mode = ApprovalModeOption(rawValue: modeStr.lowercased()) {
             approvalMode = mode
@@ -1711,7 +1996,27 @@ final class AppStore: ObservableObject {
         connectionState = .connected(version: "1.0.6")
         serverVersion = "1.0.6"
         serverCommit = "bfc3c81"
-        latencyMs = 3
+        telemetry.latencyMs = 3
+        telemetry.channel = .wifi
+        telemetry.reconnectCount = 0
+        telemetry.lastRpcPingMs = 9
+        telemetry.recentSamples = [2, 3, 3, 4, 2, 3, 5, 3, 2, 3]
+        telemetry.lastDiagnostic = LiveDiagnosticResult(
+            measuredAt: Date(),
+            wsPingSamples: [2, 3, 3, 4, 2],
+            wsError: nil,
+            rpcPingMs: 9,
+            rpcError: nil,
+            httpHealthMs: 6,
+            httpError: nil
+        )
+        AppLogger.shared.seedDemoLines()
+        NetworkMetricsStore.shared.seedDemoSamples()
+        if ProcessInfo.processInfo.arguments.contains("--uitest-light") {
+            colorSchemePreference = .light
+        } else {
+            colorSchemePreference = .dark
+        }
         currentProvider = "provider-a"
         currentModel = "gpt-6.2-sol"
         reasoningEffort = .high
@@ -1827,6 +2132,9 @@ final class AppStore: ObservableObject {
             }
             stagedImages = [StagedImageAttachment(image: img, serverPath: "/tmp/demo.jpg", isUploading: false)]
         }
+        if ProcessInfo.processInfo.arguments.contains("--uitest-long-draft") {
+            composerText = "这是一段用于验证 iOS 15 输入框自动换行与高度自适应的较长中文测试文本，请确认文字会在右边界正常折行而不会横向溢出。"
+        }
     }
 
     private func loadDemoMessages(for id: String) {
@@ -1885,12 +2193,16 @@ final class AppStore: ObservableObject {
                 id: "m-2",
                 role: .assistant,
                 text: """
-                已完成 11 步排查并核实 `wg0` 防火墙规则：
+                你抓得很准——如果任何一环指向你的桌面主机（`192.168.1.20`），主机一关机当然跑不了！
 
-                - 已确认路由器 WAN 侧 UDP 转发规则处于开启状态。
-                - 过程条目已统一收拢到上方固定高度滚动容器中，默认折叠不刷屏。
+                是我上一条把**两种独立的玩法**挨着写，外加 `--host` 参数和**「NAS 本机」**的叫法容易让人看串。把这两个概念拆开一下就彻底清楚了：
 
-                ## 规则对比
+                ## 1. 误会点一：`--host 192.168.1.10` 不是「指向台式机」，而是「绑定 NAS 自己的网卡」
+
+                - **OpenClaw**：和 Hermes 同赛道（7×24 IM 个人助理），但 Hermes 原生内置了 `hermes import-agent openclaw`，且在工程完成度上更新、更省心，**新装直接选 Hermes 即可**。
+                - **过程折叠**：11 步排查已统一收拢到上方固定高度滚动容器中，默认折叠不刷屏。
+
+                ## 2. 规则对比
 
                 | 区域 | 协议 | 状态 |
                 | --- | --- | --- |

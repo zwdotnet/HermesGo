@@ -1,9 +1,18 @@
 import Foundation
 
+struct HermesRPCErrorMeta: Equatable {
+    let reason: String?
+    let field: String?
+    let fields: [String]?
+    let detail: String?
+    let revision: Int?
+    let executionGeneration: Int?
+}
+
 enum HermesWSError: LocalizedError {
     case notConnected
     case invalidURL
-    case rpcError(Int, String)
+    case rpcError(Int, String, HermesRPCErrorMeta? = nil)
     case timeout(String)
     case disconnected
 
@@ -11,10 +20,20 @@ enum HermesWSError: LocalizedError {
         switch self {
         case .notConnected: return "WebSocket 未连接"
         case .invalidURL: return "WebSocket 地址无效"
-        case .rpcError(let code, let msg): return "RPC 错误 (\(code)): \(msg)"
+        case .rpcError(let code, let msg, _): return "RPC 错误 (\(code)): \(msg)"
         case .timeout(let method): return "请求超时: \(method)"
         case .disconnected: return "连接已断开"
         }
+    }
+
+    var rpcCode: Int? {
+        if case .rpcError(let code, _, _) = self { return code }
+        return nil
+    }
+
+    var rpcMeta: HermesRPCErrorMeta? {
+        if case .rpcError(_, _, let meta) = self { return meta }
+        return nil
     }
 }
 
@@ -23,29 +42,37 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
     private var webSocketTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
+    private let delegateQueue: OperationQueue
 
     private var nextRequestId: Int = 1
     private var pendingRequests: [Int: CheckedContinuation<[String: Any], Error>] = [:]
     private let lock = NSLock()
     private var isPausedForBackground: Bool = false
     private var consecutivePingFailures: Int = 0
+    private var heartbeatTickCount: Int = 0
 
     private(set) var isConnected: Bool = false
 
     // Callbacks
     var onEvent: ((_ type: String, _ sessionId: String?, _ executionGeneration: Int?, _ payload: [String: Any]) -> Void)?
     var onServerRequest: ((_ rpcId: AnyCodableValue, _ method: String, _ params: [String: Any]) -> Void)?
-    var onDisconnect: ((_ error: Error?) -> Void)?
+    var onDisconnect: ((_ error: Error?, _ reason: String) -> Void)?
     var onLatencyMeasured: ((_ ms: Int) -> Void)?
+    var onPingSample: ((_ ok: Bool, _ rttMs: Int?, _ isAppLayer: Bool) -> Void)?
 
     override init() {
+        let q = OperationQueue()
+        q.name = "dev.hermesgo.ws.delegate"
+        q.maxConcurrentOperationCount = 1
+        q.qualityOfService = .userInitiated
+        self.delegateQueue = q
         super.init()
         let config = URLSessionConfiguration.ephemeral
         config.waitsForConnectivity = false
         // Avoid iOS 60s default idle request timeout dropping long-lived WebSockets
         config.timeoutIntervalForRequest = 300
         config.timeoutIntervalForResource = 0
-        self.urlSession = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+        self.urlSession = URLSession(configuration: config, delegate: self, delegateQueue: q)
     }
 
     func connect(baseURL: URL, ticket: String?, bearerToken: String?) throws {
@@ -69,6 +96,11 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
             throw HermesWSError.invalidURL
         }
 
+        let safeScheme = comps.scheme ?? "ws"
+        let safeHost = comps.host ?? "unknown"
+        let safePort = comps.port.map { ":\($0)" } ?? ""
+        AppLogger.shared.net("WS", "connecting \(safeScheme)://\(safeHost)\(safePort)\(comps.path) auth=\(ticket != nil ? "ticket" : (bearerToken != nil ? "bearer" : "none"))")
+
         var request = URLRequest(url: wsURL)
         request.timeoutInterval = 300
         if let scheme = baseURL.scheme, let host = baseURL.host {
@@ -84,6 +116,7 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
         task.maximumMessageSize = 32 * 1024 * 1024
         self.webSocketTask = task
         self.consecutivePingFailures = 0
+        self.heartbeatTickCount = 0
         self.isConnected = true
         task.resume()
         startReceiveLoop(for: task)
@@ -101,8 +134,11 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
         webSocketTask = nil
         task?.cancel(with: .normalClosure, reason: nil)
         failAllPending(HermesWSError.disconnected)
+        if wasActive {
+            AppLogger.shared.net("WS", "disconnected (local, notify=\(notify))")
+        }
         if notify && wasActive {
-            onDisconnect?(nil)
+            onDisconnect?(nil, "主动断开")
         }
     }
 
@@ -117,22 +153,99 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
-    private func triggerTaskDisconnect(for task: URLSessionWebSocketTask, error: Error?) {
-        guard webSocketTask === task else { return }
-        isConnected = false
+    private func triggerTaskDisconnect(for task: URLSessionWebSocketTask, error: Error?, reason: String) {
+        lock.lock()
+        let isCurrent = (webSocketTask === task)
+        if isCurrent {
+            isConnected = false
+            webSocketTask = nil
+        }
+        lock.unlock()
+        guard isCurrent else { return }
+
         pingTask?.cancel()
         pingTask = nil
         receiveTask?.cancel()
         receiveTask = nil
-        webSocketTask = nil
         task.cancel(with: .goingAway, reason: nil)
+        AppLogger.shared.warn("WS", "dropped: \(reason)" + (error.map { " (\($0.localizedDescription))" } ?? ""))
         failAllPending(error ?? HermesWSError.disconnected)
-        onDisconnect?(error)
+        onDisconnect?(error, reason)
+    }
+
+    // MARK: - Monotonic RTT Measurement (RFC 6455 Ping Control Frame)
+
+    private static func elapsedMilliseconds(since startNanos: UInt64) -> Int {
+        let now = DispatchTime.now().uptimeNanoseconds
+        let diff = now >= startNanos ? (now - startNanos) : 0
+        return max(1, Int((Double(diff) / 1_000_000.0).rounded()))
+    }
+
+    func sendProtocolPing(timeoutSeconds: Double = 3.5) async throws -> Int {
+        guard isConnected, let task = webSocketTask else {
+            throw HermesWSError.notConnected
+        }
+        return try await sendProtocolPing(on: task, timeoutSeconds: timeoutSeconds)
+    }
+
+    private func sendProtocolPing(on task: URLSessionWebSocketTask, timeoutSeconds: Double) async throws -> Int {
+        try await withCheckedThrowingContinuation { continuation in
+            let stateLock = NSLock()
+            var finished = false
+            let start = DispatchTime.now().uptimeNanoseconds
+
+            func finish(_ result: Result<Int, Error>) {
+                stateLock.lock()
+                if finished {
+                    stateLock.unlock()
+                    return
+                }
+                finished = true
+                stateLock.unlock()
+                continuation.resume(with: result)
+            }
+
+            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+            timer.schedule(deadline: .now() + timeoutSeconds)
+            timer.setEventHandler {
+                timer.cancel()
+                finish(.failure(HermesWSError.timeout("ws.ping")))
+            }
+            timer.resume()
+
+            task.sendPing { error in
+                let ms = Self.elapsedMilliseconds(since: start)
+                timer.cancel()
+                if let error = error {
+                    finish(.failure(error))
+                } else {
+                    finish(.success(ms))
+                }
+            }
+        }
+    }
+
+    func measureWSPing(samples: Int = 5, timeoutSeconds: Double = 3.0) async throws -> [Int] {
+        var results: [Int] = []
+        for i in 0..<max(1, samples) {
+            let ms = try await sendProtocolPing(timeoutSeconds: timeoutSeconds)
+            results.append(ms)
+            if i + 1 < samples {
+                try? await Task.sleep(nanoseconds: 120_000_000)
+            }
+        }
+        return results
+    }
+
+    func measureRPCPing(timeoutSeconds: Double = 4.0) async throws -> Int {
+        let start = DispatchTime.now().uptimeNanoseconds
+        _ = try await request(method: "gateway.ping", params: [:], timeoutSeconds: timeoutSeconds, quietLog: true)
+        return Self.elapsedMilliseconds(since: start)
     }
 
     // MARK: - JSON-RPC 2.0 Request
 
-    func request(method: String, params: [String: Any] = [:], timeoutSeconds: Double = 30) async throws -> [String: Any] {
+    func request(method: String, params: [String: Any] = [:], timeoutSeconds: Double = 30, quietLog: Bool = false) async throws -> [String: Any] {
         guard isConnected, let task = webSocketTask else {
             throw HermesWSError.notConnected
         }
@@ -156,21 +269,39 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
             throw HermesWSError.rpcError(-32700, "JSON 编码失败")
         }
 
-        return try await withCheckedThrowingContinuation { continuation in
-            lock.lock()
-            pendingRequests[reqId] = continuation
-            lock.unlock()
+        let start = DispatchTime.now().uptimeNanoseconds
+        if !quietLog {
+            AppLogger.shared.rpc("WS", "-> #\(reqId) \(method) \(AppLogger.summarizeParams(params))")
+        }
 
-            task.send(.string(text)) { [weak self] error in
-                if let error = error {
-                    self?.resumePending(id: reqId, with: .failure(error))
+        do {
+            let result: [String: Any] = try await withCheckedThrowingContinuation { continuation in
+                lock.lock()
+                pendingRequests[reqId] = continuation
+                lock.unlock()
+
+                task.send(.string(text)) { [weak self] error in
+                    if let error = error {
+                        self?.resumePending(id: reqId, with: .failure(error))
+                    }
+                }
+
+                Task.detached(priority: .utility) { [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                    self?.resumePending(id: reqId, with: .failure(HermesWSError.timeout(method)))
                 }
             }
-
-            Task { [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-                self?.resumePending(id: reqId, with: .failure(HermesWSError.timeout(method)))
+            if !quietLog {
+                let ms = Self.elapsedMilliseconds(since: start)
+                AppLogger.shared.rpc("WS", "<- #\(reqId) \(method) ok (\(ms) ms) keys=[\(result.keys.sorted().joined(separator: ","))]")
             }
+            return result
+        } catch {
+            let ms = Self.elapsedMilliseconds(since: start)
+            if !quietLog {
+                AppLogger.shared.error("WS", "<- #\(reqId) \(method) FAIL (\(ms) ms): \(error.localizedDescription)")
+            }
+            throw error
         }
     }
 
@@ -185,6 +316,7 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: frame),
               let text = String(data: data, encoding: .utf8) else { return }
+        AppLogger.shared.rpc("WS", "-> reply serverReq id=\(rpcId.stringValue ?? "?") ok")
         try? await task.send(.string(text))
     }
 
@@ -197,14 +329,15 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: frame),
               let text = String(data: data, encoding: .utf8) else { return }
+        AppLogger.shared.rpc("WS", "-> reply serverReq id=\(rpcId.stringValue ?? "?") err=(\(code)) \(message)")
         try? await task.send(.string(text))
     }
 
-    // MARK: - Receive Loop & 2-Second Continuous Liveness/Latency Probe
+    // MARK: - Receive Loop & 2-Second RFC 6455 Ping Loop (+ 30s App-Layer Keepalive)
 
     private func startReceiveLoop(for task: URLSessionWebSocketTask) {
         receiveTask?.cancel()
-        receiveTask = Task { [weak self] in
+        receiveTask = Task.detached(priority: .userInitiated) { [weak self] in
             while !Task.isCancelled {
                 do {
                     let message = try await task.receive()
@@ -220,7 +353,7 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
                         break
                     }
                 } catch {
-                    self?.triggerTaskDisconnect(for: task, error: error)
+                    self?.triggerTaskDisconnect(for: task, error: error, reason: "receive 错误: \(error.localizedDescription)")
                     return
                 }
             }
@@ -229,22 +362,47 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
 
     private func startHeartbeatLoop(for task: URLSessionWebSocketTask) {
         pingTask?.cancel()
-        pingTask = Task { [weak self] in
+        pingTask = Task.detached(priority: .utility) { [weak self] in
+            // Wait briefly for initial handshake completion before first probe
+            try? await Task.sleep(nanoseconds: 450_000_000)
             while !Task.isCancelled {
                 guard let self = self, self.isConnected, self.webSocketTask === task else { return }
                 if !self.isPausedForBackground {
-                    let start = CFAbsoluteTimeGetCurrent()
+                    self.heartbeatTickCount += 1
                     do {
-                        _ = try await self.request(method: "gateway.ping", params: [:], timeoutSeconds: 4)
-                        let ms = max(1, Int(((CFAbsoluteTimeGetCurrent() - start) * 1000.0).rounded()))
+                        // Use RFC 6455 protocol-level PING/PONG frame for accurate low-jitter network RTT
+                        let ms = try await self.sendProtocolPing(on: task, timeoutSeconds: 4.0)
+                        guard self.webSocketTask === task else { return }
                         self.consecutivePingFailures = 0
+                        if ms >= 120 {
+                            AppLogger.shared.warn("Ping", "slow WS ping rtt=\(ms) ms")
+                        }
                         self.onLatencyMeasured?(ms)
+                        self.onPingSample?(true, ms, false)
                     } catch {
                         guard self.webSocketTask === task else { return }
                         self.consecutivePingFailures += 1
+                        AppLogger.shared.warn("Ping", "WS ping failed (\(self.consecutivePingFailures)/3): \(error.localizedDescription)")
+                        self.onPingSample?(false, nil, false)
                         if self.consecutivePingFailures >= 3 {
-                            self.triggerTaskDisconnect(for: task, error: HermesWSError.timeout("gateway.ping"))
+                            self.triggerTaskDisconnect(for: task, error: HermesWSError.timeout("ws.ping"), reason: "连续 3 次 WS Ping 超时")
                             return
+                        }
+                    }
+
+                    // Every 30s (15 ticks * 2s), send lightweight JSON-RPC gateway.ping to refresh app-layer activity
+                    if self.heartbeatTickCount % 15 == 1 {
+                        let start = DispatchTime.now().uptimeNanoseconds
+                        do {
+                            _ = try await self.request(method: "gateway.ping", params: [:], timeoutSeconds: 6.0, quietLog: true)
+                            let rpcMs = Self.elapsedMilliseconds(since: start)
+                            if rpcMs >= 250 {
+                                AppLogger.shared.warn("Ping", "slow gateway.ping rpcRtt=\(rpcMs) ms")
+                            }
+                            self.onPingSample?(true, rpcMs, true)
+                        } catch {
+                            AppLogger.shared.warn("Ping", "gateway.ping keepalive failed: \(error.localizedDescription)")
+                            self.onPingSample?(false, nil, true)
                         }
                     }
                 }
@@ -265,6 +423,7 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
         // 1. Server -> Client Request (has BOTH method and id)
         if let method = hasMethod, let rawId = rawId, !(rawId is NSNull) {
             let params = (json["params"] as? [String: Any]) ?? [:]
+            AppLogger.shared.rpc("WS", "<- serverReq \(method) id=\(rawId) \(AppLogger.summarizeParams(params))")
             onServerRequest?(AnyCodableValue.from(rawId), method, params)
             return
         }
@@ -277,6 +436,9 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
                 let sessionId = (params["session_id"] as? String) ?? (payload["session_id"] as? String)
                 let execGen = (params["execution_generation"] as? Int) ?? (payload["execution_generation"] as? Int)
                 if !eventType.isEmpty {
+                    if eventType == "error" || eventType == "gateway.ready" || eventType == "message.start" || eventType == "message.complete" || eventType == "session.updated" {
+                        AppLogger.shared.rpc("WS", "<- event \(eventType) sid=\(sessionId ?? "-") gen=\(execGen.map(String.init) ?? "-")")
+                    }
                     onEvent?(eventType, sessionId, execGen, payload)
                 }
             }
@@ -288,11 +450,42 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
             if let errorObj = json["error"] as? [String: Any] {
                 let code = (errorObj["code"] as? Int) ?? -1
                 var msg = (errorObj["message"] as? String) ?? "未知错误"
-                if let errData = errorObj["data"] as? [String: Any],
-                   let detail = errData["detail"] as? String ?? errData["reason"] as? String, !detail.isEmpty {
-                    msg += " (\(detail))"
+                var meta: HermesRPCErrorMeta? = nil
+                if let errData = errorObj["data"] as? [String: Any] {
+                    let reason = errData["reason"] as? String
+                    let field = errData["field"] as? String
+                    let fields = errData["fields"] as? [String]
+                    let detail = errData["detail"] as? String
+                    let revision = errData["revision"] as? Int
+                    let execGen = errData["execution_generation"] as? Int
+                    meta = HermesRPCErrorMeta(
+                        reason: reason,
+                        field: field,
+                        fields: fields,
+                        detail: detail,
+                        revision: revision,
+                        executionGeneration: execGen
+                    )
+                    var parts: [String] = []
+                    if let fields = fields, !fields.isEmpty {
+                        parts.append("fields: \(fields.joined(separator: ", "))")
+                    } else if let field = field, !field.isEmpty {
+                        parts.append("field: \(field)")
+                    }
+                    if let detail = detail, !detail.isEmpty {
+                        parts.append(detail)
+                    } else if let reason = reason, !reason.isEmpty, reason != msg {
+                        parts.append(reason)
+                    }
+                    if !parts.isEmpty {
+                        msg += " [\(parts.joined(separator: "; "))]"
+                    }
+                    if let rawData = try? JSONSerialization.data(withJSONObject: errData),
+                       let rawStr = String(data: rawData, encoding: .utf8) {
+                        AppLogger.shared.error("WS", "rpc error #\(idInt) code=\(code) data=\(rawStr)")
+                    }
                 }
-                resumePending(id: idInt, with: .failure(HermesWSError.rpcError(code, msg)))
+                resumePending(id: idInt, with: .failure(HermesWSError.rpcError(code, msg, meta)))
             } else {
                 let result = (json["result"] as? [String: Any]) ?? [:]
                 resumePending(id: idInt, with: .success(result))
@@ -319,12 +512,21 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
 
     // MARK: - URLSessionWebSocketDelegate
 
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
+        AppLogger.shared.net("WS", "opened (protocol=\(`protocol` ?? "none"))")
+    }
+
     func urlSession(
         _ session: URLSession,
         webSocketTask: URLSessionWebSocketTask,
         didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
         reason: Data?
     ) {
-        triggerTaskDisconnect(for: webSocketTask, error: HermesWSError.disconnected)
+        let reasonStr = reason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        triggerTaskDisconnect(
+            for: webSocketTask,
+            error: HermesWSError.disconnected,
+            reason: "服务端关闭 code=\(closeCode.rawValue)" + (reasonStr.isEmpty ? "" : " (\(reasonStr))")
+        )
     }
 }

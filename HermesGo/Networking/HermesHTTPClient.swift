@@ -103,22 +103,34 @@ final class HermesHTTPClient {
     }
 
     private func perform(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let method = request.httpMethod ?? "GET"
+        let path = request.url?.path ?? "/"
+        let start = DispatchTime.now().uptimeNanoseconds
         let data: Data
         let response: URLResponse
         do {
             (data, response) = try await session.data(for: request)
         } catch {
+            let ms = max(1, Int((Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000.0).rounded()))
+            AppLogger.shared.error("HTTP", "\(method) \(path) NET_ERR (\(ms) ms): \(error.localizedDescription)")
             throw HermesHTTPError.networkError(error.localizedDescription)
         }
         guard let http = response as? HTTPURLResponse else {
             throw HermesHTTPError.networkError("无效的 HTTP 响应")
         }
+        let ms = max(1, Int((Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000.0).rounded()))
         if http.statusCode == 401 || http.statusCode == 403 {
+            AppLogger.shared.warn("HTTP", "\(method) \(path) -> \(http.statusCode) (\(ms) ms)")
             throw HermesHTTPError.unauthorized
         }
         guard (200...299).contains(http.statusCode) else {
             let detail = Self.extractErrorDetail(from: data)
+            AppLogger.shared.error("HTTP", "\(method) \(path) -> \(http.statusCode) (\(ms) ms): \(detail)")
             throw HermesHTTPError.httpStatus(http.statusCode, detail)
+        }
+        if path != "/api/health" || ms >= 80 {
+            let kb = String(format: "%.1f KB", Double(data.count) / 1024.0)
+            AppLogger.shared.net("HTTP", "\(method) \(path) -> \(http.statusCode) (\(ms) ms, \(kb))")
         }
         return (data, http)
     }
@@ -291,7 +303,7 @@ final class HermesHTTPClient {
         return decoded.sessions
     }
 
-    func fetchSessionMessages(sessionId: String, limit: Int = 150) async throws -> [ChatMessage] {
+    func fetchSessionMessages(sessionId: String, limit: Int = 100) async throws -> [ChatMessage] {
         let encodedId = sessionId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionId
         let req = try makeRequest(
             path: "/api/sessions/\(encodedId)/messages",
@@ -303,11 +315,15 @@ final class HermesHTTPClient {
             timeout: 30
         )
         let (data, _) = try await perform(req)
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let rawMessages = root["messages"] as? [[String: Any]] else {
-            return []
-        }
-        return Self.parseTranscriptRows(rawMessages, baseURL: baseURL)
+        let capturedBase = baseURL
+        // Decode JSON + inline base64 images off the main actor so switching sessions never stalls UI
+        return await Task.detached(priority: .userInitiated) {
+            guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rawMessages = root["messages"] as? [[String: Any]] else {
+                return []
+            }
+            return Self.parseTranscriptRows(rawMessages, baseURL: capturedBase)
+        }.value
     }
 
     func renameSession(sessionId: String, title: String) async throws {

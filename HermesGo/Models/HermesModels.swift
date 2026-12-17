@@ -215,6 +215,12 @@ struct StagedImageAttachment: Identifiable, Equatable {
 }
 
 struct ChatImageItem: Identifiable, Equatable {
+    private static let decodeCache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 80
+        return c
+    }()
+
     let id: String
     let imageData: Data?
     let remoteURL: String?
@@ -223,11 +229,19 @@ struct ChatImageItem: Identifiable, Equatable {
         self.id = id
         self.imageData = imageData
         self.remoteURL = remoteURL
+        if let data = imageData, Self.decodeCache.object(forKey: id as NSString) == nil,
+           let img = UIImage(data: data) {
+            Self.decodeCache.setObject(img, forKey: id as NSString)
+        }
     }
 
     var uiImage: UIImage? {
-        guard let data = imageData else { return nil }
-        return UIImage(data: data)
+        if let cached = Self.decodeCache.object(forKey: id as NSString) {
+            return cached
+        }
+        guard let data = imageData, let img = UIImage(data: data) else { return nil }
+        Self.decodeCache.setObject(img, forKey: id as NSString)
+        return img
     }
 
     static func == (lhs: ChatImageItem, rhs: ChatImageItem) -> Bool {
