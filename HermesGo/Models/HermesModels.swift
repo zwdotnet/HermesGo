@@ -499,7 +499,7 @@ enum ReasoningEffortLevel: String, CaseIterable, Identifiable, Codable {
         guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
             return nil
         }
-        if raw == "off" || raw == "false" || raw == "disabled" { return .none }
+        if raw == "off" || raw == "false" || raw == "disabled" { return ReasoningEffortLevel.none }
         return ReasoningEffortLevel(rawValue: raw)
     }
 

@@ -1771,7 +1771,7 @@ final class AppStore: ObservableObject {
         // 7 sessions in ops to test 5-item cap + expand button
         sessions = [
             SessionSummary(id: "demo-1", title: "让路由器的 wg 放行 UDP", preview: "已完成核查", model: "gpt-6.2-sol", startedAt: now - 3600, lastActive: now - 120, messageCount: 6, toolCallCount: 11, inputTokens: 120000, outputTokens: 25000, isActive: false, cwd: "/srv/workspace/ops", pinned: true, unread: false, archived: false),
-            SessionSummary(id: "demo-2", title: "巡检 | 每日 NAS 内存与磁盘水位", preview: "全部正常", model: "DeepSeek-V4.1-Flash", startedAt: now - 7200, lastActive: now - 7200, messageCount: 4, toolCallCount: 2, cwd: "/srv/workspace/ops", isActive: true, unread: true),
+            SessionSummary(id: "demo-2", title: "巡检 | 每日 NAS 内存与磁盘水位", preview: "全部正常", model: "DeepSeek-V4.1-Flash", startedAt: now - 7200, lastActive: now - 7200, messageCount: 4, toolCallCount: 2, isActive: true, cwd: "/srv/workspace/ops", unread: true),
             SessionSummary(id: "demo-3", title: "配置 Nginx 反代与 WireGuard 路由", preview: "已更新", startedAt: now - 18000, lastActive: now - 18000, messageCount: 8, cwd: "/srv/workspace/ops"),
             SessionSummary(id: "demo-4", title: "检查 Docker 备份脚本执行结果", preview: "正常", startedAt: now - 36000, lastActive: now - 36000, messageCount: 2, cwd: "/srv/workspace/ops"),
             SessionSummary(id: "demo-5", title: "优化 SSD 缓存与定时清理任务", preview: "完成", startedAt: now - 54000, lastActive: now - 54000, messageCount: 5, cwd: "/srv/workspace/ops"),
