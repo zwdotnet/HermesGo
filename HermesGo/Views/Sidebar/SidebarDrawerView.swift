@@ -269,12 +269,14 @@ struct SidebarDrawerView: View {
                             .font(.system(size: 14, weight: .medium))
                             .foregroundColor(theme.textPrimary)
                             .lineLimit(1)
+                        Spacer(minLength: 4)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 9)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-
-                Spacer()
+                .accessibilityIdentifier("folder_header_\(name)")
 
                 Button {
                     Haptic.light()
@@ -289,11 +291,13 @@ struct SidebarDrawerView: View {
                         }
                     }
                     .foregroundColor(theme.textSecondary)
+                    .padding(.vertical, 9)
+                    .padding(.leading, 4)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 9)
 
             if isExpanded {
                 ForEach(displayedItems) { session in

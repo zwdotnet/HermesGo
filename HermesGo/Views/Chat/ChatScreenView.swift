@@ -6,24 +6,16 @@ struct SharePayload: Identifiable {
     let text: String
 }
 
-private struct BottomAnchorYKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = nextValue()
-    }
-}
-
 struct ChatScreenView: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.colorScheme) private var colorScheme
 
+    @StateObject private var scrollHandle = ChatScrollHandle()
     @State private var inputHeight: CGFloat = 36
     @State private var visibleLimit: Int = 50
-    @State private var scrollViewportHeight: CGFloat = 0
-    @State private var isAutoScrollEnabled: Bool = true
-    @State private var isUserDraggingList: Bool = false
-    @State private var isProgrammaticScrolling: Bool = false
-    @State private var scrollSettleTask: Task<Void, Never>?
+    @State private var expandedProcessIds: Set<String> = []
+    @State private var isPinnedToBottom: Bool = true
+    @State private var listContentWidth: CGFloat = max(240, UIScreen.main.bounds.width - 36)
     @State private var showImagePicker: Bool = false
     @State private var imagePickerSource: UIImagePickerController.SourceType = .photoLibrary
     @State private var compressUpload: Bool = true
@@ -54,29 +46,31 @@ struct ChatScreenView: View {
                     messageListView
                 }
 
-                // Floating scroll-to-bottom pill
-                if !isEmptyHome && !isAutoScrollEnabled {
+                // Floating scroll-to-bottom pill (generous 44x44 hit target outside UIScrollView)
+                if !isEmptyHome && !isPinnedToBottom {
                     HStack {
                         Spacer()
                         Button {
                             Haptic.light()
-                            isAutoScrollEnabled = true
-                            NotificationCenter.default.post(name: .hermesScrollToBottom, object: nil)
+                            scrollHandle.scrollToBottom(animated: true)
                         } label: {
                             Image(systemName: "arrow.down")
-                                .font(.system(size: 13, weight: .bold))
+                                .font(.system(size: 13.5, weight: .bold))
                                 .foregroundColor(theme.textPrimary)
-                                .frame(width: 34, height: 34)
+                                .frame(width: 36, height: 36)
                                 .background(
                                     Circle()
                                         .fill(theme.surfaceElevated)
                                         .overlay(Circle().stroke(theme.border, lineWidth: 0.9))
                                 )
-                                .shadow(color: .black.opacity(0.3), radius: 8, y: 3)
+                                .shadow(color: .black.opacity(0.28), radius: 8, y: 3)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
-                        .padding(.trailing, 16)
-                        .padding(.bottom, 10)
+                        .accessibilityIdentifier("scroll_to_bottom_button")
+                        .padding(.trailing, 12)
+                        .padding(.bottom, 8)
                     }
                     .transition(.opacity.combined(with: .scale))
                 }
@@ -306,199 +300,121 @@ struct ChatScreenView: View {
         .onTapGesture { hideKeyboard() }
     }
 
-    // MARK: - Message List
+    // MARK: - Message List (Native UIKit UIScrollView Container)
 
     private var messageListView: some View {
         let totalCount = store.messages.count
         let hiddenCount = max(0, totalCount - visibleLimit)
         let displayedMessages = hiddenCount > 0 ? Array(store.messages.suffix(visibleLimit)) : store.messages
+        let sessionKey = store.selectedSessionId ?? "new_session"
+        let lastHasProcess = store.messages.last(where: { $0.role == .assistant })?.isStreaming == true
+            && store.messages.last(where: { $0.role == .assistant })?.hasProcess == true
 
-        return ScrollViewReader { proxy in
-            ScrollView(.vertical, showsIndicators: false) {
-                // Use eager VStack over a windowed tail instead of LazyVStack to avoid iOS 15 visibility culling blank screens
-                VStack(alignment: .leading, spacing: 22) {
-                    if store.isLoadingMessages && store.messages.isEmpty {
-                        VStack(spacing: 10) {
-                            ProgressView()
-                            Text("加载会话中...")
-                                .font(.system(size: 13))
-                                .foregroundColor(theme.textTertiary)
+        return NativeChatListView(
+            sessionKey: sessionKey,
+            scrollRequestId: store.scrollToBottomToken,
+            scrollRequestAnimated: store.scrollToBottomAnimated,
+            backgroundColor: UIColor(theme.background),
+            horizontalInset: 18,
+            handle: scrollHandle,
+            onPinnedChanged: { pinned in
+                isPinnedToBottom = pinned
+            },
+            onContentWidthChanged: { width in
+                listContentWidth = width
+            },
+            onBackgroundTap: {
+                hideKeyboard()
+            }
+        ) {
+            VStack(alignment: .leading, spacing: 22) {
+                if store.isLoadingMessages && store.messages.isEmpty {
+                    VStack(spacing: 10) {
+                        ProgressView()
+                        Text("加载会话中...")
+                            .font(.system(size: 13))
+                            .foregroundColor(theme.textTertiary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 96)
+                } else if !store.isLoadingMessages && store.messages.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "bubble.left.and.bubble.right")
+                            .font(.system(size: 24))
+                            .foregroundColor(theme.textTertiary.opacity(0.75))
+                        Text("暂无消息，在下方输入开始对话")
+                            .font(.system(size: 13.5))
+                            .foregroundColor(theme.textTertiary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 110)
+                }
+
+                if hiddenCount > 0 {
+                    HStack {
+                        Spacer()
+                        Button {
+                            Haptic.light()
+                            scrollHandle.preserveAnchorOnNextResize()
+                            visibleLimit += 40
+                        } label: {
+                            Text("显示更早的 \(hiddenCount) 条消息")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundColor(theme.accent)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 6)
+                                .background(Capsule().fill(theme.accentSoft))
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 96)
-                    } else if !store.isLoadingMessages && store.messages.isEmpty {
-                        VStack(spacing: 8) {
-                            Image(systemName: "bubble.left.and.bubble.right")
-                                .font(.system(size: 24))
-                                .foregroundColor(theme.textTertiary.opacity(0.75))
-                            Text("暂无消息，在下方输入开始对话")
+                        .buttonStyle(.plain)
+                        Spacer()
+                    }
+                    .padding(.bottom, 4)
+                }
+
+                ForEach(displayedMessages) { message in
+                    messageRow(message)
+                }
+
+                ForEach(store.pendingApprovals) { req in
+                    ApprovalCardView(request: req, theme: theme) { choice in
+                        Haptic.light()
+                        Task { await store.respondApproval(req, choice: choice) }
+                    }
+                }
+
+                ForEach(store.pendingClarifies) { req in
+                    ClarifyCardView(request: req, theme: theme) { answers in
+                        Haptic.light()
+                        Task { await store.respondClarify(req, answers: answers) }
+                    }
+                }
+
+                if store.isStreaming && !lastHasProcess {
+                    HStack(spacing: 8) {
+                        ProgressView().scaleEffect(0.7)
+                        if store.statusLine == "正在中断..." {
+                            Text("正在中断…")
                                 .font(.system(size: 13.5))
-                                .foregroundColor(theme.textTertiary)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 110)
-                    }
-
-                    if hiddenCount > 0 {
-                        HStack {
-                            Spacer()
-                            Button {
-                                Haptic.light()
-                                visibleLimit += 40
-                            } label: {
-                                Text("显示更早的 \(hiddenCount) 条消息")
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundColor(theme.accent)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 6)
-                                    .background(Capsule().fill(theme.accentSoft))
-                            }
-                            .buttonStyle(.plain)
-                            Spacer()
-                        }
-                        .padding(.bottom, 4)
-                    }
-
-                    ForEach(displayedMessages) { message in
-                        messageRow(message)
-                            .id(message.id)
-                    }
-
-                    ForEach(store.pendingApprovals) { req in
-                        ApprovalCardView(request: req, theme: theme) { choice in
-                            Haptic.light()
-                            Task { await store.respondApproval(req, choice: choice) }
-                        }
-                    }
-
-                    ForEach(store.pendingClarifies) { req in
-                        ClarifyCardView(request: req, theme: theme) { answers in
-                            Haptic.light()
-                            Task { await store.respondClarify(req, answers: answers) }
-                        }
-                    }
-
-                    if let status = store.statusLine, store.isStreaming {
-                        HStack(spacing: 8) {
-                            ProgressView().scaleEffect(0.7)
-                            Text(status)
-                                .font(.system(size: 13))
                                 .foregroundColor(theme.textSecondary)
+                        } else {
+                            RunningStatusLabelView(
+                                startedAt: store.activeTurnStartedAt ?? Date(),
+                                fontSize: 13.5,
+                                color: theme.textSecondary
+                            )
                         }
-                        .padding(.top, 2)
                     }
-
-                    Color.clear
-                        .frame(height: 1)
-                        .id("BOTTOM_ANCHOR")
-                        .background(
-                            GeometryReader { g in
-                                Color.clear.preference(
-                                    key: BottomAnchorYKey.self,
-                                    value: g.frame(in: .named("chatScroll")).maxY
-                                )
-                            }
-                        )
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 18)
-                .padding(.top, 12)
-                .padding(.bottom, 20)
-            }
-            .coordinateSpace(name: "chatScroll")
-            .background(
-                GeometryReader { g in
-                    theme.background
-                        .onAppear { scrollViewportHeight = g.size.height }
-                        .onChange(of: g.size.height) { scrollViewportHeight = $0 }
-                }
-            )
-            .onPreferenceChange(BottomAnchorYKey.self) { maxY in
-                guard scrollViewportHeight > 0, !store.messages.isEmpty, !isProgrammaticScrolling else { return }
-                let nearBottom = maxY <= scrollViewportHeight + 70
-                if isAutoScrollEnabled != nearBottom {
-                    isAutoScrollEnabled = nearBottom
+                    .padding(.top, 2)
                 }
             }
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 10)
-                    .onChanged { _ in
-                        isUserDraggingList = true
-                        isProgrammaticScrolling = false
-                        scrollSettleTask?.cancel()
-                    }
-                    .onEnded { _ in
-                        isUserDraggingList = false
-                    }
-            )
-            .onTapGesture { hideKeyboard() }
-            .onAppear {
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background(theme.background)
+        .onChange(of: store.selectedSessionId) { newId in
+            if newId != nil {
                 visibleLimit = 50
-                isAutoScrollEnabled = true
-                if !store.messages.isEmpty {
-                    performScrollToBottom(proxy: proxy, animated: false, settlePasses: true)
-                }
-            }
-            .onChange(of: store.scrollToBottomToken) { _ in
-                if !store.messages.isEmpty {
-                    performScrollToBottom(proxy: proxy, animated: false, settlePasses: true)
-                }
-            }
-            .onChange(of: store.messages.count) { _ in
-                if isAutoScrollEnabled && !isUserDraggingList && !store.messages.isEmpty {
-                    performScrollToBottom(proxy: proxy, animated: false, settlePasses: true)
-                }
-            }
-            .onChange(of: store.messages.last?.text.count ?? 0) { _ in
-                if isAutoScrollEnabled && store.isStreaming && !isUserDraggingList {
-                    proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
-                }
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .hermesScrollToBottom)) { _ in
-                performScrollToBottom(proxy: proxy, animated: true, settlePasses: true)
-            }
-            .onDisappear {
-                scrollSettleTask?.cancel()
-            }
-        }
-        // Recreate ScrollViewReader + UIScrollView per session so stale contentOffset never blanks shorter chats on iOS 15
-        .id(store.selectedSessionId ?? "new_session")
-    }
-
-    private func performScrollToBottom(proxy: ScrollViewProxy, animated: Bool, settlePasses: Bool) {
-        guard !store.messages.isEmpty else { return }
-        scrollSettleTask?.cancel()
-        isAutoScrollEnabled = true
-        isProgrammaticScrolling = true
-
-        DispatchQueue.main.async {
-            guard !isUserDraggingList, !store.messages.isEmpty else { return }
-            if animated {
-                withAnimation(.easeOut(duration: 0.22)) {
-                    proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
-                }
-            } else {
-                proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
-            }
-        }
-
-        guard settlePasses else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                isProgrammaticScrolling = false
-            }
-            return
-        }
-
-        scrollSettleTask = Task { @MainActor in
-            let delaysMs: [UInt64] = [80, 260]
-            for delay in delaysMs {
-                try? await Task.sleep(nanoseconds: delay * 1_000_000)
-                if Task.isCancelled || isUserDraggingList || store.messages.isEmpty { return }
-                proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
-            }
-            try? await Task.sleep(nanoseconds: 100_000_000)
-            if !Task.isCancelled {
-                isProgrammaticScrolling = false
+                expandedProcessIds.removeAll()
+                isPinnedToBottom = true
             }
         }
     }
@@ -521,6 +437,7 @@ struct ChatScreenView: View {
                             .font(.system(size: 16))
                             .foregroundColor(theme.textPrimary)
                             .lineSpacing(5)
+                            .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)
                             .padding(.horizontal, 16)
                             .padding(.vertical, 11)
@@ -529,8 +446,12 @@ struct ChatScreenView: View {
                                     .fill(theme.userBubble)
                             )
                     }
+                    if let status = message.sendStatus {
+                        userSendStatusLabel(status, detail: message.sendStatusDetail)
+                    }
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .trailing)
         } else {
             VStack(alignment: .leading, spacing: 10) {
                 if message.hasProcess {
@@ -538,8 +459,18 @@ struct ChatScreenView: View {
                         reasoning: message.reasoning,
                         toolCalls: message.toolCalls,
                         isStreaming: message.isStreaming,
+                        startedAt: message.startedAt ?? store.activeTurnStartedAt,
                         durationSeconds: message.durationSeconds,
-                        theme: theme
+                        isExpanded: expandedProcessIds.contains(message.id),
+                        theme: theme,
+                        onToggleExpand: {
+                            scrollHandle.preserveAnchorOnNextResize()
+                            if expandedProcessIds.contains(message.id) {
+                                expandedProcessIds.remove(message.id)
+                            } else {
+                                expandedProcessIds.insert(message.id)
+                            }
+                        }
                     )
                 }
 
@@ -551,10 +482,11 @@ struct ChatScreenView: View {
                             }
                         }
                     }
+                    .fixedSize(horizontal: false, vertical: true)
                 }
 
                 if !message.text.isEmpty {
-                    MarkdownRendererView(markdown: message.text, theme: theme)
+                    MarkdownRendererView(markdown: message.text, theme: theme, contentWidth: listContentWidth)
                         .equatable()
                 }
 
@@ -619,6 +551,7 @@ struct ChatScreenView: View {
                     .padding(.top, 2)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -998,11 +931,38 @@ struct ChatScreenView: View {
         sharePayload = SharePayload(text: lines.joined(separator: "\n"))
     }
 
+    @ViewBuilder
+    private func userSendStatusLabel(_ status: MessageSendStatus, detail: String?) -> some View {
+        HStack(spacing: 4) {
+            switch status {
+            case .sending:
+                ProgressView()
+                    .scaleEffect(0.52)
+                    .frame(width: 11, height: 11)
+                Text("发送中…")
+                    .foregroundColor(theme.textTertiary)
+            case .queued:
+                Image(systemName: "clock")
+                    .font(.system(size: 10))
+                    .foregroundColor(theme.warningAmber)
+                Text("排队中，等待当前步骤完成")
+                    .foregroundColor(theme.textTertiary)
+            case .failed:
+                Image(systemName: "exclamationmark.circle")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(theme.dangerRed)
+                let suffix = (detail ?? "").isEmpty ? "" : "：\(detail!)"
+                Text("发送失败\(suffix)")
+                    .foregroundColor(theme.dangerRed)
+                    .lineLimit(2)
+            }
+        }
+        .font(.system(size: 11.5))
+        .padding(.trailing, 4)
+        .accessibilityIdentifier("message_send_status_\(status.rawValue)")
+    }
+
     private func hideKeyboard() {
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
-}
-
-extension Notification.Name {
-    static let hermesScrollToBottom = Notification.Name("hermesgo.scrollToBottom")
 }

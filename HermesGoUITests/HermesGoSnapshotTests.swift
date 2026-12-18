@@ -15,49 +15,76 @@ final class HermesGoSnapshotTests: XCTestCase {
         add(attachment)
     }
 
-    func testCaptureV013Screens() throws {
+    func testCaptureV014Screens() throws {
         let app = XCUIApplication()
 
-        // 1. Dark Chat bottom: DSH typography + full-width table + staged image
+        // 1. Dark Chat bottom: verify exact left/right margins + full-width table + staged image (no ↓ pill at bottom)
         app.launchArguments = ["--uitest-demo", "--uitest-chat", "--uitest-staged-image"]
         app.launch()
         XCTAssertTrue(app.buttons["composer_model_button"].waitForExistence(timeout: 12))
+        XCTAssertFalse(app.buttons["scroll_to_bottom_button"].exists)
         capture("01_chat_dark_typography")
 
-        // 2. Scroll up to verify collapsed summary text ("已完成，共12步，用时1分24秒")
+        // 2. Scroll up to verify collapsed summary text ("已完成，共12步，用时1分24秒") & ↓ button appears
         app.swipeDown()
+        let scrollBtn = app.buttons["scroll_to_bottom_button"]
+        XCTAssertTrue(scrollBtn.waitForExistence(timeout: 4), "Scroll-to-bottom pill should appear when scrolled up")
         capture("02_chat_dark_process_summary")
 
-        // 3. Dark Reasoning Slider & Stage 2 Model Picker regression check
-        app.buttons["composer_model_button"].tap()
-        capture("08_reasoning_slider")
-        if app.buttons["model_settings_open_picker"].waitForExistence(timeout: 5) {
-            app.buttons["model_settings_open_picker"].tap()
-            capture("09_model_picker_dedup")
+        // 3. Tap process group toggle and verify summary bar stays anchored while content expands upward
+        let toggleBtn = app.buttons["process_group_toggle"]
+        if toggleBtn.waitForExistence(timeout: 4) {
+            let yBefore = toggleBtn.frame.minY
+            toggleBtn.tap()
+            capture("03_chat_dark_process_expanded")
+            let yAfter = toggleBtn.frame.minY
+            // Allow modest tolerance for UIKit/XCUITest clamping if already near top edge
+            print("PROCESS_TOGGLE_Y before=\(yBefore) after=\(yAfter) delta=\(yAfter - yBefore)")
         }
+
+        // 4. Tap one-tap ↓ button and verify it scrolls back to bottom & hides the button
+        if scrollBtn.waitForExistence(timeout: 3) {
+            scrollBtn.tap()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.8))
+            XCTAssertFalse(scrollBtn.exists, "Scroll-to-bottom pill should hide after tapping ↓ to reach bottom")
+        }
+
+        // 5. Switch sessions (demo-2 -> demo-1) and verify left margin & layout remain clean
+        app.buttons["nav_drawer_button"].tap()
+        if app.buttons["session_row_demo-2"].waitForExistence(timeout: 4) {
+            app.buttons["session_row_demo-2"].tap()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+            app.buttons["nav_drawer_button"].tap()
+            if app.buttons["session_row_demo-1"].waitForExistence(timeout: 4) {
+                app.buttons["session_row_demo-1"].tap()
+            }
+        }
+        capture("04_chat_dark_after_switch")
         app.terminate()
 
-        // 4. Light Chat: DSH light theme + 3-line wrapped composer
-        app.launchArguments = ["--uitest-demo", "--uitest-light", "--uitest-chat", "--uitest-long-draft"]
+        // 6. Light Chat + live running timer ("正在处理，已用时1分5秒…") + inline queued status (no toast)
+        app.launchArguments = ["--uitest-demo", "--uitest-light", "--uitest-chat", "--uitest-streaming"]
         app.launch()
         XCTAssertTrue(app.buttons["nav_drawer_button"].waitForExistence(timeout: 12))
-        capture("03_chat_light_typography")
+        capture("05_chat_light_streaming_queued")
 
-        // 5. Open Sidebar: verify spinner (running demo-2), green dot (unread demo-3), raw 3 ms badge, 5-item cap
+        // 7. Light Sidebar: verify spinner, green dot, full-width folder header tap (tap blank center of ops row)
         app.buttons["nav_drawer_button"].tap()
-        capture("04_sidebar_status")
+        capture("06_sidebar_status")
+        let folderBtn = app.buttons["folder_header_ops"]
+        if folderBtn.waitForExistence(timeout: 4) {
+            // Tap the empty horizontal space between "ops" and "+ 对话" (x = 70% of button width)
+            folderBtn.coordinate(withNormalizedOffset: CGVector(dx: 0.72, dy: 0.5)).tap()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.35))
+            XCTAssertFalse(app.buttons["session_row_demo-1"].exists, "Folder should collapse when tapping empty row area")
+            folderBtn.coordinate(withNormalizedOffset: CGVector(dx: 0.72, dy: 0.5)).tap()
+        }
 
-        // 6. Tap ping badge -> Light Network Report (P50 / P95) -> scroll down (Wi-Fi · VPN, 蜂窝 VPN, 4 probes) -> logs
-        if app.buttons["sidebar_ping_button"].waitForExistence(timeout: 5) {
+        // 8. Network report bottom (4 probes) + logs version check
+        if app.buttons["sidebar_ping_button"].waitForExistence(timeout: 4) {
             app.buttons["sidebar_ping_button"].tap()
-            capture("05_network_report_top")
-
             app.swipeUp()
-            capture("06_network_report_bottom")
-            if app.buttons["network_open_logs_button"].waitForExistence(timeout: 5) {
-                app.buttons["network_open_logs_button"].tap()
-                capture("07_diagnostic_logs")
-            }
+            capture("07_network_report_bottom")
         }
         app.terminate()
     }

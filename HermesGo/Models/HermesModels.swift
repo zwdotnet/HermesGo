@@ -326,6 +326,12 @@ struct ToolCallItem: Identifiable, Equatable {
     }
 }
 
+enum MessageSendStatus: String, Equatable {
+    case sending
+    case queued
+    case failed
+}
+
 struct ChatMessage: Identifiable, Equatable {
     let id: String
     var role: ChatRole
@@ -338,6 +344,9 @@ struct ChatMessage: Identifiable, Equatable {
     var errorMessage: String?
     var images: [ChatImageItem]
     var durationSeconds: Double?
+    var startedAt: Date?
+    var sendStatus: MessageSendStatus?
+    var sendStatusDetail: String?
 
     init(
         id: String = UUID().uuidString,
@@ -350,7 +359,10 @@ struct ChatMessage: Identifiable, Equatable {
         tokenCount: Int? = nil,
         errorMessage: String? = nil,
         images: [ChatImageItem] = [],
-        durationSeconds: Double? = nil
+        durationSeconds: Double? = nil,
+        startedAt: Date? = nil,
+        sendStatus: MessageSendStatus? = nil,
+        sendStatusDetail: String? = nil
     ) {
         self.id = id
         self.role = role
@@ -363,6 +375,9 @@ struct ChatMessage: Identifiable, Equatable {
         self.errorMessage = errorMessage
         self.images = images
         self.durationSeconds = durationSeconds
+        self.startedAt = startedAt
+        self.sendStatus = sendStatus
+        self.sendStatusDetail = sendStatusDetail
     }
 
     var hasProcess: Bool {

@@ -14,14 +14,39 @@ struct ProcessEntry: Identifiable {
     let tool: ToolCallItem?
 }
 
+func formatElapsedMinutesSeconds(_ seconds: TimeInterval) -> String {
+    let total = max(0, Int(seconds))
+    return "\(total / 60)分\(total % 60)秒"
+}
+
+/// Live 1-second ticking label scoped as a leaf view so parent Markdown never redraws per tick.
+struct RunningStatusLabelView: View {
+    let startedAt: Date
+    var fontSize: CGFloat = 13.5
+    let color: Color
+
+    var body: some View {
+        TimelineView(.periodic(from: startedAt, by: 1.0)) { context in
+            let elapsed = max(0, context.date.timeIntervalSince(startedAt))
+            Text("正在处理，已用时\(formatElapsedMinutesSeconds(elapsed))…")
+                .font(.system(size: fontSize))
+                .foregroundColor(color)
+                .lineLimit(1)
+                .monospacedDigit()
+        }
+    }
+}
+
 struct ProcessGroupView: View {
     let reasoning: String
     let toolCalls: [ToolCallItem]
     let isStreaming: Bool
+    var startedAt: Date? = nil
     var durationSeconds: Double? = nil
+    let isExpanded: Bool
     let theme: AppTheme
+    let onToggleExpand: () -> Void
 
-    @State private var isExpanded: Bool = false
     @State private var inspectedEntry: ProcessEntry?
 
     private var entries: [ProcessEntry] {
@@ -59,14 +84,8 @@ struct ProcessGroupView: View {
         toolCalls.compactMap { $0.durationSeconds }.reduce(0, +)
     }
 
-    private var summaryText: String {
+    private var completedSummaryText: String {
         let count = entries.count
-        if let running = toolCalls.last(where: { $0.status == .running }) {
-            return "正在\(running.categoryLabel)：\(running.name) · 第 \(count) 步"
-        }
-        if isStreaming {
-            return "思考与执行中 · 第 \(count) 步"
-        }
         let effectiveDuration: Double? = {
             if let d = durationSeconds, d >= 0.5 { return d }
             if totalDurationSeconds >= 0.5 { return totalDurationSeconds }
@@ -98,26 +117,29 @@ struct ProcessGroupView: View {
                         .padding(.vertical, 4)
                     }
                     .frame(height: containerHeight)
-                    .transition(.opacity)
                 }
 
-                // Bottom summary / toggle bar (matches DSH screenshot 2 & 3)
+                // Bottom summary / toggle bar (anchored in place by NativeChatListView when expanding upward)
                 Button {
                     Haptic.light()
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        isExpanded.toggle()
-                    }
+                    onToggleExpand()
                 } label: {
                     HStack(spacing: 8) {
-                        if isStreaming && (toolCalls.contains(where: { $0.status == .running }) || toolCalls.isEmpty) {
+                        if isStreaming {
                             ProgressView()
                                 .scaleEffect(0.62)
                                 .frame(width: 14, height: 14)
+                            RunningStatusLabelView(
+                                startedAt: startedAt ?? Date(),
+                                fontSize: 13.5,
+                                color: theme.textSecondary
+                            )
+                        } else {
+                            Text(completedSummaryText)
+                                .font(.system(size: 13.5))
+                                .foregroundColor(theme.textSecondary)
+                                .lineLimit(1)
                         }
-                        Text(summaryText)
-                            .font(.system(size: 13.5))
-                            .foregroundColor(theme.textSecondary)
-                            .lineLimit(1)
                         Spacer(minLength: 8)
                         Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
                             .font(.system(size: 11.5, weight: .semibold))

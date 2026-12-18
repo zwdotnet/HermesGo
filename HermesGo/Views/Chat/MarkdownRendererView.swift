@@ -53,11 +53,14 @@ private final class CachedInlineAttr: NSObject {
 struct MarkdownRendererView: View, Equatable {
     let markdown: String
     let theme: AppTheme
+    var contentWidth: CGFloat = max(280, UIScreen.main.bounds.width - 36)
     @State private var fullscreenTable: FullscreenTablePayload?
     @State private var copiedBlockId: Int?
 
     static func == (lhs: MarkdownRendererView, rhs: MarkdownRendererView) -> Bool {
-        lhs.markdown == rhs.markdown && lhs.theme.isDark == rhs.theme.isDark
+        lhs.markdown == rhs.markdown
+            && lhs.theme.isDark == rhs.theme.isDark
+            && abs(lhs.contentWidth - rhs.contentWidth) < 0.5
     }
 
     private static let blockCache: NSCache<NSString, CachedMarkdownBlocks> = {
@@ -245,6 +248,7 @@ struct MarkdownRendererView: View, Equatable {
                         .textSelection(.enabled)
                         .padding(14)
                 }
+                .fixedSize(horizontal: false, vertical: true)
             }
             .background(theme.codeBlockBackground)
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -268,10 +272,11 @@ struct MarkdownRendererView: View, Equatable {
                 }
 
                 // Stretch narrow tables to full available width (fixes right-side header band overhang)
-                let minTotalWidth = max(280, UIScreen.main.bounds.width - 36)
+                let minTotalWidth = max(240, contentWidth)
                 ScrollView(.horizontal, showsIndicators: false) {
                     tableGrid(headers: headers, rows: rows, minTotalWidth: minTotalWidth)
                 }
+                .fixedSize(horizontal: false, vertical: true)
                 .background(theme.isDark ? Color(hex: 0x16171B) : Color(hex: 0xFAFAFB))
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(

@@ -186,7 +186,7 @@ final class AppLogger {
             isDemoMode = true
             let base = Date()
             let items: [(Double, AppLogLevel, String, String)] = [
-                (-180, .info, "App", "HermesGo v0.1.3 (4) started"),
+                (-180, .info, "App", "HermesGo v0.1.4 (5) started"),
                 (-179.8, .net, "HTTP", "GET /api/health -> 200 (4 ms)"),
                 (-179.6, .net, "HTTP", "POST /api/auth/ws-ticket -> 200 (3 ms)"),
                 (-179.5, .net, "WS", "connecting ws://server.local/api/ws"),

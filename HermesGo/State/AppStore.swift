@@ -73,6 +73,7 @@ final class AppStore: ObservableObject {
     @Published var activeSessionRevision: Int = 0
     @Published var activeExecutionGeneration: Int = 0
     @Published var scrollToBottomToken: Int = 0
+    var scrollToBottomAnimated: Bool = false
     @Published var isLoadingSessions: Bool = false
     @Published var isLoadingMessages: Bool = false
     @Published var sessionSearchText: String = ""
@@ -86,6 +87,7 @@ final class AppStore: ObservableObject {
     @Published var messages: [ChatMessage] = []
     @Published var composerText: String = ""
     @Published var isStreaming: Bool = false
+    @Published var activeTurnStartedAt: Date?
     @Published var statusLine: String?
     @Published var usage: SessionUsage = SessionUsage()
     @Published var pendingApprovals: [PendingApprovalRequest] = []
@@ -141,7 +143,7 @@ final class AppStore: ObservableObject {
     private var inFlightAttachTasks: [String: Task<String?, Never>] = [:]
     private var locallyReadSessionAt: [String: Double] = [:]
     private var turnStartTimes: [String: Date] = [:]
-    private var activeTurnStartedAt: Date?
+    private var lastConnectedAt: Date?
     private var reconnectTask: Task<Void, Never>?
     private var reconnectAttempt: Int = 0
     private var toastTask: Task<Void, Never>?
@@ -322,7 +324,7 @@ final class AppStore: ObservableObject {
         if demoMode {
             seedDemoData()
         } else {
-            AppLogger.shared.info("App", "HermesGo v0.1.3 (4) launched")
+            AppLogger.shared.info("App", "HermesGo v0.1.4 (5) launched")
             startNetworkMonitor()
             if let server = activeServer {
                 Task { await connect(to: server, userInitiated: true) }
@@ -492,12 +494,15 @@ final class AppStore: ObservableObject {
                 Task { await connect(to: server, userInitiated: false, silentToast: true) }
             } else {
                 // Verify socket didn't silently die while suspended in background
+                let connectedBefore = self.lastConnectedAt
                 Task {
                     do {
                         let ms = try await ws.sendProtocolPing(timeoutSeconds: 3)
                         telemetry.recordSuccess(ms)
                         AppLogger.shared.net("App", "foreground resume ping ok (\(ms) ms)")
                     } catch {
+                        // Ignore failure from a socket that was already replaced by NWPath/auto-reconnect
+                        guard self.lastConnectedAt == connectedBefore else { return }
                         AppLogger.shared.warn("App", "foreground resume ping failed: \(error.localizedDescription), reconnecting")
                         if shouldAutoReconnect {
                             reconnectAttempt = 0
@@ -574,13 +579,14 @@ final class AppStore: ObservableObject {
                     AppLogger.shared.net("NWPath", "changed satisfied=\(satisfied) channel=\(channel.rawValue) vpn=\(hasVPN) ifaces=[\(meaningfulIfaces)]")
 
                     guard !self.isInBackground, self.shouldAutoReconnect, let server = self.activeServer, satisfied else { return }
-                    if !self.ws.isConnected || primaryChanged {
+                    let justConnected = self.lastConnectedAt.map { Date().timeIntervalSince($0) < 2.5 } ?? false
+                    if !self.ws.isConnected || (primaryChanged && !justConnected) {
                         self.reconnectAttempt = 0
                         await self.connect(to: server, userInitiated: false, silentToast: true)
-                    } else if routeChanged {
-                        // e.g. WireGuard utun added/removed while staying on same Wi-Fi/cellular: probe before dropping
+                    } else if routeChanged || primaryChanged {
+                        // e.g. WireGuard utun added/removed or socket just opened during wake: probe before dropping
                         do {
-                            let ms = try await self.ws.sendProtocolPing(timeoutSeconds: 1.8)
+                            let ms = try await self.ws.sendProtocolPing(timeoutSeconds: 1.5)
                             self.telemetry.recordSuccess(ms)
                         } catch {
                             AppLogger.shared.warn("NWPath", "probe failed after route change, reconnecting")
@@ -744,6 +750,7 @@ final class AppStore: ObservableObject {
                 telemetry.reconnectCount += 1
             }
             reconnectAttempt = 0
+            lastConnectedAt = Date()
             connectionState = .connected(version: serverVersion)
             isServerSetupPresented = false
             AppLogger.shared.net("Conn", "connected Hermes v\(serverVersion) (\(serverCommit))")
@@ -807,6 +814,7 @@ final class AppStore: ObservableObject {
         unreadSessionIds.removeAll()
         turnStartTimes.removeAll()
         activeTurnStartedAt = nil
+        lastConnectedAt = nil
         clearSessionCache()
     }
 
@@ -1025,8 +1033,22 @@ final class AppStore: ObservableObject {
         sessionCacheOrder.removeAll()
     }
 
-    func requestScrollToBottom() {
+    func requestScrollToBottom(animated: Bool = false) {
+        scrollToBottomAnimated = animated
         scrollToBottomToken &+= 1
+    }
+
+    private func resolveActiveTurnStart(for sessionId: String?) -> Date {
+        if let sid = sessionId, let tracked = turnStartTimes[sid] {
+            return tracked
+        }
+        if let lastUser = messages.last(where: { $0.role == .user }) {
+            let diff = Date().timeIntervalSince(lastUser.timestamp)
+            if diff >= 0 && diff <= 7200 {
+                return lastUser.timestamp
+            }
+        }
+        return Date()
     }
 
     func startNewSession(cwd: String? = nil) {
@@ -1041,6 +1063,7 @@ final class AppStore: ObservableObject {
         activeExecutionGeneration = 0
         messages = []
         isStreaming = false
+        activeTurnStartedAt = nil
         statusLine = nil
         pendingApprovals = []
         pendingClarifies = []
@@ -1073,6 +1096,7 @@ final class AppStore: ObservableObject {
             statusLine = nil
             lastStreamMessageId = nil
             isStreaming = runningSessionIds.contains(id)
+            activeTurnStartedAt = isStreaming ? resolveActiveTurnStart(for: id) : nil
             usage = SessionUsage()
         }
 
@@ -1182,9 +1206,13 @@ final class AppStore: ObservableObject {
                     if running {
                         self.runningSessionIds.insert(storedId)
                         self.runningSessionIds.insert(runtimeId)
+                        if self.activeTurnStartedAt == nil {
+                            self.activeTurnStartedAt = self.resolveActiveTurnStart(for: storedId)
+                        }
                     } else {
                         self.runningSessionIds.remove(storedId)
                         self.runningSessionIds.remove(runtimeId)
+                        self.activeTurnStartedAt = nil
                     }
                 }
                 if let info = res["info"] as? [String: Any] {
@@ -1312,30 +1340,35 @@ final class AppStore: ObservableObject {
         isLoadingMessages = false
 
         let localImages = readyImages.map { ChatImageItem(imageData: $0.image.jpegData(compressionQuality: 0.7)) }
+        let nowDate = Date()
         let userMsg = ChatMessage(
             role: .user,
             text: outgoingText,
-            images: localImages
+            timestamp: nowDate,
+            images: localImages,
+            sendStatus: .sending
         )
         let wasAlreadyStreaming = isStreaming
         var addedAssistantId: String? = nil
         var batch: [ChatMessage] = [userMsg]
         if !wasAlreadyStreaming {
-            let assistantMsg = ChatMessage(role: .assistant, text: "", isStreaming: true)
+            let assistantMsg = ChatMessage(role: .assistant, text: "", timestamp: nowDate, isStreaming: true, startedAt: nowDate)
             lastStreamMessageId = assistantMsg.id
             addedAssistantId = assistantMsg.id
             batch.append(assistantMsg)
             isStreaming = true
-            statusLine = activeRuntimeSessionId == nil ? "正在连接会话..." : "正在思考..."
+            activeTurnStartedAt = nowDate
+            statusLine = nil
         }
         messages.append(contentsOf: batch)
         updateTurnCount()
-        requestScrollToBottom()
+        requestScrollToBottom(animated: false)
 
         guard let runtimeId = await ensureLiveSession() else {
             messages.removeAll { $0.id == userMsg.id || (addedAssistantId != nil && $0.id == addedAssistantId) }
             if !wasAlreadyStreaming {
                 isStreaming = false
+                activeTurnStartedAt = nil
                 statusLine = nil
                 lastStreamMessageId = nil
             }
@@ -1345,10 +1378,9 @@ final class AppStore: ObservableObject {
             return
         }
 
-        let nowDate = Date()
         if !wasAlreadyStreaming {
-            activeTurnStartedAt = nowDate
-            statusLine = "正在思考..."
+            if activeTurnStartedAt == nil { activeTurnStartedAt = Date() }
+            turnStartTimes[runtimeId] = activeTurnStartedAt
         }
         runningSessionIds.insert(runtimeId)
         if let sid = selectedSessionId {
@@ -1379,17 +1411,32 @@ final class AppStore: ObservableObject {
             if let rev = res["revision"] as? Int {
                 activeSessionRevision = rev
             }
-            if let status = res["status"] as? String, status == "queued" {
-                showToast("已加入队列，当前步骤结束后自动执行")
+            let isQueued = (res["status"] as? String) == "queued"
+            if let uIdx = messages.lastIndex(where: { $0.id == userMsg.id }) {
+                messages[uIdx].sendStatus = isQueued ? .queued : nil
+                messages[uIdx].sendStatusDetail = nil
             }
             scheduleRefreshSessions()
         } catch {
-            isStreaming = false
-            statusLine = nil
-            activeTurnStartedAt = nil
-            runningSessionIds.remove(runtimeId)
-            if let sid = selectedSessionId { runningSessionIds.remove(sid) }
-            appendErrorToCurrentAssistant(error.localizedDescription)
+            if let uIdx = messages.lastIndex(where: { $0.id == userMsg.id }) {
+                messages[uIdx].sendStatus = .failed
+                messages[uIdx].sendStatusDetail = error.localizedDescription
+            }
+            if !wasAlreadyStreaming {
+                isStreaming = false
+                statusLine = nil
+                activeTurnStartedAt = nil
+                runningSessionIds.remove(runtimeId)
+                if let sid = selectedSessionId { runningSessionIds.remove(sid) }
+                if let aId = addedAssistantId,
+                   let aIdx = messages.lastIndex(where: { $0.id == aId }),
+                   messages[aIdx].text.isEmpty && !messages[aIdx].hasProcess {
+                    messages.remove(at: aIdx)
+                    lastStreamMessageId = nil
+                } else {
+                    appendErrorToCurrentAssistant(error.localizedDescription)
+                }
+            }
             if let sid = selectedSessionId {
                 cacheMessages(messages, for: sid)
             }
@@ -1897,6 +1944,7 @@ final class AppStore: ObservableObject {
         }
         if type == "gateway.ready" {
             reconnectAttempt = 0
+            lastConnectedAt = Date()
             connectionState = .connected(version: serverVersion)
             // Advertise capabilities & call runtime.describe so canonical explicit-attachments contract is negotiated
             Task {
@@ -1904,7 +1952,7 @@ final class AppStore: ObservableObject {
                     "server_requests": true,
                     "client": [
                         "name": "hermesgo",
-                        "version": "0.1.3",
+                        "version": "0.1.4",
                         "kind": "mobile"
                     ]
                 ], timeoutSeconds: 8)
@@ -1938,8 +1986,17 @@ final class AppStore: ObservableObject {
         switch type {
         case "message.start":
             isStreaming = true
-            _ = ensureStreamingAssistantMessage()
-            statusLine = "正在生成..."
+            let startNow = activeTurnStartedAt ?? Date()
+            activeTurnStartedAt = startNow
+            for i in messages.indices where messages[i].role == .user && (messages[i].sendStatus == .queued || messages[i].sendStatus == .sending) {
+                messages[i].sendStatus = nil
+                messages[i].sendStatusDetail = nil
+            }
+            let idx = ensureStreamingAssistantMessage()
+            if messages[idx].startedAt == nil {
+                messages[idx].startedAt = startNow
+            }
+            statusLine = nil
 
         case "message.delta":
             if let text = payload["text"] as? String, !text.isEmpty {
@@ -1962,7 +2019,6 @@ final class AppStore: ObservableObject {
             if let text = payload["text"] as? String, !text.isEmpty {
                 let idx = ensureStreamingAssistantMessage()
                 messages[idx].reasoning += text
-                statusLine = "正在思考..."
             }
 
         case "reasoning.available":
@@ -2005,7 +2061,6 @@ final class AppStore: ObservableObject {
                     progressMessage: nil
                 ))
             }
-            statusLine = "正在调用 \(name)..."
 
         case "tool.progress":
             if let toolId = payload["tool_id"] as? String,
@@ -2025,7 +2080,6 @@ final class AppStore: ObservableObject {
                 messages[mIdx].toolCalls[tIdx].resultText = payload["result_text"] as? String
                 messages[mIdx].toolCalls[tIdx].inlineDiff = payload["inline_diff"] as? String
             }
-            statusLine = "正在整理结果..."
 
         case "message.complete":
             isStreaming = false
@@ -2065,7 +2119,7 @@ final class AppStore: ObservableObject {
             }
             lastStreamMessageId = nil
             updateTurnCount()
-            requestScrollToBottom()
+            requestScrollToBottom(animated: true)
             if let sid = selectedSessionId {
                 cacheMessages(messages, for: sid)
             }
@@ -2234,7 +2288,7 @@ final class AppStore: ObservableObject {
         if let idx = currentStreamingMessageIndex() {
             return idx
         }
-        let msg = ChatMessage(role: .assistant, text: "", isStreaming: true)
+        let msg = ChatMessage(role: .assistant, text: "", isStreaming: true, startedAt: activeTurnStartedAt ?? Date())
         lastStreamMessageId = msg.id
         messages.append(msg)
         return messages.count - 1
@@ -2438,6 +2492,38 @@ final class AppStore: ObservableObject {
             selectedSessionId = "demo-1"
             loadDemoMessages(for: "demo-1")
         }
+        if ProcessInfo.processInfo.arguments.contains("--uitest-streaming") {
+            let started = Date().addingTimeInterval(-65)
+            isStreaming = true
+            activeTurnStartedAt = started
+            messages.append(contentsOf: [
+                ChatMessage(
+                    id: "m-3",
+                    role: .user,
+                    text: "顺便帮我检查一下 WireGuard 隧道握手时间。",
+                    timestamp: started
+                ),
+                ChatMessage(
+                    id: "m-4",
+                    role: .assistant,
+                    text: "",
+                    reasoning: "正在读取 wg0 接口最新握手时间与流量计数。",
+                    toolCalls: [
+                        ToolCallItem(id: "tc-live-1", name: "execute_code", argsSummary: "wg show wg0 latest-handshakes", rawArgs: "{}", status: .running)
+                    ],
+                    timestamp: started,
+                    isStreaming: true,
+                    startedAt: started
+                ),
+                ChatMessage(
+                    id: "m-5",
+                    role: .user,
+                    text: "查完之后帮我把结果发一份摘要。",
+                    timestamp: Date(),
+                    sendStatus: .queued
+                )
+            ])
+        }
         if ProcessInfo.processInfo.arguments.contains("--uitest-staged-image") {
             let renderer = UIGraphicsImageRenderer(size: CGSize(width: 180, height: 180))
             let img = renderer.image { ctx in
@@ -2455,6 +2541,14 @@ final class AppStore: ObservableObject {
 
     private func loadDemoMessages(for id: String) {
         let baseDate = Date().addingTimeInterval(-300)
+        if id == "demo-2" {
+            messages = [
+                ChatMessage(id: "d2-1", role: .user, text: "检查一下今日 NAS 内存和磁盘水位。", timestamp: baseDate),
+                ChatMessage(id: "d2-2", role: .assistant, text: "正在巡检存储池与容器内存占用，稍后汇总详细报告。", timestamp: baseDate.addingTimeInterval(5))
+            ]
+            usage = SessionUsage(model: currentModel, provider: currentProvider, turns: 1, calls: 2, totalTokens: 4200)
+            return
+        }
         usage = SessionUsage(
             model: currentModel,
             provider: currentProvider,
