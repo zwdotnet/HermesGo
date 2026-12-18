@@ -6,12 +6,20 @@ struct SharePayload: Identifiable {
     let text: String
 }
 
+private struct BottomAnchorYKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
 struct ChatScreenView: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var inputHeight: CGFloat = 36
     @State private var visibleLimit: Int = 50
+    @State private var scrollViewportHeight: CGFloat = 0
     @State private var isAutoScrollEnabled: Bool = true
     @State private var isUserDraggingList: Bool = false
     @State private var isProgrammaticScrolling: Bool = false
@@ -383,19 +391,35 @@ struct ChatScreenView: View {
                     Color.clear
                         .frame(height: 1)
                         .id("BOTTOM_ANCHOR")
-                        .onAppear { isAutoScrollEnabled = true }
-                        .onDisappear {
-                            if !isProgrammaticScrolling {
-                                isAutoScrollEnabled = false
+                        .background(
+                            GeometryReader { g in
+                                Color.clear.preference(
+                                    key: BottomAnchorYKey.self,
+                                    value: g.frame(in: .named("chatScroll")).maxY
+                                )
                             }
-                        }
+                        )
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 18)
                 .padding(.top, 12)
                 .padding(.bottom, 20)
             }
-            .background(theme.background)
+            .coordinateSpace(name: "chatScroll")
+            .background(
+                GeometryReader { g in
+                    theme.background
+                        .onAppear { scrollViewportHeight = g.size.height }
+                        .onChange(of: g.size.height) { scrollViewportHeight = $0 }
+                }
+            )
+            .onPreferenceChange(BottomAnchorYKey.self) { maxY in
+                guard scrollViewportHeight > 0, !store.messages.isEmpty, !isProgrammaticScrolling else { return }
+                let nearBottom = maxY <= scrollViewportHeight + 70
+                if isAutoScrollEnabled != nearBottom {
+                    isAutoScrollEnabled = nearBottom
+                }
+            }
             .simultaneousGesture(
                 DragGesture(minimumDistance: 10)
                     .onChanged { _ in

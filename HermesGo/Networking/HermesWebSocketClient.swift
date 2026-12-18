@@ -283,6 +283,18 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
         return results
     }
 
+    private final class ProbeOnceFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var done = false
+        func claim() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if done { return false }
+            done = true
+            return true
+        }
+    }
+
     private static func singleTCPHandshake(host: NWEndpoint.Host, port: NWEndpoint.Port, timeoutSeconds: Double) async throws -> Int {
         try await withCheckedThrowingContinuation { continuation in
             let tcp = NWProtocolTCP.Options()
@@ -291,19 +303,12 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
             let params = NWParameters(tls: nil, tcp: tcp)
             params.serviceClass = .responsiveData
             let conn = NWConnection(host: host, port: port, using: params)
-            let stateLock = NSLock()
-            var finished = false
+            let once = ProbeOnceFlag()
             let q = DispatchQueue(label: "dev.hermesgo.tcp.probe", qos: .userInitiated)
             let start = DispatchTime.now().uptimeNanoseconds
 
-            func finish(_ result: Result<Int, Error>) {
-                stateLock.lock()
-                if finished {
-                    stateLock.unlock()
-                    return
-                }
-                finished = true
-                stateLock.unlock()
+            @Sendable func finish(_ result: Result<Int, Error>) {
+                guard once.claim() else { return }
                 conn.stateUpdateHandler = nil
                 conn.cancel()
                 continuation.resume(with: result)
