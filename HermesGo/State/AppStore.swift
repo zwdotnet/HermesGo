@@ -29,6 +29,7 @@ final class AppStore: ObservableObject {
         static let approvalMode = "hermesgo.approvalMode.v2"
         static let reasoningEffort = "hermesgo.reasoningEffort.v1"
         static let showAllModels = "hermesgo.showAllModels.v1"
+        static let readSessionTimestamps = "hermesgo.readSessionTs.v1"
     }
 
     // MARK: - Services
@@ -36,9 +37,10 @@ final class AppStore: ObservableObject {
     let ws = HermesWebSocketClient()
     let telemetry = NetworkTelemetry()
     private var pathMonitor: NWPathMonitor?
-    private var lastNetworkChannel: NetworkChannelKind?
-    private var lastNetworkSatisfied: Bool?
-    private var lastNetworkRawSignature: String = ""
+    private var pathDebounceTask: Task<Void, Never>?
+    private var lastAppliedNetworkChannel: NetworkChannelKind?
+    private var lastAppliedNetworkSatisfied: Bool?
+    private var lastAppliedNetworkSignature: String = ""
 
     // MARK: - Mode
     let isDemoMode: Bool
@@ -75,6 +77,8 @@ final class AppStore: ObservableObject {
     @Published var isLoadingMessages: Bool = false
     @Published var sessionSearchText: String = ""
     @Published var pinnedSessionIds: Set<String> = []
+    @Published var runningSessionIds: Set<String> = []
+    @Published var unreadSessionIds: Set<String> = []
     @Published var expandedWorkspaces: Set<String> = []
     @Published var fullyExpandedWorkspaceFolders: Set<String> = []
 
@@ -129,6 +133,15 @@ final class AppStore: ObservableObject {
     private var shouldAutoReconnect: Bool = false
     private var isConnectInFlight: Bool = false
     private var isInBackground: Bool = false
+    private var hasExistingAuthCookie: Bool = false
+    private var hasLoadedArchivedOnce: Bool = false
+    private var pendingSessionsRefresh: Bool = false
+    private var pendingIncludeArchived: Bool = false
+    private var sessionsRefreshDebounceTask: Task<Void, Never>?
+    private var inFlightAttachTasks: [String: Task<String?, Never>] = [:]
+    private var locallyReadSessionAt: [String: Double] = [:]
+    private var turnStartTimes: [String: Date] = [:]
+    private var activeTurnStartedAt: Date?
     private var reconnectTask: Task<Void, Never>?
     private var reconnectAttempt: Int = 0
     private var toastTask: Task<Void, Never>?
@@ -309,7 +322,7 @@ final class AppStore: ObservableObject {
         if demoMode {
             seedDemoData()
         } else {
-            AppLogger.shared.info("App", "HermesGo v0.1.2 (3) launched")
+            AppLogger.shared.info("App", "HermesGo v0.1.3 (4) launched")
             startNetworkMonitor()
             if let server = activeServer {
                 Task { await connect(to: server, userInitiated: true) }
@@ -339,6 +352,9 @@ final class AppStore: ObservableObject {
         }
         if let pins = defaults.array(forKey: Keys.pinnedIds) as? [String] {
             pinnedSessionIds = Set(pins)
+        }
+        if let readMap = defaults.dictionary(forKey: Keys.readSessionTimestamps) as? [String: Double] {
+            locallyReadSessionAt = readMap
         }
         if let data = defaults.data(forKey: Keys.servers),
            let decoded = try? JSONDecoder().decode([ServerProfile].self, from: data) {
@@ -386,6 +402,82 @@ final class AppStore: ObservableObject {
         UserDefaults.standard.set(Array(pinnedSessionIds), forKey: Keys.pinnedIds)
     }
 
+    func isSessionRunning(_ session: SessionSummary) -> Bool {
+        (session.id == selectedSessionId && isStreaming)
+            || runningSessionIds.contains(session.id)
+            || (session.running == true)
+    }
+
+    func isSessionUnread(_ session: SessionSummary) -> Bool {
+        guard !isSessionRunning(session), session.id != selectedSessionId else { return false }
+        if unreadSessionIds.contains(session.id) { return true }
+        guard session.unread == true else { return false }
+        if let readAt = locallyReadSessionAt[session.id], session.sortTimestamp <= readAt + 1.0 {
+            return false
+        }
+        return true
+    }
+
+    private func markSessionRead(_ id: String) {
+        unreadSessionIds.remove(id)
+        let summaryTs = sessions.first(where: { $0.id == id })?.sortTimestamp
+            ?? archivedSessions.first(where: { $0.id == id })?.sortTimestamp
+            ?? 0
+        locallyReadSessionAt[id] = max(Date().timeIntervalSince1970, summaryTs)
+        persistReadTimestamps()
+        if let idx = sessions.firstIndex(where: { $0.id == id }) {
+            sessions[idx].unread = false
+        }
+        if let idx = archivedSessions.firstIndex(where: { $0.id == id }) {
+            archivedSessions[idx].unread = false
+        }
+    }
+
+    private func persistReadTimestamps() {
+        guard !isDemoMode else { return }
+        if locallyReadSessionAt.count > 200 {
+            let kept = locallyReadSessionAt.sorted { $0.value > $1.value }.prefix(200)
+            locallyReadSessionAt = Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
+        }
+        UserDefaults.standard.set(locallyReadSessionAt, forKey: Keys.readSessionTimestamps)
+    }
+
+    /// Queries canonical `session.active_list` (non-blocking owner-read lane) for real running turns.
+    func refreshActiveSessionStatuses() async {
+        guard !isDemoMode, ws.isConnected else { return }
+        var params: [String: Any] = [:]
+        if let profile = activeServer?.profileName, !profile.isEmpty {
+            params["profile"] = profile
+        }
+        if let sel = selectedSessionId {
+            params["current_session_id"] = sel
+        }
+        guard let res = try? await ws.request(method: "session.active_list", params: params, timeoutSeconds: 8, quietLog: true),
+              let rows = res["sessions"] as? [[String: Any]] else {
+            return
+        }
+        var nextRunning = Set<String>()
+        for row in rows {
+            guard let sid = (row["id"] as? String) ?? (row["session_key"] as? String), !sid.isEmpty else { continue }
+            let status = (row["status"] as? String ?? "").lowercased()
+            if status == "working" || status == "starting" || status == "waiting" {
+                nextRunning.insert(sid)
+            }
+        }
+        let finished = runningSessionIds.subtracting(nextRunning)
+        for sid in finished where sid != selectedSessionId && sid != activeRuntimeSessionId {
+            unreadSessionIds.insert(sid)
+            locallyReadSessionAt.removeValue(forKey: sid)
+        }
+        if isStreaming {
+            if let sel = selectedSessionId { nextRunning.insert(sel) }
+            if let rt = activeRuntimeSessionId { nextRunning.insert(rt) }
+        }
+        if runningSessionIds != nextRunning {
+            runningSessionIds = nextRunning
+        }
+    }
+
     // MARK: - App Lifecycle & Network Monitoring
 
     func handleScenePhase(_ phase: ScenePhase) {
@@ -418,6 +510,9 @@ final class AppStore: ObservableObject {
             isInBackground = true
             ws.setPausedForBackground(true)
             reconnectTask?.cancel()
+            reconnectTask = nil
+            pathDebounceTask?.cancel()
+            pathDebounceTask = nil
             NetworkMetricsStore.shared.flush()
             AppLogger.shared.net("App", "entered background")
         case .inactive:
@@ -427,17 +522,18 @@ final class AppStore: ObservableObject {
         }
     }
 
-    private nonisolated static func classifyChannel(_ path: NWPath) -> NetworkChannelKind {
-        if path.usesInterfaceType(.wiredEthernet) { return .wired }
-        if path.usesInterfaceType(.wifi) { return .wifi }
-        if path.usesInterfaceType(.cellular) { return .cellular }
-        return .other
+    private nonisolated static func classifyChannel(_ path: NWPath) -> (NetworkChannelKind, Bool) {
+        let hasVPN = path.availableInterfaces.contains { $0.name.hasPrefix("utun") }
+        if path.usesInterfaceType(.wiredEthernet) { return (.wired, hasVPN) }
+        if path.usesInterfaceType(.wifi) { return (.wifi, hasVPN) }
+        if path.usesInterfaceType(.cellular) { return (hasVPN ? .cellularVPN : .cellular, hasVPN) }
+        return (.other, hasVPN)
     }
 
     private func startNetworkMonitor() {
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
-            let channel = Self.classifyChannel(path)
+            let (channel, hasVPN) = Self.classifyChannel(path)
             let satisfied = (path.status == .satisfied)
             // Ignore noisy local-only interfaces (awdl/llw/lo) so AirDrop churn never tears down healthy WS
             let meaningfulIfaces = path.availableInterfaces
@@ -448,34 +544,49 @@ final class AppStore: ObservableObject {
             let sig = "\(satisfied)-\(channel.rawValue)-\(meaningfulIfaces)"
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
-                let prevChannel = self.lastNetworkChannel
-                let prevSatisfied = self.lastNetworkSatisfied
-                let prevSig = self.lastNetworkRawSignature
-                self.lastNetworkChannel = channel
-                self.lastNetworkSatisfied = satisfied
-                self.lastNetworkRawSignature = sig
                 self.telemetry.channel = channel
+                self.telemetry.isVPNActive = hasVPN
                 self.telemetry.isNetworkSatisfied = satisfied
 
-                guard prevChannel != nil else { return }
-                let primaryChanged = (prevChannel != channel) || (prevSatisfied != satisfied)
-                let routeChanged = (prevSig != sig)
-                guard primaryChanged || routeChanged else { return }
-                AppLogger.shared.net("NWPath", "changed satisfied=\(satisfied) channel=\(channel.rawValue) ifaces=[\(meaningfulIfaces)]")
+                if self.lastAppliedNetworkChannel == nil {
+                    self.lastAppliedNetworkChannel = channel
+                    self.lastAppliedNetworkSatisfied = satisfied
+                    self.lastAppliedNetworkSignature = sig
+                    return
+                }
 
-                guard !self.isInBackground, self.shouldAutoReconnect, let server = self.activeServer, satisfied else { return }
-                if !self.ws.isConnected || primaryChanged {
-                    self.reconnectAttempt = 0
-                    await self.connect(to: server, userInitiated: false, silentToast: true)
-                } else if routeChanged {
-                    // e.g. WireGuard utun added/removed while staying on same Wi-Fi/cellular: probe before dropping
-                    do {
-                        let ms = try await self.ws.sendProtocolPing(timeoutSeconds: 1.8)
-                        self.telemetry.recordSuccess(ms)
-                    } catch {
-                        AppLogger.shared.warn("NWPath", "probe failed after route change, reconnecting")
+                // Debounce rapid wake-from-sleep flaps (e.g. wifi -> cellular -> wifi within 200ms)
+                self.pathDebounceTask?.cancel()
+                self.pathDebounceTask = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    guard !Task.isCancelled, let self = self else { return }
+                    self.pathDebounceTask = nil
+                    let prevChannel = self.lastAppliedNetworkChannel
+                    let prevSatisfied = self.lastAppliedNetworkSatisfied
+                    let prevSig = self.lastAppliedNetworkSignature
+                    self.lastAppliedNetworkChannel = channel
+                    self.lastAppliedNetworkSatisfied = satisfied
+                    self.lastAppliedNetworkSignature = sig
+
+                    let primaryChanged = (prevChannel != channel) || (prevSatisfied != satisfied)
+                    let routeChanged = (prevSig != sig)
+                    guard primaryChanged || routeChanged else { return }
+                    AppLogger.shared.net("NWPath", "changed satisfied=\(satisfied) channel=\(channel.rawValue) vpn=\(hasVPN) ifaces=[\(meaningfulIfaces)]")
+
+                    guard !self.isInBackground, self.shouldAutoReconnect, let server = self.activeServer, satisfied else { return }
+                    if !self.ws.isConnected || primaryChanged {
                         self.reconnectAttempt = 0
                         await self.connect(to: server, userInitiated: false, silentToast: true)
+                    } else if routeChanged {
+                        // e.g. WireGuard utun added/removed while staying on same Wi-Fi/cellular: probe before dropping
+                        do {
+                            let ms = try await self.ws.sendProtocolPing(timeoutSeconds: 1.8)
+                            self.telemetry.recordSuccess(ms)
+                        } catch {
+                            AppLogger.shared.warn("NWPath", "probe failed after route change, reconnecting")
+                            self.reconnectAttempt = 0
+                            await self.connect(to: server, userInitiated: false, silentToast: true)
+                        }
                     }
                 }
             }
@@ -544,17 +655,22 @@ final class AppStore: ObservableObject {
         to profile: ServerProfile,
         overrideSecret: String? = nil,
         userInitiated: Bool = true,
-        silentToast: Bool = false
+        silentToast: Bool = false,
+        cancelPendingReconnect: Bool = true
     ) async {
         if isConnectInFlight && !userInitiated { return }
         isConnectInFlight = true
         defer { isConnectInFlight = false }
 
-        reconnectTask?.cancel()
+        if cancelPendingReconnect {
+            reconnectTask?.cancel()
+            reconnectTask = nil
+        }
         if userInitiated {
             reconnectAttempt = 0
         }
         shouldAutoReconnect = true
+        cancelInFlightAttachTasks()
         ws.disconnect(notify: false)
         activeRuntimeSessionId = nil
 
@@ -569,6 +685,14 @@ final class AppStore: ObservableObject {
         activeServerId = profile.id
         if serverChanged {
             clearSessionCache()
+            hasLoadedArchivedOnce = false
+            hasExistingAuthCookie = false
+            runningSessionIds.removeAll()
+            unreadSessionIds.removeAll()
+            http.clearCookies()
+        }
+        if overrideSecret != nil {
+            hasExistingAuthCookie = false
         }
         saveServers()
         connectionState = reconnectAttempt > 0 ? .reconnecting(attempt: reconnectAttempt) : .connecting
@@ -586,13 +710,22 @@ final class AppStore: ObservableObject {
 
             if authRequired {
                 if profile.authMode == .password {
-                    let providers = (try? await http.fetchAuthProviders()) ?? []
-                    let pwProvider = providers.first(where: { $0.supportsPassword == true })?.name ?? "basic"
-                    try await http.loginWithPassword(provider: pwProvider, username: profile.username, password: secret)
-                    if let me = try? await http.checkMe() {
-                        currentUserDisplay = me.displayName ?? me.userId ?? profile.username
+                    if !userInitiated && hasExistingAuthCookie && overrideSecret == nil {
+                        if let reused = try? await http.mintWSTicket() {
+                            wsTicket = reused
+                            AppLogger.shared.net("Conn", "reused existing session cookie for ws-ticket")
+                        }
                     }
-                    wsTicket = try await http.mintWSTicket()
+                    if wsTicket == nil {
+                        let providers = (try? await http.fetchAuthProviders()) ?? []
+                        let pwProvider = providers.first(where: { $0.supportsPassword == true })?.name ?? "basic"
+                        try await http.loginWithPassword(provider: pwProvider, username: profile.username, password: secret)
+                        hasExistingAuthCookie = true
+                        if let me = try? await http.checkMe() {
+                            currentUserDisplay = me.displayName ?? me.userId ?? profile.username
+                        }
+                        wsTicket = try await http.mintWSTicket()
+                    }
                 } else if profile.authMode == .bearerToken {
                     if let me = try? await http.checkMe() {
                         currentUserDisplay = me.displayName ?? me.userId ?? "Token"
@@ -615,10 +748,12 @@ final class AppStore: ObservableObject {
             isServerSetupPresented = false
             AppLogger.shared.net("Conn", "connected Hermes v\(serverVersion) (\(serverCommit))")
 
-            async let sTask: Void = refreshSessions()
-            async let wTask: Void = refreshWorkspaces()
-            async let mTask: Void = refreshModels()
-            _ = await (sTask, wTask, mTask)
+            // Refresh metadata in background so slow /api/model/options never blocks reconnect or session.resume
+            let needArchived = !hasLoadedArchivedOnce || sidebarTab == .archived
+            Task { await refreshSessions(includeArchived: needArchived) }
+            Task { await refreshWorkspaces() }
+            Task { await refreshModels() }
+            Task { await refreshActiveSessionStatuses() }
 
             if let existing = selectedSessionId {
                 Task { await attachRuntimeSession(storedId: existing, showError: false) }
@@ -650,14 +785,36 @@ final class AppStore: ObservableObject {
     func disconnect() {
         shouldAutoReconnect = false
         reconnectTask?.cancel()
+        reconnectTask = nil
+        pathDebounceTask?.cancel()
+        pathDebounceTask = nil
+        sessionsRefreshDebounceTask?.cancel()
+        sessionsRefreshDebounceTask = nil
+        cancelInFlightAttachTasks()
         reconnectAttempt = 0
+        hasExistingAuthCookie = false
+        hasLoadedArchivedOnce = false
+        pendingSessionsRefresh = false
+        pendingIncludeArchived = false
+        http.clearCookies()
         ws.disconnect(notify: false)
         connectionState = .disconnected
         telemetry.latencyMs = nil
         activeRuntimeSessionId = nil
         activeSessionRevision = 0
         activeExecutionGeneration = 0
+        runningSessionIds.removeAll()
+        unreadSessionIds.removeAll()
+        turnStartTimes.removeAll()
+        activeTurnStartedAt = nil
         clearSessionCache()
+    }
+
+    private func cancelInFlightAttachTasks() {
+        for (_, task) in inFlightAttachTasks {
+            task.cancel()
+        }
+        inFlightAttachTasks.removeAll()
     }
 
     private func scheduleReconnect() {
@@ -672,7 +829,8 @@ final class AppStore: ObservableObject {
         reconnectTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard !Task.isCancelled, let self = self, self.shouldAutoReconnect, !self.isInBackground else { return }
-            await self.connect(to: server, userInitiated: false, silentToast: true)
+            self.reconnectTask = nil
+            await self.connect(to: server, userInitiated: false, silentToast: true, cancelPendingReconnect: false)
         }
     }
 
@@ -684,64 +842,83 @@ final class AppStore: ObservableObject {
             try? await Task.sleep(nanoseconds: 450_000_000)
             let demo = LiveDiagnosticResult(
                 measuredAt: Date(),
-                wsPingSamples: [2, 3, 3, 4, 2],
-                wsError: nil,
-                rpcPingMs: 9,
-                rpcError: nil,
-                httpHealthMs: 6,
-                httpError: nil
+                wsSpacedSamples: [3, 4, 29, 3, 4],
+                wsSpacedError: nil,
+                wsBurstSamples: [3, 3, 3, 4, 3],
+                wsBurstError: nil,
+                rpcSpacedSamples: [4, 5, 4, 4, 4],
+                rpcSpacedError: nil,
+                tcpDirectSamples: [2, 2, 3, 2, 2],
+                tcpDirectError: nil
             )
             telemetry.lastDiagnostic = demo
             return demo
         }
 
-        AppLogger.shared.net("Diag", "starting live network probe")
-        var wsSamples: [Int] = []
-        var wsErr: String? = nil
+        AppLogger.shared.net("Diag", "starting 4-way live network probe (channel=\(telemetry.channel.rawValue) vpn=\(telemetry.isVPNActive))")
+
+        var wsSpaced: [Int] = []
+        var wsSpacedErr: String? = nil
+        var wsBurst: [Int] = []
+        var wsBurstErr: String? = nil
+        var rpcSpaced: [Int] = []
+        var rpcSpacedErr: String? = nil
+
         if ws.isConnected {
             do {
-                wsSamples = try await ws.measureWSPing(samples: 5, timeoutSeconds: 3.0)
-                if let last = wsSamples.last { telemetry.recordSuccess(last) }
+                wsSpaced = try await ws.measureWSPing(samples: 5, spacingMs: 120, timeoutSeconds: 3.0)
+                if let last = wsSpaced.last { telemetry.recordSuccess(last) }
             } catch {
-                wsErr = error.localizedDescription
+                wsSpacedErr = error.localizedDescription
             }
-        } else {
-            wsErr = "未连接"
-        }
 
-        var rpcMs: Int? = nil
-        var rpcErr: String? = nil
-        if ws.isConnected {
             do {
-                rpcMs = try await ws.measureRPCPing(timeoutSeconds: 4.0)
-                telemetry.lastRpcPingMs = rpcMs
+                wsBurst = try await ws.measureWSPing(samples: 5, spacingMs: 0, timeoutSeconds: 3.0)
             } catch {
-                rpcErr = error.localizedDescription
+                wsBurstErr = error.localizedDescription
+            }
+
+            do {
+                rpcSpaced = try await ws.measureRPCPing(samples: 5, spacingMs: 120, timeoutSeconds: 4.0)
+                if let last = rpcSpaced.last { telemetry.lastRpcPingMs = last }
+            } catch {
+                rpcSpacedErr = error.localizedDescription
             }
         } else {
-            rpcErr = "未连接"
+            wsSpacedErr = "未连接"
+            wsBurstErr = "未连接"
+            rpcSpacedErr = "未连接"
         }
 
-        var httpMs: Int? = nil
-        var httpErr: String? = nil
-        do {
-            let (_, ms) = try await http.checkHealth(timeout: 4.0)
-            httpMs = ms
-        } catch {
-            httpErr = error.localizedDescription
+        var tcpDirect: [Int] = []
+        var tcpDirectErr: String? = nil
+        if let url = activeServer?.normalizedBaseURL, let host = url.host, !host.isEmpty {
+            let port = UInt16(url.port ?? (url.scheme?.lowercased() == "https" ? 443 : 80))
+            do {
+                tcpDirect = try await HermesWebSocketClient.measureDirectTCP(host: host, port: port, samples: 5, spacingMs: 120, timeoutSeconds: 3.0)
+            } catch {
+                tcpDirectErr = error.localizedDescription
+            }
+        } else {
+            tcpDirectErr = "地址无效"
         }
 
         let res = LiveDiagnosticResult(
             measuredAt: Date(),
-            wsPingSamples: wsSamples,
-            wsError: wsErr,
-            rpcPingMs: rpcMs,
-            rpcError: rpcErr,
-            httpHealthMs: httpMs,
-            httpError: httpErr
+            wsSpacedSamples: wsSpaced,
+            wsSpacedError: wsSpacedErr,
+            wsBurstSamples: wsBurst,
+            wsBurstError: wsBurstErr,
+            rpcSpacedSamples: rpcSpaced,
+            rpcSpacedError: rpcSpacedErr,
+            tcpDirectSamples: tcpDirect,
+            tcpDirectError: tcpDirectErr
         )
         telemetry.lastDiagnostic = res
-        AppLogger.shared.net("Diag", "done ws=\(wsSamples) rpc=\(rpcMs.map(String.init) ?? (rpcErr ?? "-")) http=\(httpMs.map(String.init) ?? (httpErr ?? "-"))")
+        AppLogger.shared.net("Diag", "done ws120=\(wsSpaced) ws0=\(wsBurst) rpc120=\(rpcSpaced) tcp120=\(tcpDirect)")
+        if let e = wsSpacedErr ?? wsBurstErr ?? rpcSpacedErr ?? tcpDirectErr {
+            AppLogger.shared.warn("Diag", "probe error: \(e)")
+        }
         return res
     }
 
@@ -778,18 +955,55 @@ final class AppStore: ObservableObject {
         workspaces = combined
     }
 
-    func refreshSessions() async {
+    func scheduleRefreshSessions(delayMs: UInt64 = 800, includeArchived: Bool = false) {
         guard !isDemoMode else { return }
+        if includeArchived { pendingIncludeArchived = true }
+        sessionsRefreshDebounceTask?.cancel()
+        sessionsRefreshDebounceTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
+            guard !Task.isCancelled, let self = self else { return }
+            self.sessionsRefreshDebounceTask = nil
+            let wantArchived = self.pendingIncludeArchived || includeArchived
+            self.pendingIncludeArchived = false
+            await self.refreshSessions(includeArchived: wantArchived)
+        }
+    }
+
+    func refreshSessions(includeArchived: Bool = false) async {
+        guard !isDemoMode else { return }
+        if isLoadingSessions {
+            pendingSessionsRefresh = true
+            pendingIncludeArchived = pendingIncludeArchived || includeArchived
+            return
+        }
         isLoadingSessions = true
-        defer { isLoadingSessions = false }
+        defer {
+            isLoadingSessions = false
+            if pendingSessionsRefresh {
+                pendingSessionsRefresh = false
+                let nextArchived = pendingIncludeArchived
+                pendingIncludeArchived = false
+                Task { [weak self] in
+                    await self?.refreshSessions(includeArchived: nextArchived)
+                }
+            }
+        }
         do {
-            async let active = http.fetchSessions(archived: "exclude", limit: 100)
-            async let archived = http.fetchSessions(archived: "only", limit: 50)
-            sessions = try await active
-            archivedSessions = (try? await archived) ?? []
+            if includeArchived {
+                async let active = http.fetchSessions(archived: "exclude", limit: 100)
+                async let archived = http.fetchSessions(archived: "only", limit: 50)
+                sessions = try await active
+                archivedSessions = (try? await archived) ?? []
+                hasLoadedArchivedOnce = true
+            } else {
+                sessions = try await http.fetchSessions(archived: "exclude", limit: 100)
+            }
             mergeWorkspaces(fetched: workspaces)
             if expandedWorkspaces.isEmpty, let first = groupedWorkspaces.first {
                 expandedWorkspaces.insert(first.name)
+            }
+            if ws.isConnected {
+                Task { await refreshActiveSessionStatuses() }
             }
         } catch {
             showToast("加载会话失败: \(error.localizedDescription)")
@@ -849,6 +1063,7 @@ final class AppStore: ObservableObject {
             isDrawerOpen = false
         }
         selectedSessionId = id
+        markSessionRead(id)
         if !isSameSession {
             activeRuntimeSessionId = nil
             activeSessionRevision = 0
@@ -857,7 +1072,7 @@ final class AppStore: ObservableObject {
             pendingClarifies = []
             statusLine = nil
             lastStreamMessageId = nil
-            isStreaming = false
+            isStreaming = runningSessionIds.contains(id)
             usage = SessionUsage()
         }
 
@@ -905,10 +1120,15 @@ final class AppStore: ObservableObject {
         let start = DispatchTime.now().uptimeNanoseconds
         do {
             let loaded = try await http.fetchSessionMessages(sessionId: id)
-            guard sessionOpenToken == myToken, selectedSessionId == id else { return }
+            guard sessionOpenToken == myToken, selectedSessionId == id, lastStreamMessageId == nil else { return }
             let elapsed = max(1, Int((Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000.0).rounded()))
             cacheMessages(loaded, for: id)
-            let changed = (loaded.count != messages.count) || (loaded.last?.id != messages.last?.id) || (loaded.last?.text != messages.last?.text)
+            let changed = (loaded.count != messages.count)
+                || (loaded.last?.id != messages.last?.id)
+                || (loaded.last?.text != messages.last?.text)
+                || (loaded.last?.reasoning != messages.last?.reasoning)
+                || (loaded.last?.toolCalls.count != messages.last?.toolCalls.count)
+                || (loaded.last?.durationSeconds != messages.last?.durationSeconds)
             if cached == nil || changed {
                 messages = loaded
                 updateTurnCount()
@@ -929,42 +1149,62 @@ final class AppStore: ObservableObject {
     @discardableResult
     private func attachRuntimeSession(storedId: String, showError: Bool) async -> String? {
         guard ws.isConnected else { return nil }
-        do {
-            var params: [String: Any] = [
-                "session_id": storedId,
-                "omit_messages": true
-            ]
-            if let profile = activeServer?.profileName, !profile.isEmpty {
-                params["profile"] = profile
+        if let existingTask = inFlightAttachTasks[storedId] {
+            let result = await existingTask.value
+            if result == nil && showError {
+                showToast("恢复会话失败，请稍后重试")
             }
-            let res = try await ws.request(method: "session.resume", params: params, timeoutSeconds: 30)
-            guard selectedSessionId == storedId || selectedSessionId == nil else { return nil }
-            let runtimeId = (res["session_id"] as? String) ?? storedId
-            activeRuntimeSessionId = runtimeId
-            if let rev = res["revision"] as? Int {
-                activeSessionRevision = rev
-            }
-            if let gen = res["execution_generation"] as? Int {
-                activeExecutionGeneration = gen
-            }
-            if let running = res["running"] as? Bool {
-                isStreaming = running
-            }
-            if let info = res["info"] as? [String: Any] {
-                applySessionLiveInfo(info)
-            }
-            if let prompts = res["prompts"] as? [[String: Any]] {
-                for p in prompts { ingestCanonicalPendingPrompt(p, sessionId: runtimeId) }
-            }
-            return runtimeId
-        } catch {
-            activeRuntimeSessionId = nil
-            AppLogger.shared.error("Session", "attach/resume failed sid=\(storedId.prefix(16)): \(error.localizedDescription)")
-            if showError {
-                showToast("恢复会话失败: \(error.localizedDescription)")
-            }
-            return nil
+            return result
         }
+        let task = Task<String?, Never> { [weak self] in
+            guard let self = self else { return nil }
+            defer { self.inFlightAttachTasks.removeValue(forKey: storedId) }
+            do {
+                var params: [String: Any] = [
+                    "session_id": storedId,
+                    "omit_messages": true
+                ]
+                if let profile = self.activeServer?.profileName, !profile.isEmpty {
+                    params["profile"] = profile
+                }
+                let res = try await self.ws.request(method: "session.resume", params: params, timeoutSeconds: 30)
+                guard !Task.isCancelled, self.selectedSessionId == storedId || self.selectedSessionId == nil else { return nil }
+                let runtimeId = (res["session_id"] as? String) ?? storedId
+                self.activeRuntimeSessionId = runtimeId
+                if let rev = res["revision"] as? Int {
+                    self.activeSessionRevision = rev
+                }
+                if let gen = res["execution_generation"] as? Int {
+                    self.activeExecutionGeneration = gen
+                }
+                if let running = res["running"] as? Bool {
+                    self.isStreaming = running
+                    if running {
+                        self.runningSessionIds.insert(storedId)
+                        self.runningSessionIds.insert(runtimeId)
+                    } else {
+                        self.runningSessionIds.remove(storedId)
+                        self.runningSessionIds.remove(runtimeId)
+                    }
+                }
+                if let info = res["info"] as? [String: Any] {
+                    self.applySessionLiveInfo(info)
+                }
+                if let prompts = res["prompts"] as? [[String: Any]] {
+                    for p in prompts { self.ingestCanonicalPendingPrompt(p, sessionId: runtimeId) }
+                }
+                return runtimeId
+            } catch {
+                self.activeRuntimeSessionId = nil
+                AppLogger.shared.error("Session", "attach/resume failed sid=\(storedId.prefix(16)): \(error.localizedDescription)")
+                if showError {
+                    self.showToast("恢复会话失败: \(error.localizedDescription)")
+                }
+                return nil
+            }
+        }
+        inFlightAttachTasks[storedId] = task
+        return await task.value
     }
 
     func renameSession(_ session: SessionSummary, to newTitle: String) async {
@@ -1021,7 +1261,7 @@ final class AppStore: ObservableObject {
                 "session_id": session.id,
                 "archived": archived
             ])
-            await refreshSessions()
+            await refreshSessions(includeArchived: true)
             showToast(archived ? "已归档" : "已取消归档")
         } catch {
             showToast("操作失败: \(error.localizedDescription)")
@@ -1067,29 +1307,52 @@ final class AppStore: ObservableObject {
             return
         }
 
+        // Invalidate any in-flight history fetch so it cannot overwrite the newly appended optimistic message
+        sessionOpenToken &+= 1
+        isLoadingMessages = false
+
+        let localImages = readyImages.map { ChatImageItem(imageData: $0.image.jpegData(compressionQuality: 0.7)) }
+        let userMsg = ChatMessage(
+            role: .user,
+            text: outgoingText,
+            images: localImages
+        )
+        let wasAlreadyStreaming = isStreaming
+        var addedAssistantId: String? = nil
+        var batch: [ChatMessage] = [userMsg]
+        if !wasAlreadyStreaming {
+            let assistantMsg = ChatMessage(role: .assistant, text: "", isStreaming: true)
+            lastStreamMessageId = assistantMsg.id
+            addedAssistantId = assistantMsg.id
+            batch.append(assistantMsg)
+            isStreaming = true
+            statusLine = activeRuntimeSessionId == nil ? "正在连接会话..." : "正在思考..."
+        }
+        messages.append(contentsOf: batch)
+        updateTurnCount()
+        requestScrollToBottom()
+
         guard let runtimeId = await ensureLiveSession() else {
+            messages.removeAll { $0.id == userMsg.id || (addedAssistantId != nil && $0.id == addedAssistantId) }
+            if !wasAlreadyStreaming {
+                isStreaming = false
+                statusLine = nil
+                lastStreamMessageId = nil
+            }
+            updateTurnCount()
             composerText = outgoingText
             stagedImages = readyImages
             return
         }
 
-        let localImages = readyImages.map { ChatImageItem(imageData: $0.image.jpegData(compressionQuality: 0.7)) }
-        messages.append(ChatMessage(
-            role: .user,
-            text: outgoingText,
-            images: localImages
-        ))
-        updateTurnCount()
-        requestScrollToBottom()
-
-        if !isStreaming {
-            let assistantMsg = ChatMessage(role: .assistant, text: "", isStreaming: true)
-            lastStreamMessageId = assistantMsg.id
-            messages.append(assistantMsg)
-            isStreaming = true
+        let nowDate = Date()
+        if !wasAlreadyStreaming {
+            activeTurnStartedAt = nowDate
             statusLine = "正在思考..."
         }
+        runningSessionIds.insert(runtimeId)
         if let sid = selectedSessionId {
+            runningSessionIds.insert(sid)
             cacheMessages(messages, for: sid)
         }
 
@@ -1119,10 +1382,13 @@ final class AppStore: ObservableObject {
             if let status = res["status"] as? String, status == "queued" {
                 showToast("已加入队列，当前步骤结束后自动执行")
             }
-            Task { await refreshSessions() }
+            scheduleRefreshSessions()
         } catch {
             isStreaming = false
             statusLine = nil
+            activeTurnStartedAt = nil
+            runningSessionIds.remove(runtimeId)
+            if let sid = selectedSessionId { runningSessionIds.remove(sid) }
             appendErrorToCurrentAssistant(error.localizedDescription)
             if let sid = selectedSessionId {
                 cacheMessages(messages, for: sid)
@@ -1165,7 +1431,8 @@ final class AppStore: ObservableObject {
                 ?? (res["notice"] as? String)
                 ?? "指令已执行"
             messages.append(ChatMessage(role: .assistant, text: output))
-            Task { await refreshSessions() }
+            requestScrollToBottom()
+            scheduleRefreshSessions()
         } catch {
             messages.append(ChatMessage(role: .assistant, text: "", errorMessage: error.localizedDescription))
         }
@@ -1625,7 +1892,7 @@ final class AppStore: ObservableObject {
         }
 
         if type == "sessions.changed" {
-            Task { await refreshSessions() }
+            scheduleRefreshSessions()
             return
         }
         if type == "gateway.ready" {
@@ -1637,13 +1904,33 @@ final class AppStore: ObservableObject {
                     "server_requests": true,
                     "client": [
                         "name": "hermesgo",
-                        "version": "0.1.2",
+                        "version": "0.1.3",
                         "kind": "mobile"
                     ]
                 ], timeoutSeconds: 8)
                 _ = try? await ws.request(method: "runtime.describe", params: [:], timeoutSeconds: 8)
             }
             return
+        }
+
+        // Track running / unread badges across ALL sessions before filtering to the active view
+        if let sid = sessionId, !sid.isEmpty {
+            let isCurrent = (sid == activeRuntimeSessionId || sid == selectedSessionId)
+            if type == "message.start" {
+                runningSessionIds.insert(sid)
+                if isCurrent, let sel = selectedSessionId { runningSessionIds.insert(sel) }
+                turnStartTimes[sid] = Date()
+            } else if type == "message.complete" || type == "error" {
+                runningSessionIds.remove(sid)
+                if isCurrent, let sel = selectedSessionId { runningSessionIds.remove(sel) }
+                if !isCurrent {
+                    turnStartTimes.removeValue(forKey: sid)
+                    if type == "message.complete" {
+                        unreadSessionIds.insert(sid)
+                        locallyReadSessionAt.removeValue(forKey: sid)
+                    }
+                }
+            }
         }
 
         guard isEventForCurrentSession(sessionId) else { return }
@@ -1743,6 +2030,8 @@ final class AppStore: ObservableObject {
         case "message.complete":
             isStreaming = false
             statusLine = nil
+            if let sel = selectedSessionId { runningSessionIds.remove(sel) }
+            if let rt = activeRuntimeSessionId { runningSessionIds.remove(rt) }
             let idx = ensureStreamingAssistantMessage()
             messages[idx].isStreaming = false
             let reused = (payload["response_reused"] as? Bool) ?? false
@@ -1757,21 +2046,30 @@ final class AppStore: ObservableObject {
             if let err = payload["error"] as? String, !err.isEmpty {
                 messages[idx].errorMessage = err
             }
-            if let usageDict = payload["usage"] as? [String: Any] {
+            let usageDict = payload["usage"] as? [String: Any]
+            if let usageDict = usageDict {
                 applyUsage(usageDict)
                 if let total = usage.totalTokens, total > 0 {
                     messages[idx].tokenCount = total
                 }
+            }
+            let startedAt = sessionId.flatMap { turnStartTimes.removeValue(forKey: $0) } ?? activeTurnStartedAt
+            activeTurnStartedAt = nil
+            if let explicit = (payload["duration_s"] as? Double) ?? (usageDict?["duration_s"] as? Double), explicit >= 0 {
+                messages[idx].durationSeconds = explicit
+            } else if let s = startedAt {
+                messages[idx].durationSeconds = max(0, Date().timeIntervalSince(s))
             }
             for i in messages[idx].toolCalls.indices where messages[idx].toolCalls[i].status == .running {
                 messages[idx].toolCalls[i].status = .completed
             }
             lastStreamMessageId = nil
             updateTurnCount()
+            requestScrollToBottom()
             if let sid = selectedSessionId {
                 cacheMessages(messages, for: sid)
             }
-            Task { await refreshSessions() }
+            scheduleRefreshSessions()
 
         case "session.usage":
             if let usageDict = payload["usage"] as? [String: Any] {
@@ -1807,6 +2105,10 @@ final class AppStore: ObservableObject {
         case "error":
             isStreaming = false
             statusLine = nil
+            activeTurnStartedAt = nil
+            if let sid = sessionId { turnStartTimes.removeValue(forKey: sid) }
+            if let sel = selectedSessionId { runningSessionIds.remove(sel) }
+            if let rt = activeRuntimeSessionId { runningSessionIds.remove(rt) }
             let msg = (payload["message"] as? String) ?? (payload["error"] as? String) ?? "发生未知错误"
             appendErrorToCurrentAssistant(msg)
 
@@ -1963,7 +2265,16 @@ final class AppStore: ObservableObject {
         if let m = info["model"] as? String, !m.isEmpty { currentModel = m }
         if let p = info["provider"] as? String, !p.isEmpty { currentProvider = p }
         if let cwd = info["cwd"] as? String, !cwd.isEmpty { selectedWorkspaceCwd = cwd }
-        if let running = info["running"] as? Bool { isStreaming = running }
+        if let running = info["running"] as? Bool {
+            isStreaming = running
+            if running {
+                if let sel = selectedSessionId { runningSessionIds.insert(sel) }
+                if let rt = activeRuntimeSessionId { runningSessionIds.insert(rt) }
+            } else {
+                if let sel = selectedSessionId { runningSessionIds.remove(sel) }
+                if let rt = activeRuntimeSessionId { runningSessionIds.remove(rt) }
+            }
+        }
         if let rev = info["revision"] as? Int { activeSessionRevision = rev }
         if let gen = info["execution_generation"] as? Int { activeExecutionGeneration = gen }
         if let modeStr = info["approval_mode"] as? String, let mode = ApprovalModeOption(rawValue: modeStr.lowercased()) {
@@ -1998,17 +2309,20 @@ final class AppStore: ObservableObject {
         serverCommit = "bfc3c81"
         telemetry.latencyMs = 3
         telemetry.channel = .wifi
+        telemetry.isVPNActive = true
         telemetry.reconnectCount = 0
-        telemetry.lastRpcPingMs = 9
+        telemetry.lastRpcPingMs = 4
         telemetry.recentSamples = [2, 3, 3, 4, 2, 3, 5, 3, 2, 3]
         telemetry.lastDiagnostic = LiveDiagnosticResult(
             measuredAt: Date(),
-            wsPingSamples: [2, 3, 3, 4, 2],
-            wsError: nil,
-            rpcPingMs: 9,
-            rpcError: nil,
-            httpHealthMs: 6,
-            httpError: nil
+            wsSpacedSamples: [3, 4, 29, 3, 4],
+            wsSpacedError: nil,
+            wsBurstSamples: [3, 3, 3, 4, 3],
+            wsBurstError: nil,
+            rpcSpacedSamples: [4, 5, 4, 4, 4],
+            rpcSpacedError: nil,
+            tcpDirectSamples: [2, 2, 3, 2, 2],
+            tcpDirectError: nil
         )
         AppLogger.shared.seedDemoLines()
         NetworkMetricsStore.shared.seedDemoSamples()
@@ -2076,8 +2390,8 @@ final class AppStore: ObservableObject {
         // 7 sessions in ops to test 5-item cap + expand button
         sessions = [
             SessionSummary(id: "demo-1", title: "让路由器的 wg 放行 UDP", preview: "已完成核查", model: "gpt-6.2-sol", startedAt: now - 3600, lastActive: now - 120, messageCount: 6, toolCallCount: 11, inputTokens: 120000, outputTokens: 25000, isActive: false, cwd: "/srv/workspace/ops", pinned: true, unread: false, archived: false),
-            SessionSummary(id: "demo-2", title: "巡检 | 每日 NAS 内存与磁盘水位", preview: "全部正常", model: "DeepSeek-V4.1-Flash", startedAt: now - 7200, lastActive: now - 7200, messageCount: 4, toolCallCount: 2, isActive: true, cwd: "/srv/workspace/ops", unread: true),
-            SessionSummary(id: "demo-3", title: "配置 Nginx 反代与 WireGuard 路由", preview: "已更新", startedAt: now - 18000, lastActive: now - 18000, messageCount: 8, cwd: "/srv/workspace/ops"),
+            SessionSummary(id: "demo-2", title: "巡检 | 每日 NAS 内存与磁盘水位", preview: "正在检查...", model: "DeepSeek-V4.1-Flash", startedAt: now - 7200, lastActive: now - 60, messageCount: 4, toolCallCount: 2, isActive: true, cwd: "/srv/workspace/ops", unread: false, running: true),
+            SessionSummary(id: "demo-3", title: "配置 Nginx 反代与 WireGuard 路由", preview: "已更新", startedAt: now - 18000, lastActive: now - 18000, messageCount: 8, cwd: "/srv/workspace/ops", unread: true),
             SessionSummary(id: "demo-4", title: "检查 Docker 备份脚本执行结果", preview: "正常", startedAt: now - 36000, lastActive: now - 36000, messageCount: 2, cwd: "/srv/workspace/ops"),
             SessionSummary(id: "demo-5", title: "优化 SSD 缓存与定时清理任务", preview: "完成", startedAt: now - 54000, lastActive: now - 54000, messageCount: 5, cwd: "/srv/workspace/ops"),
             SessionSummary(id: "demo-6", title: "第六条会话（默认折叠）", preview: "折叠测试", startedAt: now - 86400, lastActive: now - 86400, messageCount: 3, cwd: "/srv/workspace/ops"),
@@ -2086,6 +2400,8 @@ final class AppStore: ObservableObject {
         ]
         expandedWorkspaces = ["ops"]
         pinnedSessionIds = ["demo-1"]
+        runningSessionIds = ["demo-2"]
+        unreadSessionIds = ["demo-3"]
 
         cronJobs = [
             CronJobItem(
@@ -2212,8 +2528,9 @@ final class AppStore: ObservableObject {
                 """,
                 reasoning: "先检查路由器防火墙配置与 WireGuard 接口状态，确认 UDP 入站规则是否生效，再汇总结果。",
                 toolCalls: tools,
-                timestamp: baseDate.addingTimeInterval(24),
-                tokenCount: 145_000
+                timestamp: baseDate.addingTimeInterval(84),
+                tokenCount: 145_000,
+                durationSeconds: 84
             )
         ]
     }

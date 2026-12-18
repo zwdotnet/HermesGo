@@ -11,6 +11,7 @@ struct ChatScreenView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var inputHeight: CGFloat = 36
+    @State private var visibleLimit: Int = 50
     @State private var isAutoScrollEnabled: Bool = true
     @State private var isUserDraggingList: Bool = false
     @State private var isProgrammaticScrolling: Bool = false
@@ -50,6 +51,7 @@ struct ChatScreenView: View {
                     HStack {
                         Spacer()
                         Button {
+                            Haptic.light()
                             isAutoScrollEnabled = true
                             NotificationCenter.default.post(name: .hermesScrollToBottom, object: nil)
                         } label: {
@@ -107,6 +109,7 @@ struct ChatScreenView: View {
     private var topNavigationBar: some View {
         HStack(spacing: 12) {
             Button {
+                Haptic.light()
                 hideKeyboard()
                 store.activeOverlay = .none
                 withAnimation(.interactiveSpring(response: 0.30, dampingFraction: 0.86)) {
@@ -128,9 +131,9 @@ struct ChatScreenView: View {
                 Spacer(minLength: 4)
                 HStack(spacing: 6) {
                     if store.isStreaming {
-                        Circle()
-                            .fill(theme.onlineGreen)
-                            .frame(width: 7, height: 7)
+                        ProgressView()
+                            .scaleEffect(0.58)
+                            .frame(width: 13, height: 13)
                     }
                     Text(store.selectedSession?.displayTitle ?? "新对话")
                         .font(.system(size: 15.5, weight: .medium))
@@ -233,6 +236,7 @@ struct ChatScreenView: View {
             // Quick host + interactive workspace picker right above composer
             HStack(spacing: 16) {
                 Button {
+                    Haptic.light()
                     store.isSettingsPresented = true
                 } label: {
                     HStack(spacing: 5) {
@@ -297,9 +301,14 @@ struct ChatScreenView: View {
     // MARK: - Message List
 
     private var messageListView: some View {
-        ScrollViewReader { proxy in
+        let totalCount = store.messages.count
+        let hiddenCount = max(0, totalCount - visibleLimit)
+        let displayedMessages = hiddenCount > 0 ? Array(store.messages.suffix(visibleLimit)) : store.messages
+
+        return ScrollViewReader { proxy in
             ScrollView(.vertical, showsIndicators: false) {
-                LazyVStack(alignment: .leading, spacing: 22) {
+                // Use eager VStack over a windowed tail instead of LazyVStack to avoid iOS 15 visibility culling blank screens
+                VStack(alignment: .leading, spacing: 22) {
                     if store.isLoadingMessages && store.messages.isEmpty {
                         VStack(spacing: 10) {
                             ProgressView()
@@ -309,21 +318,54 @@ struct ChatScreenView: View {
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.top, 96)
+                    } else if !store.isLoadingMessages && store.messages.isEmpty {
+                        VStack(spacing: 8) {
+                            Image(systemName: "bubble.left.and.bubble.right")
+                                .font(.system(size: 24))
+                                .foregroundColor(theme.textTertiary.opacity(0.75))
+                            Text("暂无消息，在下方输入开始对话")
+                                .font(.system(size: 13.5))
+                                .foregroundColor(theme.textTertiary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 110)
                     }
 
-                    ForEach(store.messages) { message in
+                    if hiddenCount > 0 {
+                        HStack {
+                            Spacer()
+                            Button {
+                                Haptic.light()
+                                visibleLimit += 40
+                            } label: {
+                                Text("显示更早的 \(hiddenCount) 条消息")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundColor(theme.accent)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 6)
+                                    .background(Capsule().fill(theme.accentSoft))
+                            }
+                            .buttonStyle(.plain)
+                            Spacer()
+                        }
+                        .padding(.bottom, 4)
+                    }
+
+                    ForEach(displayedMessages) { message in
                         messageRow(message)
                             .id(message.id)
                     }
 
                     ForEach(store.pendingApprovals) { req in
                         ApprovalCardView(request: req, theme: theme) { choice in
+                            Haptic.light()
                             Task { await store.respondApproval(req, choice: choice) }
                         }
                     }
 
                     ForEach(store.pendingClarifies) { req in
                         ClarifyCardView(request: req, theme: theme) { answers in
+                            Haptic.light()
                             Task { await store.respondClarify(req, answers: answers) }
                         }
                     }
@@ -339,7 +381,7 @@ struct ChatScreenView: View {
                     }
 
                     Color.clear
-                        .frame(height: 12)
+                        .frame(height: 1)
                         .id("BOTTOM_ANCHOR")
                         .onAppear { isAutoScrollEnabled = true }
                         .onDisappear {
@@ -348,6 +390,7 @@ struct ChatScreenView: View {
                             }
                         }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 18)
                 .padding(.top, 12)
                 .padding(.bottom, 20)
@@ -366,21 +409,19 @@ struct ChatScreenView: View {
             )
             .onTapGesture { hideKeyboard() }
             .onAppear {
-                if !store.messages.isEmpty {
-                    performScrollToBottom(proxy: proxy, animated: false, settlePasses: true)
-                }
-            }
-            .onChange(of: store.selectedSessionId) { _ in
+                visibleLimit = 50
                 isAutoScrollEnabled = true
                 if !store.messages.isEmpty {
                     performScrollToBottom(proxy: proxy, animated: false, settlePasses: true)
                 }
             }
             .onChange(of: store.scrollToBottomToken) { _ in
-                performScrollToBottom(proxy: proxy, animated: false, settlePasses: true)
+                if !store.messages.isEmpty {
+                    performScrollToBottom(proxy: proxy, animated: false, settlePasses: true)
+                }
             }
             .onChange(of: store.messages.count) { _ in
-                if isAutoScrollEnabled && !isUserDraggingList {
+                if isAutoScrollEnabled && !isUserDraggingList && !store.messages.isEmpty {
                     performScrollToBottom(proxy: proxy, animated: false, settlePasses: true)
                 }
             }
@@ -396,26 +437,25 @@ struct ChatScreenView: View {
                 scrollSettleTask?.cancel()
             }
         }
+        // Recreate ScrollViewReader + UIScrollView per session so stale contentOffset never blanks shorter chats on iOS 15
+        .id(store.selectedSessionId ?? "new_session")
     }
 
-    /// Multi-pass scroll handles iOS 15 LazyVStack height estimation drift when switching into long chats.
     private func performScrollToBottom(proxy: ScrollViewProxy, animated: Bool, settlePasses: Bool) {
+        guard !store.messages.isEmpty else { return }
         scrollSettleTask?.cancel()
         isAutoScrollEnabled = true
         isProgrammaticScrolling = true
-        let lastId = store.messages.last?.id
 
-        let jump = {
-            if let lastId = lastId {
-                proxy.scrollTo(lastId, anchor: .bottom)
+        DispatchQueue.main.async {
+            guard !isUserDraggingList, !store.messages.isEmpty else { return }
+            if animated {
+                withAnimation(.easeOut(duration: 0.22)) {
+                    proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
+                }
+            } else {
+                proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
             }
-            proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
-        }
-
-        if animated {
-            withAnimation(.easeOut(duration: 0.22)) { jump() }
-        } else {
-            jump()
         }
 
         guard settlePasses else {
@@ -426,16 +466,13 @@ struct ChatScreenView: View {
         }
 
         scrollSettleTask = Task { @MainActor in
-            let delaysMs: [UInt64] = [60, 180, 380]
+            let delaysMs: [UInt64] = [80, 260]
             for delay in delaysMs {
                 try? await Task.sleep(nanoseconds: delay * 1_000_000)
-                if Task.isCancelled || isUserDraggingList { return }
-                if let currentLast = store.messages.last?.id {
-                    proxy.scrollTo(currentLast, anchor: .bottom)
-                }
+                if Task.isCancelled || isUserDraggingList || store.messages.isEmpty { return }
                 proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
             }
-            try? await Task.sleep(nanoseconds: 120_000_000)
+            try? await Task.sleep(nanoseconds: 100_000_000)
             if !Task.isCancelled {
                 isProgrammaticScrolling = false
             }
@@ -477,6 +514,7 @@ struct ChatScreenView: View {
                         reasoning: message.reasoning,
                         toolCalls: message.toolCalls,
                         isStreaming: message.isStreaming,
+                        durationSeconds: message.durationSeconds,
                         theme: theme
                     )
                 }
@@ -516,6 +554,7 @@ struct ChatScreenView: View {
                     HStack(spacing: 16) {
                         Spacer()
                         Button {
+                            Haptic.light()
                             UIPasteboard.general.string = message.text
                             copiedMessageId = message.id
                             store.showToast("已复制回复")
@@ -530,6 +569,7 @@ struct ChatScreenView: View {
                         .buttonStyle(.plain)
 
                         Button {
+                            Haptic.light()
                             sharePayload = SharePayload(text: message.text)
                         } label: {
                             Image(systemName: "square.and.arrow.up")
@@ -562,6 +602,7 @@ struct ChatScreenView: View {
     private func messageImageThumbnail(_ item: ChatImageItem) -> some View {
         if let uiImg = item.uiImage {
             Button {
+                Haptic.light()
                 previewImage = PreviewImagePayload(image: uiImg)
             } label: {
                 Image(uiImage: uiImg)
@@ -603,6 +644,7 @@ struct ChatScreenView: View {
                             ForEach(store.stagedImages) { item in
                                 ZStack(alignment: .topTrailing) {
                                     Button {
+                                        Haptic.light()
                                         previewImage = PreviewImagePayload(image: item.image)
                                     } label: {
                                         Image(uiImage: item.image)
@@ -631,6 +673,7 @@ struct ChatScreenView: View {
                                     .buttonStyle(.plain)
 
                                     Button {
+                                        Haptic.light()
                                         store.removeStagedImage(item)
                                     } label: {
                                         Image(systemName: "xmark")
@@ -669,6 +712,7 @@ struct ChatScreenView: View {
                 HStack(spacing: 12) {
                     // Plus / Close button
                     Button {
+                        Haptic.light()
                         hideKeyboard()
                         withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
                             store.activeOverlay = (store.activeOverlay == .actions) ? .none : .actions
@@ -685,6 +729,7 @@ struct ChatScreenView: View {
 
                     // Shield approval mode button
                     Button {
+                        Haptic.light()
                         hideKeyboard()
                         withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
                             store.activeOverlay = (store.activeOverlay == .permissions) ? .none : .permissions
@@ -702,6 +747,7 @@ struct ChatScreenView: View {
 
                     // Model + colored reasoning effort trigger -> opens Stage 1 ModelSettingsPopover
                     Button {
+                        Haptic.light()
                         hideKeyboard()
                         withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
                             store.activeOverlay = isModelOverlayOpen ? .none : .modelSettings
@@ -733,6 +779,7 @@ struct ChatScreenView: View {
                     let hasText = !store.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     let canSend = (hasText || store.hasReadyStagedImages) && !store.isUploadingAnyImage
                     Button {
+                        Haptic.light()
                         if store.isStreaming && !canSend {
                             Task { await store.stopStreaming() }
                         } else {

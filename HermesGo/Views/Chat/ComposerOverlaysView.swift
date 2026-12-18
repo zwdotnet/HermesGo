@@ -53,7 +53,10 @@ struct ModelSettingsPopover: View {
 
         VStack(alignment: .leading, spacing: 10) {
             // Model selector row -> taps into Stage 2 full ModelPickerPopover
-            Button(action: onOpenModelPicker) {
+            Button {
+                Haptic.light()
+                onOpenModelPicker()
+            } label: {
                 HStack(spacing: 10) {
                     Text("模型")
                         .font(.system(size: 15.5, weight: .medium))
@@ -293,7 +296,10 @@ struct ModelPickerPopover: View {
         VStack(spacing: 0) {
             // Header: back arrow + search field + eye visibility toggle + refresh
             HStack(spacing: 10) {
-                Button(action: onBack) {
+                Button {
+                    Haptic.light()
+                    onBack()
+                } label: {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundColor(theme.textSecondary)
@@ -308,6 +314,7 @@ struct ModelPickerPopover: View {
                     .disableAutocorrection(true)
 
                 Button {
+                    Haptic.selection()
                     withAnimation(.easeInOut(duration: 0.16)) {
                         store.showAllModels.toggle()
                     }
@@ -325,6 +332,7 @@ struct ModelPickerPopover: View {
                     ProgressView().scaleEffect(0.68).frame(width: 24, height: 24)
                 } else {
                     Button {
+                        Haptic.light()
                         Task { await store.refreshModels(refresh: true) }
                     } label: {
                         Image(systemName: "arrow.clockwise")
@@ -368,6 +376,7 @@ struct ModelPickerPopover: View {
                                 ForEach(item.models, id: \.self) { model in
                                     let isSelected = store.isModelSelected(provider: item.provider.slug, model: model)
                                     Button {
+                                        Haptic.selection()
                                         Task {
                                             await store.selectModel(provider: item.provider.slug, model: model)
                                         }
@@ -430,7 +439,10 @@ struct ActionsPopover: View {
             sectionHeader("添加")
 
             HStack(spacing: 12) {
-                Button(action: onCamera) {
+                Button {
+                    Haptic.light()
+                    onCamera()
+                } label: {
                     HStack(spacing: 12) {
                         Image(systemName: "camera")
                             .font(.system(size: 16))
@@ -451,7 +463,10 @@ struct ActionsPopover: View {
             .padding(.vertical, 10)
 
             HStack(spacing: 12) {
-                Button(action: onPhotoLibrary) {
+                Button {
+                    Haptic.light()
+                    onPhotoLibrary()
+                } label: {
                     HStack(spacing: 12) {
                         Image(systemName: "photo")
                             .font(.system(size: 16))
@@ -514,7 +529,10 @@ struct ActionsPopover: View {
 
     private var qualityToggle: some View {
         HStack(spacing: 0) {
-            Button { compressUpload = false } label: {
+            Button {
+                Haptic.selection()
+                compressUpload = false
+            } label: {
                 Text("原图")
                     .font(.system(size: 11.5, weight: !compressUpload ? .semibold : .regular))
                     .foregroundColor(!compressUpload ? theme.textPrimary : theme.textTertiary)
@@ -524,7 +542,10 @@ struct ActionsPopover: View {
             }
             .buttonStyle(.plain)
 
-            Button { compressUpload = true } label: {
+            Button {
+                Haptic.selection()
+                compressUpload = true
+            } label: {
                 Text("压缩")
                     .font(.system(size: 11.5, weight: compressUpload ? .semibold : .regular))
                     .foregroundColor(compressUpload ? theme.textPrimary : theme.textTertiary)
@@ -539,7 +560,10 @@ struct ActionsPopover: View {
     }
 
     private func commandRow(icon: String, title: String, cmd: String, subtitle: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        Button {
+            Haptic.light()
+            action()
+        } label: {
             HStack(spacing: 12) {
                 Image(systemName: icon)
                     .font(.system(size: 15.5))
@@ -577,6 +601,7 @@ struct PermissionPopover: View {
             ForEach(ApprovalModeOption.allCases) { option in
                 let isSelected = (option == selected)
                 Button {
+                    Haptic.selection()
                     onSelect(option)
                 } label: {
                     HStack(spacing: 11) {

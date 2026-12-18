@@ -15,43 +15,48 @@ final class HermesGoSnapshotTests: XCTestCase {
         add(attachment)
     }
 
-    func testCaptureV012Screens() throws {
+    func testCaptureV013Screens() throws {
         let app = XCUIApplication()
 
-        // 1. Dark Chat: DSH typography + bold CJK + full-width table + staged image
+        // 1. Dark Chat bottom: DSH typography + full-width table + staged image
         app.launchArguments = ["--uitest-demo", "--uitest-chat", "--uitest-staged-image"]
         app.launch()
         XCTAssertTrue(app.buttons["composer_model_button"].waitForExistence(timeout: 12))
         capture("01_chat_dark_typography")
 
-        // 2. Dark Reasoning Slider & Stage 2 Model Picker regression check
+        // 2. Scroll up to verify collapsed summary text ("已完成，共12步，用时1分24秒")
+        app.swipeDown()
+        capture("02_chat_dark_process_summary")
+
+        // 3. Dark Reasoning Slider & Stage 2 Model Picker regression check
         app.buttons["composer_model_button"].tap()
-        capture("06_reasoning_slider")
+        capture("08_reasoning_slider")
         if app.buttons["model_settings_open_picker"].waitForExistence(timeout: 5) {
             app.buttons["model_settings_open_picker"].tap()
-            capture("07_model_picker_dedup")
+            capture("09_model_picker_dedup")
         }
         app.terminate()
 
-        // 3. Light Chat: DSH light theme (pure white bg, grey bubble, typography) + 3-line wrapped composer
+        // 4. Light Chat: DSH light theme + 3-line wrapped composer
         app.launchArguments = ["--uitest-demo", "--uitest-light", "--uitest-chat", "--uitest-long-draft"]
         app.launch()
         XCTAssertTrue(app.buttons["nav_drawer_button"].waitForExistence(timeout: 12))
-        capture("02_chat_light_typography")
+        capture("03_chat_light_typography")
 
-        // 4. Open Sidebar -> tap ping badge -> Light Network Report (matching DSH screenshot 4)
+        // 5. Open Sidebar: verify spinner (running demo-2), green dot (unread demo-3), raw 3 ms badge, 5-item cap
         app.buttons["nav_drawer_button"].tap()
-        RunLoop.current.run(until: Date().addingTimeInterval(0.45))
+        capture("04_sidebar_status")
+
+        // 6. Tap ping badge -> Light Network Report (P50 / P95) -> scroll down (Wi-Fi · VPN, 蜂窝 VPN, 4 probes) -> logs
         if app.buttons["sidebar_ping_button"].waitForExistence(timeout: 5) {
             app.buttons["sidebar_ping_button"].tap()
-            capture("03_network_report_light")
+            capture("05_network_report_top")
 
-            // 5. Scroll down to reveal channels & live diagnostics card, then open Diagnostic Log viewer
             app.swipeUp()
-            capture("04_network_report_bottom")
+            capture("06_network_report_bottom")
             if app.buttons["network_open_logs_button"].waitForExistence(timeout: 5) {
                 app.buttons["network_open_logs_button"].tap()
-                capture("05_diagnostic_logs")
+                capture("07_diagnostic_logs")
             }
         }
         app.terminate()

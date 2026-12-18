@@ -1,4 +1,30 @@
 import SwiftUI
+import UIKit
+
+/// Shared subtle haptic feedback helper (light taps & crisp selection ticks).
+@MainActor
+enum Haptic {
+    private static let lightGen = UIImpactFeedbackGenerator(style: .light)
+    private static let softGen = UIImpactFeedbackGenerator(style: .soft)
+    private static let selectionGen = UISelectionFeedbackGenerator()
+    private static let notifyGen = UINotificationFeedbackGenerator()
+
+    static func light() {
+        lightGen.impactOccurred(intensity: 0.65)
+    }
+
+    static func soft() {
+        softGen.impactOccurred(intensity: 0.6)
+    }
+
+    static func selection() {
+        selectionGen.selectionChanged()
+    }
+
+    static func success() {
+        notifyGen.notificationOccurred(.success)
+    }
+}
 
 enum AppColorSchemePreference: String, CaseIterable, Identifiable, Codable {
     case dark

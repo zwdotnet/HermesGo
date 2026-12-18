@@ -186,7 +186,7 @@ final class AppLogger {
             isDemoMode = true
             let base = Date()
             let items: [(Double, AppLogLevel, String, String)] = [
-                (-180, .info, "App", "HermesGo v0.1.2 (3) started"),
+                (-180, .info, "App", "HermesGo v0.1.3 (4) started"),
                 (-179.8, .net, "HTTP", "GET /api/health -> 200 (4 ms)"),
                 (-179.6, .net, "HTTP", "POST /api/auth/ws-ticket -> 200 (3 ms)"),
                 (-179.5, .net, "WS", "connecting ws://server.local/api/ws"),
@@ -292,6 +292,7 @@ final class AppLogger {
 enum NetworkChannelKind: String, Codable, CaseIterable {
     case wifi
     case cellular
+    case cellularVPN = "cellular_vpn"
     case wired
     case other
 
@@ -299,6 +300,7 @@ enum NetworkChannelKind: String, Codable, CaseIterable {
         switch self {
         case .wifi: return "局域网 Wi-Fi"
         case .cellular: return "蜂窝流量"
+        case .cellularVPN: return "蜂窝 (VPN)"
         case .wired: return "有线网络"
         case .other: return "VPN / 其他"
         }
@@ -308,6 +310,7 @@ enum NetworkChannelKind: String, Codable, CaseIterable {
         switch self {
         case .wifi: return "Wi-Fi"
         case .cellular: return "蜂窝"
+        case .cellularVPN: return "蜂窝 VPN"
         case .wired: return "有线"
         case .other: return "VPN/其他"
         }
@@ -316,7 +319,7 @@ enum NetworkChannelKind: String, Codable, CaseIterable {
     var iconName: String {
         switch self {
         case .wifi: return "wifi"
-        case .cellular: return "antenna.radiowaves.left.and.right"
+        case .cellular, .cellularVPN: return "antenna.radiowaves.left.and.right"
         case .wired: return "cable.connector"
         case .other: return "network"
         }
@@ -325,28 +328,30 @@ enum NetworkChannelKind: String, Codable, CaseIterable {
 
 struct LiveDiagnosticResult: Equatable {
     let measuredAt: Date
-    let wsPingSamples: [Int]
-    let wsError: String?
-    let rpcPingMs: Int?
-    let rpcError: String?
-    let httpHealthMs: Int?
-    let httpError: String?
+    let wsSpacedSamples: [Int]
+    let wsSpacedError: String?
+    let wsBurstSamples: [Int]
+    let wsBurstError: String?
+    let rpcSpacedSamples: [Int]
+    let rpcSpacedError: String?
+    let tcpDirectSamples: [Int]
+    let tcpDirectError: String?
 
-    var wsAvgMs: Int? {
-        guard !wsPingSamples.isEmpty else { return nil }
-        return Int((Double(wsPingSamples.reduce(0, +)) / Double(wsPingSamples.count)).rounded())
+    static func summaryStats(for samples: [Int]) -> (avg: Int, min: Int, max: Int, jitter: Int)? {
+        guard !samples.isEmpty, let mn = samples.min(), let mx = samples.max() else { return nil }
+        let avg = Int((Double(samples.reduce(0, +)) / Double(samples.count)).rounded())
+        var jitter = 0
+        if samples.count >= 2 {
+            var diffSum = 0
+            for i in 1..<samples.count { diffSum += abs(samples[i] - samples[i - 1]) }
+            jitter = Int((Double(diffSum) / Double(samples.count - 1)).rounded())
+        }
+        return (avg, mn, mx, jitter)
     }
 
-    var wsMinMs: Int? { wsPingSamples.min() }
-    var wsMaxMs: Int? { wsPingSamples.max() }
-
-    var wsJitterMs: Int? {
-        guard wsPingSamples.count >= 2 else { return nil }
-        var diffSum = 0
-        for i in 1..<wsPingSamples.count {
-            diffSum += abs(wsPingSamples[i] - wsPingSamples[i - 1])
-        }
-        return Int((Double(diffSum) / Double(wsPingSamples.count - 1)).rounded())
+    static func formatProbe(_ samples: [Int], error: String?, fallback: String = "未连接") -> String {
+        guard let st = summaryStats(for: samples) else { return error ?? fallback }
+        return "\(st.avg) ms (\(st.min)–\(st.max), 抖动\(st.jitter))"
     }
 }
 
@@ -355,11 +360,12 @@ final class NetworkTelemetry: ObservableObject {
     @Published var latencyMs: Int?
     @Published var lastRpcPingMs: Int?
     @Published var channel: NetworkChannelKind = .wifi
+    @Published var isVPNActive: Bool = false
     @Published var isNetworkSatisfied: Bool = true
     @Published var reconnectCount: Int = 0
     @Published var lastDisconnectReason: String?
     @Published var lastErrorSummary: String?
-    @Published var recentSamples: [Int] = [] // last 30 successful RTTs in ms
+    @Published var recentSamples: [Int] = [] // last 30 raw successful RTTs in ms
     @Published var lastDiagnostic: LiveDiagnosticResult?
     @Published var isRunningDiagnostic: Bool = false
 
@@ -451,6 +457,8 @@ struct NetworkReportSummary {
     let successCount: Int
     let successRate: Int
     let avgMs: Int?
+    let p50Ms: Int?
+    let p95Ms: Int?
     let minMs: Int?
     let maxMs: Int?
     let jitterMs: Int?
@@ -557,7 +565,7 @@ final class NetworkMetricsStore {
                 }
             }
             for i in 0..<10 {
-                seeded.append(NetworkProbeSample(ts: today + 3000 + Double(i * 12), ok: true, rttMs: 36 + (i % 9), channel: "cellular"))
+                seeded.append(NetworkProbeSample(ts: today + 3000 + Double(i * 12), ok: true, rttMs: 36 + (i % 9), channel: "cellular_vpn"))
             }
             samples = seeded
         }
@@ -580,6 +588,8 @@ final class NetworkMetricsStore {
                 successCount: 0,
                 successRate: 0,
                 avgMs: nil,
+                p50Ms: nil,
+                p95Ms: nil,
                 minMs: nil,
                 maxMs: nil,
                 jitterMs: nil,
@@ -595,9 +605,12 @@ final class NetworkMetricsStore {
         let failCount = total - successCount
         let rate = Int((Double(successCount) * 100.0 / Double(total)).rounded())
         let rtts = successes.compactMap { $0.rttMs }
+        let sortedRtts = rtts.sorted()
         let avgMs = rtts.isEmpty ? nil : Int((Double(rtts.reduce(0, +)) / Double(rtts.count)).rounded())
-        let minMs = rtts.min()
-        let maxMs = rtts.max()
+        let p50Ms: Int? = sortedRtts.isEmpty ? nil : sortedRtts[min(sortedRtts.count - 1, Int(Double(sortedRtts.count - 1) * 0.50))]
+        let p95Ms: Int? = sortedRtts.isEmpty ? nil : sortedRtts[min(sortedRtts.count - 1, Int(Double(sortedRtts.count - 1) * 0.95))]
+        let minMs = sortedRtts.first
+        let maxMs = sortedRtts.last
 
         var jitterMs: Int? = nil
         if rtts.count >= 2 {
@@ -681,12 +694,15 @@ final class NetworkMetricsStore {
 
         // Insights
         var insights: [String] = []
-        if let cell = chMap[.cellular], cell.total > 0 {
-            let cellAvg = cell.rttCount > 0 ? Int((Double(cell.rttSum) / Double(cell.rttCount)).rounded()) : 0
-            insights.append("这段时间有 \(cell.total) 次在蜂窝流量下采样（平均 \(cellAvg) ms），外网走 WireGuard 延迟通常高于局域网。")
+        let cellCount = (chMap[.cellular]?.total ?? 0) + (chMap[.cellularVPN]?.total ?? 0)
+        if cellCount > 0 {
+            let cellSum = (chMap[.cellular]?.rttSum ?? 0) + (chMap[.cellularVPN]?.rttSum ?? 0)
+            let cellRttN = (chMap[.cellular]?.rttCount ?? 0) + (chMap[.cellularVPN]?.rttCount ?? 0)
+            let cellAvg = cellRttN > 0 ? Int((Double(cellSum) / Double(cellRttN)).rounded()) : 0
+            insights.append("这段时间有 \(cellCount) 次在蜂窝流量下采样（平均 \(cellAvg) ms），外网走 VPN 回连延迟通常高于局域网。")
         }
         if highSpikes > 0 {
-            insights.append("共有 \(highSpikes) 次探测延迟超过 100 ms（最高 \(maxMs ?? 0) ms），可点下方「立即探测」对比 WS 底层与 Gateway RPC 耗时。")
+            insights.append("共有 \(highSpikes) 次探测延迟超过 100 ms（最高 \(maxMs ?? 0) ms），可点下方「立即探测」对比 WS 底层、RPC 与直连 TCP 耗时。")
         }
         if failCount > 0 {
             insights.append("出现 \(failCount) 次探测失败，多数与切后台挂起、Wi-Fi/流量切换或服务端瞬时繁忙有关。")
@@ -704,6 +720,8 @@ final class NetworkMetricsStore {
             successCount: successCount,
             successRate: rate,
             avgMs: avgMs,
+            p50Ms: p50Ms,
+            p95Ms: p95Ms,
             minMs: minMs,
             maxMs: maxMs,
             jitterMs: jitterMs,

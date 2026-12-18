@@ -111,7 +111,7 @@ struct SettingsView: View {
                         settingsGroup(title: "关于与连接") {
                             settingsRow(
                                 icon: "info.circle",
-                                title: "HermesGo v0.1.2",
+                                title: "HermesGo v0.1.3",
                                 subtitle: aboutSubtitle,
                                 showChevron: false
                             )
@@ -128,6 +128,7 @@ struct SettingsView: View {
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button {
+                        Haptic.light()
                         presentationMode.wrappedValue.dismiss()
                     } label: {
                         Image(systemName: "chevron.left")

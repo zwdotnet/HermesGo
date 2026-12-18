@@ -34,6 +34,7 @@ final class HermesHTTPClient {
 
     init() {
         let config = URLSessionConfiguration.ephemeral
+        config.networkServiceType = .responsiveData
         config.timeoutIntervalForRequest = 20
         config.timeoutIntervalForResource = 60
         config.httpShouldSetCookies = true
@@ -496,6 +497,7 @@ final class HermesHTTPClient {
     static func parseTranscriptRows(_ rows: [[String: Any]], baseURL: URL?) -> [ChatMessage] {
         var result: [ChatMessage] = []
         var toolIndexById: [String: (msgIdx: Int, toolIdx: Int)] = [:]
+        var lastUserTimestamp: Date? = nil
 
         for (idx, row) in rows.enumerated() {
             if let displayKind = row["display_kind"] as? String, displayKind == "hidden" {
@@ -511,18 +513,34 @@ final class HermesHTTPClient {
                 rowId = "row-\(idx)-\(UUID().uuidString.prefix(6))"
             }
 
-            let timestamp: Date
+            let parsedTimestamp: Date?
             if let ts = row["timestamp"] as? Double {
-                timestamp = Date(timeIntervalSince1970: ts)
+                parsedTimestamp = Date(timeIntervalSince1970: ts)
             } else if let tsStr = row["timestamp"] as? String, let ts = Double(tsStr) {
-                timestamp = Date(timeIntervalSince1970: ts)
+                parsedTimestamp = Date(timeIntervalSince1970: ts)
             } else {
-                timestamp = Date()
+                parsedTimestamp = nil
             }
+            let timestamp = parsedTimestamp ?? Date()
 
-            let effectiveContent = row["display_content"] ?? row["content"]
+            // Guard against JSON `null` (`NSNull`) in `display_content` — in Swift `NSNull() ?? x` keeps `NSNull()` and would silently drop content.
+            let rawDisplay = row["display_content"]
+            let effectiveContent: Any?
+            if let rd = rawDisplay, !(rd is NSNull) {
+                effectiveContent = rd
+            } else {
+                effectiveContent = row["content"]
+            }
             let (contentText, extractedImages) = extractContentAndImages(effectiveContent, rowId: rowId, baseURL: baseURL)
-            let reasoningText = (row["reasoning"] as? String) ?? (row["thinking"] as? String) ?? ""
+
+            let reasoningCandidates: [String] = [
+                row["reasoning"] as? String,
+                row["reasoning_content"] as? String,
+                row["thinking"] as? String
+            ].compactMap { $0 }
+            let reasoningText = reasoningCandidates.first {
+                !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            } ?? ""
 
             if roleStr == "tool" {
                 let callId = (row["tool_call_id"] as? String) ?? ""
@@ -541,6 +559,7 @@ final class HermesHTTPClient {
                 if contentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && extractedImages.isEmpty {
                     continue
                 }
+                lastUserTimestamp = parsedTimestamp
                 result.append(ChatMessage(
                     id: rowId,
                     role: .user,
@@ -584,8 +603,19 @@ final class HermesHTTPClient {
                 }
             }
 
-            // Merge consecutive assistant tool-only turns into one unified bubble
-            if let last = result.last, last.role == .assistant && last.text.isEmpty && !last.toolCalls.isEmpty && (!tools.isEmpty || !contentText.isEmpty || !reasoningText.isEmpty) {
+            let explicitDuration = (row["duration_s"] as? Double) ?? (row["elapsed_s"] as? Double)
+            let computedDuration: Double? = {
+                if let exp = explicitDuration, exp >= 0 { return exp }
+                if let uTs = lastUserTimestamp, let aTs = parsedTimestamp {
+                    let diff = aTs.timeIntervalSince(uTs)
+                    if diff >= 0 && diff <= 7200 { return diff }
+                }
+                return nil
+            }()
+
+            // Merge consecutive assistant tool/reasoning-only turns into one unified bubble
+            if let last = result.last,
+               last.role == .assistant && last.text.isEmpty && (!last.toolCalls.isEmpty || !last.reasoning.isEmpty) && (!tools.isEmpty || !contentText.isEmpty || !reasoningText.isEmpty) {
                 let msgIdx = result.count - 1
                 if !reasoningText.isEmpty {
                     result[msgIdx].reasoning += (result[msgIdx].reasoning.isEmpty ? "" : "\n\n") + reasoningText
@@ -601,6 +631,12 @@ final class HermesHTTPClient {
                 if !extractedImages.isEmpty {
                     result[msgIdx].images.append(contentsOf: extractedImages)
                 }
+                if parsedTimestamp != nil {
+                    result[msgIdx].timestamp = timestamp
+                }
+                if let dur = computedDuration {
+                    result[msgIdx].durationSeconds = dur
+                }
             } else {
                 let msgIdx = result.count
                 for (tIdx, tool) in tools.enumerated() {
@@ -614,7 +650,8 @@ final class HermesHTTPClient {
                     reasoning: reasoningText,
                     toolCalls: tools,
                     timestamp: timestamp,
-                    images: extractedImages
+                    images: extractedImages,
+                    durationSeconds: computedDuration
                 ))
             }
         }

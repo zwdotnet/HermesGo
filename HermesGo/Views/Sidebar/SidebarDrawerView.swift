@@ -22,8 +22,12 @@ struct SidebarDrawerView: View {
             HStack(spacing: 14) {
                 ForEach(SidebarTab.allCases, id: \.self) { tab in
                     Button {
+                        Haptic.selection()
                         withAnimation(.easeInOut(duration: 0.16)) {
                             store.sidebarTab = tab
+                        }
+                        if tab == .archived {
+                            Task { await store.refreshSessions(includeArchived: true) }
                         }
                     } label: {
                         Text(tab.rawValue)
@@ -42,6 +46,7 @@ struct SidebarDrawerView: View {
                 Spacer()
 
                 Button {
+                    Haptic.light()
                     withAnimation(.easeInOut(duration: 0.18)) {
                         isSearchVisible.toggle()
                         if !isSearchVisible { store.sessionSearchText = "" }
@@ -55,6 +60,7 @@ struct SidebarDrawerView: View {
                 .buttonStyle(.plain)
 
                 Button {
+                    Haptic.light()
                     store.isCronSheetPresented = true
                 } label: {
                     Image(systemName: "clock.arrow.2.circlepath")
@@ -149,6 +155,7 @@ struct SidebarDrawerView: View {
                 Spacer()
 
                 Button {
+                    Haptic.selection()
                     store.toggleThemeQuick()
                 } label: {
                     Image(systemName: colorScheme == .dark ? "moon.fill" : "sun.max.fill")
@@ -161,6 +168,7 @@ struct SidebarDrawerView: View {
                 .accessibilityIdentifier("sidebar_theme_toggle")
 
                 Button {
+                    Haptic.light()
                     store.isSettingsPresented = true
                 } label: {
                     Image(systemName: "gearshape")
@@ -179,11 +187,17 @@ struct SidebarDrawerView: View {
         .sheet(isPresented: $showRenameSheet) {
             renameSheetView
         }
+        .onChange(of: store.isDrawerOpen) { isOpen in
+            if isOpen && store.connectionState.isConnected {
+                Task { await store.refreshActiveSessionStatuses() }
+            }
+        }
     }
 
     private var hostStatusHeader: some View {
         HStack(spacing: 10) {
             Button {
+                Haptic.light()
                 if let server = store.activeServer, !store.isDemoMode {
                     Task { await store.connect(to: server, userInitiated: true) }
                 } else {
@@ -208,11 +222,13 @@ struct SidebarDrawerView: View {
                 connectionState: store.connectionState,
                 theme: theme,
                 onTap: {
+                    Haptic.light()
                     store.isNetworkReportPresented = true
                 }
             )
 
             Button {
+                Haptic.light()
                 store.startNewSession()
             } label: {
                 Image(systemName: "square.and.pencil")
@@ -236,6 +252,7 @@ struct SidebarDrawerView: View {
         return VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 8) {
                 Button {
+                    Haptic.selection()
                     withAnimation(.easeInOut(duration: 0.18)) {
                         if store.expandedWorkspaces.contains(name) {
                             store.expandedWorkspaces.remove(name)
@@ -260,6 +277,7 @@ struct SidebarDrawerView: View {
                 Spacer()
 
                 Button {
+                    Haptic.light()
                     store.startNewSession(cwd: cwd)
                 } label: {
                     HStack(spacing: 3) {
@@ -284,6 +302,7 @@ struct SidebarDrawerView: View {
 
                 if hasOverflow && !isSearching {
                     Button {
+                        Haptic.selection()
                         withAnimation(.easeInOut(duration: 0.18)) {
                             if isShowingAll {
                                 store.fullyExpandedWorkspaceFolders.remove(name)
@@ -314,18 +333,25 @@ struct SidebarDrawerView: View {
     private func sessionRow(_ session: SessionSummary) -> some View {
         let isSelected = store.selectedSessionId == session.id
         let isPinned = store.isPinned(session)
-        let showGreenDot = (session.unread == true) || (session.isActive == true)
+        let isRunning = store.isSessionRunning(session)
+        let isUnread = store.isSessionUnread(session)
 
         return HStack(spacing: 8) {
-            if showGreenDot {
+            if isRunning {
+                ProgressView()
+                    .scaleEffect(0.55)
+                    .frame(width: 12, height: 12)
+            } else if isUnread {
                 Circle()
                     .fill(theme.onlineGreen)
-                    .frame(width: 6, height: 6)
+                    .frame(width: 6.5, height: 6.5)
+                    .frame(width: 12, height: 12)
             } else {
-                Spacer().frame(width: 6)
+                Spacer().frame(width: 12)
             }
 
             Button {
+                Haptic.light()
                 Task { await store.openSession(id: session.id) }
             } label: {
                 HStack(spacing: 6) {
@@ -370,6 +396,7 @@ struct SidebarDrawerView: View {
                     .buttonStyle(.plain)
 
                     Button {
+                        Haptic.selection()
                         store.togglePin(session)
                     } label: {
                         Image(systemName: isPinned ? "pin.fill" : "pin")

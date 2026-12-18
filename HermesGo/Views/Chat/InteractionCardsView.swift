@@ -18,6 +18,7 @@ struct ProcessGroupView: View {
     let reasoning: String
     let toolCalls: [ToolCallItem]
     let isStreaming: Bool
+    var durationSeconds: Double? = nil
     let theme: AppTheme
 
     @State private var isExpanded: Bool = false
@@ -59,26 +60,6 @@ struct ProcessGroupView: View {
     }
 
     private var summaryText: String {
-        var phrases: [String] = []
-        if !reasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            phrases.append("已思考")
-        }
-        for tool in toolCalls {
-            let p = tool.categoryPastPhrase
-            if !phrases.contains(p) {
-                phrases.append(p)
-            }
-            if phrases.count >= 3 { break }
-        }
-        let head: String
-        if phrases.isEmpty {
-            head = "已处理"
-        } else if phrases.count == 3 && toolCalls.count > 3 {
-            head = phrases.joined(separator: "，") + "等"
-        } else {
-            head = phrases.joined(separator: "，")
-        }
-
         let count = entries.count
         if let running = toolCalls.last(where: { $0.status == .running }) {
             return "正在\(running.categoryLabel)：\(running.name) · 第 \(count) 步"
@@ -86,8 +67,19 @@ struct ProcessGroupView: View {
         if isStreaming {
             return "思考与执行中 · 第 \(count) 步"
         }
-        let durPart = totalDurationSeconds >= 0.5 ? String(format: "，用时 %.1fs", totalDurationSeconds) : ""
-        return "\(head) · 共 \(count) 步，已完成\(durPart)"
+        let effectiveDuration: Double? = {
+            if let d = durationSeconds, d >= 0.5 { return d }
+            if totalDurationSeconds >= 0.5 { return totalDurationSeconds }
+            return nil
+        }()
+        if let dur = effectiveDuration {
+            let totalSec = Int(dur.rounded())
+            let mins = totalSec / 60
+            let secs = totalSec % 60
+            let durStr = mins > 0 ? "\(mins)分\(secs)秒" : "\(secs)秒"
+            return "已完成，共\(count)步，用时\(durStr)"
+        }
+        return "已完成，共\(count)步"
     }
 
     var body: some View {
@@ -98,7 +90,7 @@ struct ProcessGroupView: View {
                     let rowHeight: CGFloat = 34
                     let containerHeight = min(CGFloat(allEntries.count) * rowHeight + 8, 250)
                     ScrollView(.vertical, showsIndicators: true) {
-                        LazyVStack(alignment: .leading, spacing: 0) {
+                        VStack(alignment: .leading, spacing: 0) {
                             ForEach(allEntries) { entry in
                                 processRow(entry)
                             }
@@ -111,6 +103,7 @@ struct ProcessGroupView: View {
 
                 // Bottom summary / toggle bar (matches DSH screenshot 2 & 3)
                 Button {
+                    Haptic.light()
                     withAnimation(.easeInOut(duration: 0.2)) {
                         isExpanded.toggle()
                     }
@@ -148,6 +141,7 @@ struct ProcessGroupView: View {
 
     private func processRow(_ entry: ProcessEntry) -> some View {
         Button {
+            Haptic.selection()
             inspectedEntry = entry
         } label: {
             HStack(spacing: 7) {

@@ -24,6 +24,7 @@ struct NetworkReportView: View {
                 .toolbar {
                     ToolbarItem(placement: .navigationBarLeading) {
                         Button {
+                            Haptic.light()
                             presentationMode.wrappedValue.dismiss()
                         } label: {
                             Image(systemName: "chevron.left")
@@ -137,6 +138,7 @@ struct NetworkReportContentView: View {
     private func rangePill(title: String, days: Int) -> some View {
         let active = selectedDays == days
         return Button {
+            Haptic.selection()
             withAnimation(.easeInOut(duration: 0.16)) {
                 selectedDays = days
             }
@@ -192,6 +194,12 @@ struct NetworkReportContentView: View {
                 let minStr = summary.minMs.map { "\($0) ms" } ?? "—"
                 let maxStr = summary.maxMs.map { "\($0) ms" } ?? "—"
                 Text("平均 \(avgStr) · 最快 \(minStr) · 最慢 \(maxStr)")
+                    .font(.system(size: 14.5))
+                    .foregroundColor(theme.textSecondary)
+
+                let p50Str = summary.p50Ms.map { "\($0) ms" } ?? "—"
+                let p95Str = summary.p95Ms.map { "\($0) ms" } ?? "—"
+                Text("中位数(P50) \(p50Str) · P95 \(p95Str)")
                     .font(.system(size: 14.5))
                     .foregroundColor(theme.textSecondary)
 
@@ -293,7 +301,10 @@ struct NetworkReportContentView: View {
                 HStack(spacing: 5) {
                     Image(systemName: telemetry.channel.iconName)
                         .font(.system(size: 11.5))
-                    Text("当前：\(telemetry.channel.shortName)")
+                    let channelLabel = (telemetry.isVPNActive && telemetry.channel == .wifi)
+                        ? "Wi-Fi · VPN"
+                        : telemetry.channel.shortName
+                    Text("当前：\(channelLabel)")
                         .font(.system(size: 12.5))
                 }
                 .foregroundColor(theme.textSecondary)
@@ -324,7 +335,7 @@ struct NetworkReportContentView: View {
                 }
             }
 
-            Text("注：2 秒延迟监测采用 WebSocket 底层 RFC 6455 Ping/Pong 帧，避免 JSON-RPC 排队抖动；每 30 秒额外发一次应用层 gateway.ping 保活。")
+            Text("注：2.0 秒延迟监测使用 DispatchSourceTimer（.responsiveData）发送 RFC 6455 Ping/Pong 帧，侧边栏显示原始单次 RTT 不做平滑；每 30 秒额外发一次 gateway.ping 保活。")
                 .font(.system(size: 12.5))
                 .foregroundColor(theme.textTertiary)
                 .lineSpacing(3.5)
@@ -344,6 +355,7 @@ struct NetworkReportContentView: View {
                     .foregroundColor(theme.textPrimary)
                 Spacer()
                 Button {
+                    Haptic.light()
                     Task {
                         _ = await store.runLiveNetworkDiagnostics()
                         reloadSummary()
@@ -372,21 +384,24 @@ struct NetworkReportContentView: View {
             if let diag = telemetry.lastDiagnostic {
                 VStack(alignment: .leading, spacing: 8) {
                     diagRow(
-                        label: "WS 底层 (5次)",
-                        value: diag.wsAvgMs.map { avg in
-                            "\(avg) ms (\(diag.wsMinMs ?? avg)–\(diag.wsMaxMs ?? avg), 抖动\(diag.wsJitterMs ?? 0))"
-                        } ?? (diag.wsError ?? "未连接"),
-                        ok: diag.wsAvgMs != nil
+                        label: "WS (120ms×5)",
+                        value: LiveDiagnosticResult.formatProbe(diag.wsSpacedSamples, error: diag.wsSpacedError),
+                        ok: !diag.wsSpacedSamples.isEmpty
                     )
                     diagRow(
-                        label: "Gateway RPC Ping",
-                        value: diag.rpcPingMs.map { "\($0) ms" } ?? (diag.rpcError ?? "未连接"),
-                        ok: diag.rpcPingMs != nil
+                        label: "WS 连续 (0ms×5)",
+                        value: LiveDiagnosticResult.formatProbe(diag.wsBurstSamples, error: diag.wsBurstError),
+                        ok: !diag.wsBurstSamples.isEmpty
                     )
                     diagRow(
-                        label: "HTTP 健康检查",
-                        value: diag.httpHealthMs.map { "\($0) ms" } ?? (diag.httpError ?? "失败"),
-                        ok: diag.httpHealthMs != nil
+                        label: "RPC (120ms×5)",
+                        value: LiveDiagnosticResult.formatProbe(diag.rpcSpacedSamples, error: diag.rpcSpacedError),
+                        ok: !diag.rpcSpacedSamples.isEmpty
+                    )
+                    diagRow(
+                        label: "直连 TCP (5次)",
+                        value: LiveDiagnosticResult.formatProbe(diag.tcpDirectSamples, error: diag.tcpDirectError, fallback: "地址无效"),
+                        ok: !diag.tcpDirectSamples.isEmpty
                     )
                 }
                 .padding(12)
@@ -395,7 +410,7 @@ struct NetworkReportContentView: View {
                         .fill(theme.isDark ? Color.white.opacity(0.04) : Color(hex: 0xF6F7F9))
                 )
             } else {
-                Text("点击「立即探测」可同时对比 WS 底层帧、Gateway RPC 与 HTTP 耗时，快速区分是网络抖动还是服务端繁忙。")
+                Text("点击「立即探测」可同时对比 WS 间隔/连续帧、Gateway RPC 与直连 TCP 握手耗时，原始数组会同步写入日志，便于快速定位抖动来源。")
                     .font(.system(size: 13.5))
                     .foregroundColor(theme.textSecondary)
                     .lineSpacing(3.5)
@@ -421,6 +436,7 @@ struct NetworkReportContentView: View {
                 .accessibilityIdentifier("network_open_logs_button")
 
                 Button {
+                    Haptic.light()
                     let urls = AppLogger.shared.exportFileURLs()
                     if urls.isEmpty {
                         sharePayload = FileSharePayload(items: [AppLogger.shared.copyableTailText()])
@@ -453,13 +469,15 @@ struct NetworkReportContentView: View {
     private func diagRow(label: String, value: String, ok: Bool) -> some View {
         HStack(spacing: 8) {
             Text(label)
-                .font(.system(size: 13))
+                .font(.system(size: 12.5))
                 .foregroundColor(theme.textSecondary)
+                .fixedSize(horizontal: true, vertical: false)
             Spacer(minLength: 4)
             Text(value)
-                .font(.system(size: 13, weight: .medium, design: .monospaced))
+                .font(.system(size: 12.5, weight: .medium, design: .monospaced))
                 .foregroundColor(ok ? theme.textPrimary : theme.dangerRed)
                 .lineLimit(1)
+                .minimumScaleFactor(0.82)
         }
     }
 
@@ -542,6 +560,7 @@ struct DiagnosticLogView: View {
                             .lineLimit(2)
                         Spacer(minLength: 4)
                         Button {
+                            Haptic.light()
                             UIPasteboard.general.string = AppLogger.shared.exactFilePath
                             store.showToast("已复制沙盒路径")
                         } label: {
@@ -564,6 +583,7 @@ struct DiagnosticLogView: View {
                     ForEach(Filter.allCases) { f in
                         let active = (filter == f)
                         Button {
+                            Haptic.selection()
                             filter = f
                         } label: {
                             Text(f.rawValue)
@@ -625,6 +645,7 @@ struct DiagnosticLogView: View {
         .toolbar {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
                 Button {
+                    Haptic.light()
                     UIPasteboard.general.string = filteredLines.joined(separator: "\n")
                     copiedHint = true
                     store.showToast("已复制 \(filteredLines.count) 条日志")
@@ -633,6 +654,7 @@ struct DiagnosticLogView: View {
                     Image(systemName: copiedHint ? "checkmark" : "doc.on.doc")
                 }
                 Button {
+                    Haptic.light()
                     let urls = AppLogger.shared.exportFileURLs()
                     if urls.isEmpty {
                         sharePayload = FileSharePayload(items: [AppLogger.shared.copyableTailText()])

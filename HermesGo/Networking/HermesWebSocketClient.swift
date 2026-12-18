@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 struct HermesRPCErrorMeta: Equatable {
     let reason: String?
@@ -41,13 +42,15 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
     private var urlSession: URLSession!
     private var webSocketTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
-    private var pingTask: Task<Void, Never>?
+    private var heartbeatTimer: DispatchSourceTimer?
+    private let heartbeatQueue = DispatchQueue(label: "dev.hermesgo.ws.heartbeat", qos: .userInitiated)
     private let delegateQueue: OperationQueue
 
     private var nextRequestId: Int = 1
     private var pendingRequests: [Int: CheckedContinuation<[String: Any], Error>] = [:]
     private let lock = NSLock()
     private var isPausedForBackground: Bool = false
+    private var isPingInFlight: Bool = false
     private var consecutivePingFailures: Int = 0
     private var heartbeatTickCount: Int = 0
 
@@ -69,6 +72,7 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
         super.init()
         let config = URLSessionConfiguration.ephemeral
         config.waitsForConnectivity = false
+        config.networkServiceType = .responsiveData
         // Avoid iOS 60s default idle request timeout dropping long-lived WebSockets
         config.timeoutIntervalForRequest = 300
         config.timeoutIntervalForResource = 0
@@ -123,11 +127,19 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
         startHeartbeatLoop(for: task)
     }
 
+    private func stopHeartbeatTimer() {
+        lock.lock()
+        let timer = heartbeatTimer
+        heartbeatTimer = nil
+        isPingInFlight = false
+        lock.unlock()
+        timer?.cancel()
+    }
+
     func disconnect(notify: Bool = false) {
         let wasActive = isConnected || webSocketTask != nil
         isConnected = false
-        pingTask?.cancel()
-        pingTask = nil
+        stopHeartbeatTimer()
         receiveTask?.cancel()
         receiveTask = nil
         let task = webSocketTask
@@ -145,8 +157,7 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
     func setPausedForBackground(_ paused: Bool) {
         isPausedForBackground = paused
         if paused {
-            pingTask?.cancel()
-            pingTask = nil
+            stopHeartbeatTimer()
         } else if isConnected, let task = webSocketTask {
             consecutivePingFailures = 0
             startHeartbeatLoop(for: task)
@@ -163,12 +174,17 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
         lock.unlock()
         guard isCurrent else { return }
 
-        pingTask?.cancel()
-        pingTask = nil
+        stopHeartbeatTimer()
         receiveTask?.cancel()
         receiveTask = nil
         task.cancel(with: .goingAway, reason: nil)
-        AppLogger.shared.warn("WS", "dropped: \(reason)" + (error.map { " (\($0.localizedDescription))" } ?? ""))
+        let suffix: String
+        if let desc = error?.localizedDescription, !desc.isEmpty, !reason.contains(desc) {
+            suffix = " (\(desc))"
+        } else {
+            suffix = ""
+        }
+        AppLogger.shared.warn("WS", "dropped: \(reason)\(suffix)")
         failAllPending(error ?? HermesWSError.disconnected)
         onDisconnect?(error, reason)
     }
@@ -225,22 +241,100 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
-    func measureWSPing(samples: Int = 5, timeoutSeconds: Double = 3.0) async throws -> [Int] {
+    func measureWSPing(samples: Int = 5, spacingMs: UInt64 = 120, timeoutSeconds: Double = 3.0) async throws -> [Int] {
         var results: [Int] = []
         for i in 0..<max(1, samples) {
             let ms = try await sendProtocolPing(timeoutSeconds: timeoutSeconds)
             results.append(ms)
-            if i + 1 < samples {
-                try? await Task.sleep(nanoseconds: 120_000_000)
+            if spacingMs > 0 && i + 1 < samples {
+                try? await Task.sleep(nanoseconds: spacingMs * 1_000_000)
             }
         }
         return results
     }
 
-    func measureRPCPing(timeoutSeconds: Double = 4.0) async throws -> Int {
-        let start = DispatchTime.now().uptimeNanoseconds
-        _ = try await request(method: "gateway.ping", params: [:], timeoutSeconds: timeoutSeconds, quietLog: true)
-        return Self.elapsedMilliseconds(since: start)
+    func measureRPCPing(samples: Int = 5, spacingMs: UInt64 = 120, timeoutSeconds: Double = 4.0) async throws -> [Int] {
+        var results: [Int] = []
+        for i in 0..<max(1, samples) {
+            let start = DispatchTime.now().uptimeNanoseconds
+            _ = try await request(method: "gateway.ping", params: [:], timeoutSeconds: timeoutSeconds, quietLog: true)
+            results.append(Self.elapsedMilliseconds(since: start))
+            if spacingMs > 0 && i + 1 < samples {
+                try? await Task.sleep(nanoseconds: spacingMs * 1_000_000)
+            }
+        }
+        return results
+    }
+
+    /// Raw TCP handshake RTT via Network.framework (bypasses URLSession & WebSocket framing).
+    static func measureDirectTCP(host: String, port: UInt16, samples: Int = 5, spacingMs: UInt64 = 120, timeoutSeconds: Double = 3.0) async throws -> [Int] {
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+            throw HermesWSError.invalidURL
+        }
+        let nwHost = NWEndpoint.Host(host)
+        var results: [Int] = []
+        for i in 0..<max(1, samples) {
+            let ms = try await singleTCPHandshake(host: nwHost, port: nwPort, timeoutSeconds: timeoutSeconds)
+            results.append(ms)
+            if spacingMs > 0 && i + 1 < samples {
+                try? await Task.sleep(nanoseconds: spacingMs * 1_000_000)
+            }
+        }
+        return results
+    }
+
+    private static func singleTCPHandshake(host: NWEndpoint.Host, port: NWEndpoint.Port, timeoutSeconds: Double) async throws -> Int {
+        try await withCheckedThrowingContinuation { continuation in
+            let tcp = NWProtocolTCP.Options()
+            tcp.noDelay = true
+            tcp.connectionTimeout = max(1, Int(ceil(timeoutSeconds)))
+            let params = NWParameters(tls: nil, tcp: tcp)
+            params.serviceClass = .responsiveData
+            let conn = NWConnection(host: host, port: port, using: params)
+            let stateLock = NSLock()
+            var finished = false
+            let q = DispatchQueue(label: "dev.hermesgo.tcp.probe", qos: .userInitiated)
+            let start = DispatchTime.now().uptimeNanoseconds
+
+            func finish(_ result: Result<Int, Error>) {
+                stateLock.lock()
+                if finished {
+                    stateLock.unlock()
+                    return
+                }
+                finished = true
+                stateLock.unlock()
+                conn.stateUpdateHandler = nil
+                conn.cancel()
+                continuation.resume(with: result)
+            }
+
+            let timer = DispatchSource.makeTimerSource(queue: q)
+            timer.schedule(deadline: .now() + timeoutSeconds)
+            timer.setEventHandler {
+                timer.cancel()
+                finish(.failure(HermesWSError.timeout("tcp.connect")))
+            }
+            timer.resume()
+
+            conn.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    let ms = elapsedMilliseconds(since: start)
+                    timer.cancel()
+                    finish(.success(ms))
+                case .failed(let err):
+                    timer.cancel()
+                    finish(.failure(err))
+                case .cancelled:
+                    timer.cancel()
+                    finish(.failure(HermesWSError.disconnected))
+                default:
+                    break
+                }
+            }
+            conn.start(queue: q)
+        }
     }
 
     // MARK: - JSON-RPC 2.0 Request
@@ -360,53 +454,93 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
+    /// Strict 2.00s DispatchSourceTimer on .userInitiated queue (avoids ~200ms Task.sleep(.utility) coalescing).
     private func startHeartbeatLoop(for task: URLSessionWebSocketTask) {
-        pingTask?.cancel()
-        pingTask = Task.detached(priority: .utility) { [weak self] in
-            // Wait briefly for initial handshake completion before first probe
-            try? await Task.sleep(nanoseconds: 450_000_000)
-            while !Task.isCancelled {
-                guard let self = self, self.isConnected, self.webSocketTask === task else { return }
-                if !self.isPausedForBackground {
-                    self.heartbeatTickCount += 1
-                    do {
-                        // Use RFC 6455 protocol-level PING/PONG frame for accurate low-jitter network RTT
-                        let ms = try await self.sendProtocolPing(on: task, timeoutSeconds: 4.0)
-                        guard self.webSocketTask === task else { return }
-                        self.consecutivePingFailures = 0
-                        if ms >= 120 {
-                            AppLogger.shared.warn("Ping", "slow WS ping rtt=\(ms) ms")
-                        }
-                        self.onLatencyMeasured?(ms)
-                        self.onPingSample?(true, ms, false)
-                    } catch {
-                        guard self.webSocketTask === task else { return }
-                        self.consecutivePingFailures += 1
-                        AppLogger.shared.warn("Ping", "WS ping failed (\(self.consecutivePingFailures)/3): \(error.localizedDescription)")
-                        self.onPingSample?(false, nil, false)
-                        if self.consecutivePingFailures >= 3 {
-                            self.triggerTaskDisconnect(for: task, error: HermesWSError.timeout("ws.ping"), reason: "连续 3 次 WS Ping 超时")
-                            return
-                        }
-                    }
+        stopHeartbeatTimer()
+        let timer = DispatchSource.makeTimerSource(queue: heartbeatQueue)
+        timer.schedule(deadline: .now() + .milliseconds(450), repeating: .seconds(2), leeway: .milliseconds(15))
+        timer.setEventHandler { [weak self] in
+            self?.runHeartbeatTick(for: task)
+        }
+        lock.lock()
+        heartbeatTimer = timer
+        lock.unlock()
+        timer.resume()
+    }
 
-                    // Every 30s (15 ticks * 2s), send lightweight JSON-RPC gateway.ping to refresh app-layer activity
-                    if self.heartbeatTickCount % 15 == 1 {
-                        let start = DispatchTime.now().uptimeNanoseconds
-                        do {
-                            _ = try await self.request(method: "gateway.ping", params: [:], timeoutSeconds: 6.0, quietLog: true)
-                            let rpcMs = Self.elapsedMilliseconds(since: start)
-                            if rpcMs >= 250 {
-                                AppLogger.shared.warn("Ping", "slow gateway.ping rpcRtt=\(rpcMs) ms")
-                            }
-                            self.onPingSample?(true, rpcMs, true)
-                        } catch {
-                            AppLogger.shared.warn("Ping", "gateway.ping keepalive failed: \(error.localizedDescription)")
-                            self.onPingSample?(false, nil, true)
-                        }
-                    }
+    private func runHeartbeatTick(for task: URLSessionWebSocketTask) {
+        guard isConnected, !isPausedForBackground else { return }
+        lock.lock()
+        if webSocketTask !== task || isPingInFlight {
+            lock.unlock()
+            return
+        }
+        isPingInFlight = true
+        heartbeatTickCount += 1
+        let tick = heartbeatTickCount
+        lock.unlock()
+
+        let start = DispatchTime.now().uptimeNanoseconds
+        let doneLock = NSLock()
+        var done = false
+
+        let timeout = DispatchSource.makeTimerSource(queue: heartbeatQueue)
+        timeout.schedule(deadline: .now() + 4.0)
+
+        func finishPing(_ error: Error?) {
+            doneLock.lock()
+            if done {
+                doneLock.unlock()
+                return
+            }
+            done = true
+            doneLock.unlock()
+            timeout.cancel()
+
+            let ms = Self.elapsedMilliseconds(since: start)
+            lock.lock()
+            isPingInFlight = false
+            let stillCurrent = (webSocketTask === task)
+            lock.unlock()
+            guard stillCurrent else { return }
+
+            if let error = error {
+                consecutivePingFailures += 1
+                AppLogger.shared.warn("Ping", "WS ping failed (\(consecutivePingFailures)/3): \(error.localizedDescription)")
+                onPingSample?(false, nil, false)
+                if consecutivePingFailures >= 3 {
+                    triggerTaskDisconnect(for: task, error: HermesWSError.timeout("ws.ping"), reason: "连续 3 次 WS Ping 超时")
                 }
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            } else {
+                consecutivePingFailures = 0
+                if ms >= 120 {
+                    AppLogger.shared.warn("Ping", "slow WS ping rtt=\(ms) ms")
+                }
+                onLatencyMeasured?(ms)
+                onPingSample?(true, ms, false)
+            }
+        }
+
+        timeout.setEventHandler { finishPing(HermesWSError.timeout("ws.ping")) }
+        timeout.resume()
+        task.sendPing { finishPing($0) }
+
+        // Every 30s (15 ticks * 2s), send lightweight JSON-RPC gateway.ping to refresh app-layer activity
+        if tick % 15 == 1 {
+            Task.detached(priority: .userInitiated) { [weak self] in
+                guard let self = self else { return }
+                let rpcStart = DispatchTime.now().uptimeNanoseconds
+                do {
+                    _ = try await self.request(method: "gateway.ping", params: [:], timeoutSeconds: 6.0, quietLog: true)
+                    let rpcMs = Self.elapsedMilliseconds(since: rpcStart)
+                    if rpcMs >= 250 {
+                        AppLogger.shared.warn("Ping", "slow gateway.ping rpcRtt=\(rpcMs) ms")
+                    }
+                    self.onPingSample?(true, rpcMs, true)
+                } catch {
+                    AppLogger.shared.warn("Ping", "gateway.ping keepalive failed: \(error.localizedDescription)")
+                    self.onPingSample?(false, nil, true)
+                }
             }
         }
     }

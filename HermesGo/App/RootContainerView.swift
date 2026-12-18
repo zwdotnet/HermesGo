@@ -40,6 +40,7 @@ struct RootContainerView: View {
                             .ignoresSafeArea()
                             .allowsHitTesting(store.isDrawerOpen)
                             .onTapGesture {
+                                Haptic.light()
                                 withAnimation(.interactiveSpring(response: 0.30, dampingFraction: 0.86)) {
                                     store.isDrawerOpen = false
                                 }
@@ -113,6 +114,9 @@ struct RootContainerView: View {
                             targetOpen = !(-value.translation.width > drawerWidth * 0.26 || predicted < -150)
                         }
 
+                        if targetOpen != store.isDrawerOpen {
+                            Haptic.light()
+                        }
                         withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.88)) {
                             if targetOpen && !store.isDrawerOpen {
                                 store.activeOverlay = .none

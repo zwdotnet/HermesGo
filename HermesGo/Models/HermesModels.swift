@@ -135,9 +135,10 @@ struct SessionSummary: Identifiable, Codable, Equatable {
     var pinned: Bool?
     var unread: Bool?
     var archived: Bool?
+    var running: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
-        case id, title, preview, source, model, cwd, pinned, unread, archived
+        case id, title, preview, source, model, cwd, pinned, unread, archived, running
         case startedAt = "started_at"
         case lastActive = "last_active"
         case messageCount = "message_count"
@@ -336,6 +337,7 @@ struct ChatMessage: Identifiable, Equatable {
     var tokenCount: Int?
     var errorMessage: String?
     var images: [ChatImageItem]
+    var durationSeconds: Double?
 
     init(
         id: String = UUID().uuidString,
@@ -347,7 +349,8 @@ struct ChatMessage: Identifiable, Equatable {
         isStreaming: Bool = false,
         tokenCount: Int? = nil,
         errorMessage: String? = nil,
-        images: [ChatImageItem] = []
+        images: [ChatImageItem] = [],
+        durationSeconds: Double? = nil
     ) {
         self.id = id
         self.role = role
@@ -359,6 +362,7 @@ struct ChatMessage: Identifiable, Equatable {
         self.tokenCount = tokenCount
         self.errorMessage = errorMessage
         self.images = images
+        self.durationSeconds = durationSeconds
     }
 
     var hasProcess: Bool {
