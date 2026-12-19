@@ -209,7 +209,6 @@ struct MarkdownRendererView: View, Equatable {
                     .foregroundColor(checked ? theme.accent : theme.textTertiary)
                     .padding(.top, 2.5)
                 inlineText(text, baseFontSize: scaledSize, isBoldContext: false)
-                    .strikethrough(checked, color: theme.textTertiary)
                     .font(theme.font(16))
                     .foregroundColor(checked ? theme.textSecondary : theme.textPrimary)
                     .lineSpacing(theme.lineSpacing(6.5))
@@ -451,10 +450,22 @@ struct MarkdownRendererView: View, Equatable {
                 interpretedSyntax: .inlineOnlyPreservingWhitespace
             )
         ) {
+            // Fix leftover literal **「...」** / **（...）** that CommonMark flanking rules skipped BEFORE applying run fonts
+            applyFallbackCJKInlineEmphasis(&attr)
+
             let codeSize = max(12.0, baseFontSize - 2.0)
             let codeWeight = theme.typography.resolvedWeight(isBoldContext ? .semibold : .regular, isDark: theme.isDark, size: codeSize)
+            let boldFont = theme.font(baseFontSize, weight: .bold, scalable: false)
             let codeRanges = attr.runs.compactMap { $0.inlinePresentationIntent?.contains(.code) == true ? $0.range : nil }
+            let boldRanges = attr.runs.compactMap { run -> Range<AttributedString.Index>? in
+                guard let intent = run.inlinePresentationIntent else { return nil }
+                if intent.contains(.code) { return nil }
+                return intent.contains(.stronglyEmphasized) ? run.range : nil
+            }
             let linkRanges = attr.runs.compactMap { $0.link != nil ? $0.range : nil }
+            for range in boldRanges {
+                attr[range].swiftUI.font = boldFont
+            }
             for range in codeRanges {
                 attr[range].swiftUI.font = .system(size: codeSize, weight: codeWeight, design: .monospaced)
                 attr[range].swiftUI.backgroundColor = theme.inlineCodeBackground
@@ -463,8 +474,6 @@ struct MarkdownRendererView: View, Equatable {
                 attr[range].swiftUI.foregroundColor = theme.accent
                 attr[range].swiftUI.underlineStyle = .single
             }
-            // Fix leftover literal **「...」** / **（...）** that CommonMark flanking rules skipped
-            applyFallbackCJKInlineEmphasis(&attr)
             if !isStreaming && cleaned.count >= 2 && cleaned.count < 2000 {
                 inlineCache.setObject(CachedInlineAttr(attr), forKey: cacheKey)
             }
@@ -517,9 +526,10 @@ struct MarkdownRendererView: View, Equatable {
                     let inner = chars[i..<closeStart]
                     let hasNewline = inner.contains("\n")
                     if tickCount == 1 && !hasNewline {
-                        result.append("`\u{2009}")
+                        // Use Narrow No-Break Space (U+202F) so CoreText never breaks line right after leading pad
+                        result.append("`\u{202F}")
                         result.append(contentsOf: inner)
-                        result.append("\u{2009}`")
+                        result.append("\u{202F}`")
                     } else {
                         // Preserve multi-backtick span untouched so CommonMark strips outer delimiters accurately
                         result.append(contentsOf: chars[tickStart..<(closeStart + tickCount)])

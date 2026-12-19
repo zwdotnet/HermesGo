@@ -127,12 +127,23 @@ struct SettingsView: View {
                                         .monospacedDigit()
                                         .lineSpacing(theme.lineSpacing(5))
                                         .foregroundColor(theme.textPrimary)
-                                    Text("let latencyMs = 4.2 // 120Hz 原生渲染")
-                                        .font(.system(size: max(11.5, theme.scaled(13)), design: .monospaced))
-                                        .foregroundColor(theme.accent)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 4)
-                                        .background(RoundedRectangle(cornerRadius: 6).fill(theme.codeBlockBackground))
+                                    Text(CodeSyntaxHighlighter.highlight(
+                                        code: "let fps = 120 // 原生 120Hz 渲染",
+                                        language: "swift",
+                                        isDark: theme.isDark
+                                    ))
+                                    .font(.system(size: max(11.5, theme.scaled(13)), design: .monospaced))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                            .fill(theme.background)
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                    .stroke(theme.border, lineWidth: 0.6)
+                                            )
+                                    )
                                 }
                                 .padding(12)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -156,9 +167,10 @@ struct SettingsView: View {
                                     Text("正文字体")
                                         .font(theme.font(16, weight: .medium, scalable: false))
                                         .foregroundColor(theme.textPrimary)
-                                    Text("代码块始终保持等宽字体")
+                                    Text("代码块保持等宽字体")
                                         .font(.system(size: 13))
                                         .foregroundColor(theme.textSecondary)
+                                        .lineLimit(1)
                                 }
                                 Spacer()
                                 Picker("", selection: $store.fontStyle) {
@@ -177,7 +189,7 @@ struct SettingsView: View {
                             toggleRow(
                                 icon: "moon.stars",
                                 title: "OLED 暗色字重降档",
-                                subtitle: "深色模式减轻一档笔画，消除黑底白字发光发胖",
+                                subtitle: "深色减轻一档笔画，文字更锐利",
                                 isOn: $store.oledWeightStepDown
                             )
                         }

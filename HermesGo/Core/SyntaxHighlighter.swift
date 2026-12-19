@@ -138,7 +138,8 @@ enum CodeSyntaxHighlighter {
         "if", "then", "else", "elif", "fi", "for", "in", "do", "done", "while", "until", "case", "esac",
         "function", "return", "exit", "export", "local", "readonly", "unset", "set", "shift", "source",
         "sudo", "cd", "ls", "cat", "grep", "awk", "sed", "find", "curl", "git", "docker", "systemctl",
-        "nginx", "python", "python3", "npm", "pnpm", "brew", "xcodebuild", "echo", "printf", "mkdir", "rm", "cp", "mv", "chmod"
+        "nginx", "python", "python3", "npm", "pnpm", "brew", "xcodebuild", "echo", "printf", "mkdir", "rm",
+        "cp", "mv", "chmod", "wg", "ip", "ssh", "scp", "ping", "uci", "ss", "journalctl", "tailscale", "hermes"
     ]
 
     private static let goKeywords: Set<String> = [
@@ -395,7 +396,7 @@ enum CodeSyntaxHighlighter {
                 continue
             }
 
-            // 6. Numbers (hex 0x..., int, float, scientific)
+            // 6. Numbers (hex 0x..., int, float, IPv4/semver dotted sequences, scientific)
             if c.isNumber && (i == 0 || !isIdentChar(chars[i - 1])) {
                 let start = i
                 if c == "0" && i + 1 < n && (chars[i + 1] == "x" || chars[i + 1] == "X") {
@@ -403,7 +404,7 @@ enum CodeSyntaxHighlighter {
                     while i < n && (chars[i].isHexDigit || chars[i] == "_") { i += 1 }
                 } else {
                     while i < n && (chars[i].isNumber || chars[i] == "_") { i += 1 }
-                    if i + 1 < n && chars[i] == "." && chars[i + 1].isNumber {
+                    while i + 1 < n && chars[i] == "." && chars[i + 1].isNumber {
                         i += 1
                         while i < n && (chars[i].isNumber || chars[i] == "_") { i += 1 }
                     }
@@ -449,6 +450,10 @@ enum CodeSyntaxHighlighter {
                     emit(chars[start..<i], kind: .keyword)
                     continue
                 }
+                if family == .shell && isShellCommandPosition(chars: chars, tokenStart: start) {
+                    emit(chars[start..<i], kind: .function)
+                    continue
+                }
                 if commonConstants.contains(word) {
                     emit(chars[start..<i], kind: .constant)
                     continue
@@ -486,6 +491,14 @@ enum CodeSyntaxHighlighter {
 
     private static func isIdentChar(_ c: Character) -> Bool {
         c == "_" || c.isLetter || c.isNumber
+    }
+
+    private static func isShellCommandPosition(chars: [Character], tokenStart: Int) -> Bool {
+        var j = tokenStart - 1
+        while j >= 0 && (chars[j] == " " || chars[j] == "\t") { j -= 1 }
+        if j < 0 { return true }
+        let prev = chars[j]
+        return prev == "\n" || prev == "|" || prev == ";" || prev == "&"
     }
 }
 
