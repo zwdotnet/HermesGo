@@ -111,7 +111,7 @@ struct SettingsView: View {
                         settingsGroup(title: "关于与连接") {
                             settingsRow(
                                 icon: "info.circle",
-                                title: "HermesGo v0.1.4",
+                                title: "HermesGo \(AppVersion.displayString)",
                                 subtitle: aboutSubtitle,
                                 showChevron: false
                             )

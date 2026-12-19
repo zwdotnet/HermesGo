@@ -186,7 +186,7 @@ final class AppLogger {
             isDemoMode = true
             let base = Date()
             let items: [(Double, AppLogLevel, String, String)] = [
-                (-180, .info, "App", "HermesGo v0.1.4 (5) started"),
+                (-180, .info, "App", "HermesGo \(AppVersion.fullDisplayString) started"),
                 (-179.8, .net, "HTTP", "GET /api/health -> 200 (4 ms)"),
                 (-179.6, .net, "HTTP", "POST /api/auth/ws-ticket -> 200 (3 ms)"),
                 (-179.5, .net, "WS", "connecting ws://server.local/api/ws"),
@@ -512,7 +512,8 @@ final class NetworkMetricsStore {
                 }
             }
             self.isDirty = true
-            if !ok || now.timeIntervalSince(self.lastFlush) >= 15 {
+            let elapsedSinceFlush = now.timeIntervalSince(self.lastFlush)
+            if (!ok && elapsedSinceFlush >= 10) || elapsedSinceFlush >= 60 {
                 self.flushLocked(now: now)
             }
         }
@@ -621,22 +622,15 @@ final class NetworkMetricsStore {
             jitterMs = Int((Double(diffSum) / Double(rtts.count - 1)).rounded())
         }
 
-        // Daily buckets
-        let dayKeyFmt = DateFormatter()
-        dayKeyFmt.locale = Locale(identifier: "en_US_POSIX")
-        dayKeyFmt.dateFormat = "yyyy-MM-dd"
-        let dayLabelFmt = DateFormatter()
-        dayLabelFmt.locale = Locale(identifier: "en_US_POSIX")
-        dayLabelFmt.dateFormat = "MM/dd"
-
+        // Daily buckets (cached thread-safe formatters)
         var dayMap: [String: (label: String, total: Int, success: Int)] = [:]
         var dayOrder: [String] = []
         for s in filtered {
             let d = Date(timeIntervalSince1970: s.ts)
-            let key = dayKeyFmt.string(from: d)
+            let key = SharedDateFormatters.dayKey(d)
             if dayMap[key] == nil {
                 dayOrder.append(key)
-                dayMap[key] = (dayLabelFmt.string(from: d), 0, 0)
+                dayMap[key] = (SharedDateFormatters.monthDaySlash(d), 0, 0)
             }
             dayMap[key]?.total += 1
             if s.ok { dayMap[key]?.success += 1 }
@@ -669,8 +663,8 @@ final class NetworkMetricsStore {
 
         let firstDate = Date(timeIntervalSince1970: filtered.first!.ts)
         let lastDate = Date(timeIntervalSince1970: filtered.last!.ts)
-        let firstLabel = dayLabelFmt.string(from: firstDate)
-        let lastLabel = dayLabelFmt.string(from: lastDate)
+        let firstLabel = SharedDateFormatters.monthDaySlash(firstDate)
+        let lastLabel = SharedDateFormatters.monthDaySlash(lastDate)
         let dateRange = firstLabel == lastLabel
             ? "数据范围 \(firstLabel) · 只统计 App 连接服务器时的采样"
             : "数据范围 \(firstLabel)–\(lastLabel) · 只统计 App 连接服务器时的采样"

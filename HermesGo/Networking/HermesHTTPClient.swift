@@ -396,6 +396,35 @@ final class HermesHTTPClient {
         return path
     }
 
+    /// Fetches remote image bytes via the authenticated ephemeral URLSession (carries login cookies and, for same-host URLs, Bearer headers).
+    func fetchImageData(from urlString: String) async throws -> Data {
+        let resolvedURL: URL
+        if urlString.hasPrefix("/") {
+            guard let base = baseURL,
+                  let url = URL(string: base.absoluteString + urlString) else {
+                throw HermesHTTPError.invalidURL
+            }
+            resolvedURL = url
+        } else if let url = URL(string: urlString) {
+            resolvedURL = url
+        } else {
+            throw HermesHTTPError.invalidURL
+        }
+
+        var req = URLRequest(url: resolvedURL, timeoutInterval: 25)
+        req.httpMethod = "GET"
+        req.setValue("image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        if authMode == .bearerToken, !bearerToken.isEmpty,
+           let baseHost = baseURL?.host?.lowercased(),
+           let targetHost = resolvedURL.host?.lowercased(),
+           baseHost == targetHost {
+            req.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+            req.setValue(bearerToken, forHTTPHeaderField: "X-Hermes-Session-Token")
+        }
+        let (data, _) = try await perform(req)
+        return data
+    }
+
     // MARK: - Cron Jobs (GET /api/cron/jobs returns a top-level JSON array)
 
     func fetchCronJobs() async throws -> [CronJobItem] {
@@ -478,18 +507,12 @@ final class HermesHTTPClient {
         if let num = raw as? Double {
             date = Date(timeIntervalSince1970: num)
         } else if let str = raw as? String, !str.isEmpty {
-            let iso1 = ISO8601DateFormatter()
-            iso1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            let iso2 = ISO8601DateFormatter()
-            iso2.formatOptions = [.withInternetDateTime]
-            date = iso1.date(from: str) ?? iso2.date(from: str)
+            date = SharedDateFormatters.parseISO8601(str)
         } else {
             date = nil
         }
         guard let date = date else { return raw as? String }
-        let fmt = DateFormatter()
-        fmt.dateFormat = "MM-dd HH:mm"
-        return fmt.string(from: date)
+        return SharedDateFormatters.monthDayTime(date)
     }
 
     // MARK: - Transcript Parser (Honors display_kind=hidden, display_content, inline images)

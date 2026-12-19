@@ -9,6 +9,7 @@ struct SidebarDrawerView: View {
     @State private var renamingSession: SessionSummary?
     @State private var renameDraft: String = ""
     @State private var showRenameSheet: Bool = false
+    @State private var sessionPendingDelete: SessionSummary?
 
     private let maxVisibleSessionsPerFolder = 5
 
@@ -186,6 +187,21 @@ struct SidebarDrawerView: View {
         .background(theme.sidebarBackground)
         .sheet(isPresented: $showRenameSheet) {
             renameSheetView
+        }
+        .alert(
+            "删除会话？",
+            isPresented: Binding(
+                get: { sessionPendingDelete != nil },
+                set: { if !$0 { sessionPendingDelete = nil } }
+            ),
+            presenting: sessionPendingDelete
+        ) { session in
+            Button("删除", role: .destructive) {
+                Task { await store.deleteSession(session) }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { session in
+            Text("将永久删除「\(session.displayTitle)」，此操作无法撤销。")
         }
         .onChange(of: store.isDrawerOpen) { isOpen in
             if isOpen && store.connectionState.isConnected {
@@ -382,7 +398,7 @@ struct SidebarDrawerView: View {
                             Task { await store.archiveSession(session, archived: session.archived != true) }
                         }
                         Button("删除", role: .destructive) {
-                            Task { await store.deleteSession(session) }
+                            sessionPendingDelete = session
                         }
                     } label: {
                         Image(systemName: "ellipsis")
@@ -391,7 +407,8 @@ struct SidebarDrawerView: View {
                     }
 
                     Button {
-                        Task { await store.deleteSession(session) }
+                        Haptic.light()
+                        sessionPendingDelete = session
                     } label: {
                         Image(systemName: "trash")
                             .font(.system(size: 12))

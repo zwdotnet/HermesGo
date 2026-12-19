@@ -15,7 +15,7 @@ final class HermesGoSnapshotTests: XCTestCase {
         add(attachment)
     }
 
-    func testCaptureV014Screens() throws {
+    func testCaptureV020Screens() throws {
         let app = XCUIApplication()
 
         // 1. Dark Chat bottom: verify exact left/right margins + full-width table + staged image (no ↓ pill at bottom)
@@ -85,6 +85,35 @@ final class HermesGoSnapshotTests: XCTestCase {
             app.buttons["sidebar_ping_button"].tap()
             app.swipeUp()
             capture("07_network_report_bottom")
+        }
+        app.terminate()
+
+        // 9. v0.2.0: Failed-message retry/remove controls + multi-select Clarify card
+        app.launchArguments = ["--uitest-demo", "--uitest-chat", "--uitest-failed-send"]
+        app.launch()
+        let retryBtn = app.buttons["retry_failed_message_button"]
+        XCTAssertTrue(retryBtn.waitForExistence(timeout: 12), "Retry button should appear for failed user messages")
+        XCTAssertTrue(app.buttons["dismiss_failed_message_button"].exists)
+
+        let choice1 = app.buttons["clarify_choice_q-targets_nginx error.log"]
+        let choice2 = app.buttons["clarify_choice_q-targets_docker logs"]
+        if choice1.waitForExistence(timeout: 4) && choice2.exists {
+            choice1.tap()
+            choice2.tap()
+        }
+        capture("08_chat_failed_retry_and_clarify")
+
+        let submitClarify = app.buttons["clarify_submit_button"]
+        if submitClarify.waitForExistence(timeout: 3) && submitClarify.isEnabled {
+            submitClarify.tap()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+            XCTAssertFalse(submitClarify.exists, "Clarify card should dismiss after submitting multi-select answers")
+        }
+
+        if retryBtn.waitForExistence(timeout: 3) {
+            retryBtn.tap()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+            XCTAssertFalse(retryBtn.exists, "Failed message retry button should clear after retry succeeds")
         }
         app.terminate()
     }

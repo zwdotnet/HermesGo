@@ -40,10 +40,12 @@ struct NativeChatListView<Content: View>: UIViewControllerRepresentable {
     let sessionKey: String
     let scrollRequestId: Int
     let scrollRequestAnimated: Bool
+    let scrollRequestOnlyIfPinned: Bool
     let backgroundColor: UIColor
     let horizontalInset: CGFloat
     let handle: ChatScrollHandle
     let onPinnedChanged: (Bool) -> Void
+    let onReadingScrollChanged: (Bool) -> Void
     let onContentWidthChanged: (CGFloat) -> Void
     let onBackgroundTap: () -> Void
     @ViewBuilder let content: () -> Content
@@ -55,6 +57,7 @@ struct NativeChatListView<Content: View>: UIViewControllerRepresentable {
             backgroundColor: backgroundColor
         )
         vc.onPinnedChanged = onPinnedChanged
+        vc.onReadingScrollChanged = onReadingScrollChanged
         vc.onContentWidthChanged = onContentWidthChanged
         vc.onBackgroundTap = onBackgroundTap
         vc.attach(to: handle)
@@ -63,6 +66,7 @@ struct NativeChatListView<Content: View>: UIViewControllerRepresentable {
 
     func updateUIViewController(_ uiViewController: ChatScrollViewController<Content>, context: Context) {
         uiViewController.onPinnedChanged = onPinnedChanged
+        uiViewController.onReadingScrollChanged = onReadingScrollChanged
         uiViewController.onContentWidthChanged = onContentWidthChanged
         uiViewController.onBackgroundTap = onBackgroundTap
         uiViewController.attach(to: handle)
@@ -71,7 +75,8 @@ struct NativeChatListView<Content: View>: UIViewControllerRepresentable {
             backgroundColor: backgroundColor,
             sessionKey: sessionKey,
             scrollRequestId: scrollRequestId,
-            scrollRequestAnimated: scrollRequestAnimated
+            scrollRequestAnimated: scrollRequestAnimated,
+            scrollRequestOnlyIfPinned: scrollRequestOnlyIfPinned
         )
     }
 }
@@ -89,6 +94,7 @@ final class ChatScrollViewController<Content: View>: UIViewController, UIScrollV
     private let hostVC: ChatContentHostingController<Content>
     private let horizontalInset: CGFloat
     private let pinThreshold: CGFloat = 44
+    private let scrollFreezeReleaseDelay: TimeInterval = 0.30 // Aligned with AI-HUB SCROLL_FREEZE_RELEASE_MS
 
     private var hostWidthConstraint: NSLayoutConstraint!
     private var hostHeightConstraint: NSLayoutConstraint!
@@ -97,6 +103,8 @@ final class ChatScrollViewController<Content: View>: UIViewController, UIScrollV
     private var lastScrollRequestId: Int = -1
     private var isPinnedToBottom: Bool = true
     private var lastReportedPinned: Bool = true
+    private var isReadingScrollActive: Bool = false
+    private var readingScrollReleaseWork: DispatchWorkItem?
     private var isUserInteracting: Bool = false
     private var isApplyingOffset: Bool = false
     private var isProgrammaticAnimating: Bool = false
@@ -109,6 +117,7 @@ final class ChatScrollViewController<Content: View>: UIViewController, UIScrollV
     private let initialBackgroundColor: UIColor
 
     var onPinnedChanged: ((Bool) -> Void)?
+    var onReadingScrollChanged: ((Bool) -> Void)?
     var onContentWidthChanged: ((CGFloat) -> Void)?
     var onBackgroundTap: (() -> Void)?
 
@@ -117,6 +126,10 @@ final class ChatScrollViewController<Content: View>: UIViewController, UIScrollV
         self.horizontalInset = horizontalInset
         self.initialBackgroundColor = backgroundColor
         super.init(nibName: nil, bundle: nil)
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
     }
 
     @available(*, unavailable)
@@ -147,6 +160,7 @@ final class ChatScrollViewController<Content: View>: UIViewController, UIScrollV
         scrollView.isDirectionalLockEnabled = true
         scrollView.delaysContentTouches = false
         scrollView.canCancelContentTouches = true
+        scrollView.keyboardDismissMode = .interactive
         scrollView.contentInsetAdjustmentBehavior = .never
         scrollView.contentInset = UIEdgeInsets(top: 12, left: 0, bottom: 18, right: 0)
         view.addSubview(scrollView)
@@ -250,7 +264,8 @@ final class ChatScrollViewController<Content: View>: UIViewController, UIScrollV
         backgroundColor: UIColor,
         sessionKey: String,
         scrollRequestId: Int,
-        scrollRequestAnimated: Bool
+        scrollRequestAnimated: Bool,
+        scrollRequestOnlyIfPinned: Bool
     ) {
         view.backgroundColor = backgroundColor
         scrollView.backgroundColor = backgroundColor
@@ -266,6 +281,7 @@ final class ChatScrollViewController<Content: View>: UIViewController, UIScrollV
         if sessionChanged {
             preserveAnchorOnNextResize = false
             isUserInteracting = false
+            setReadingScrollActive(false)
             // Cancel any leftover momentum from the previous session without blinking on new_session -> created id
             let isFirstMessagePromotion = (previousSession == "new_session" && !previousSession.isEmpty)
             isApplyingOffset = true
@@ -278,8 +294,10 @@ final class ChatScrollViewController<Content: View>: UIViewController, UIScrollV
         }
 
         if hasNewScrollRequest {
-            scrollToBottom(animated: scrollRequestAnimated)
-            return
+            if !scrollRequestOnlyIfPinned || (isPinnedToBottom && !isUserInteracting) {
+                scrollToBottom(animated: scrollRequestAnimated)
+                return
+            }
         }
 
         if preserveAnchorOnNextResize {
@@ -297,6 +315,7 @@ final class ChatScrollViewController<Content: View>: UIViewController, UIScrollV
     func scrollToBottom(animated: Bool) {
         preserveAnchorOnNextResize = false
         isUserInteracting = false
+        setReadingScrollActive(false)
         // Stop any active upward deceleration before jumping so UIKit never ignores the request.
         isApplyingOffset = true
         scrollView.setContentOffset(CGPoint(x: 0, y: scrollView.contentOffset.y), animated: false)
@@ -444,12 +463,36 @@ final class ChatScrollViewController<Content: View>: UIViewController, UIScrollV
         }
     }
 
+    private func setReadingScrollActive(_ active: Bool) {
+        readingScrollReleaseWork?.cancel()
+        readingScrollReleaseWork = nil
+        guard isReadingScrollActive != active else { return }
+        isReadingScrollActive = active
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.onReadingScrollChanged?(self.isReadingScrollActive)
+        }
+    }
+
+    private func scheduleReadingScrollRelease() {
+        readingScrollReleaseWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.readingScrollReleaseWork = nil
+            guard !self.isUserInteracting, !self.scrollView.isDragging, !self.scrollView.isDecelerating else { return }
+            self.setReadingScrollActive(false)
+        }
+        readingScrollReleaseWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + scrollFreezeReleaseDelay, execute: work)
+    }
+
     // MARK: - UIScrollViewDelegate & Gestures
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         isUserInteracting = true
         isProgrammaticAnimating = false
         preserveAnchorOnNextResize = false
+        setReadingScrollActive(true)
     }
 
     func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
@@ -460,12 +503,14 @@ final class ChatScrollViewController<Content: View>: UIViewController, UIScrollV
         if !decelerate {
             isUserInteracting = false
             setPinnedToBottom(distanceFromBottom <= pinThreshold)
+            scheduleReadingScrollRelease()
         }
     }
 
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
         isUserInteracting = false
         setPinnedToBottom(distanceFromBottom <= pinThreshold)
+        scheduleReadingScrollRelease()
     }
 
     func scrollViewDidScrollToTop(_ scrollView: UIScrollView) {

@@ -175,9 +175,7 @@ struct SessionSummary: Identifiable, Codable, Equatable {
         if diff < 3600 { return "\(Int(diff / 60))分钟" }
         if diff < 86400 { return "\(Int(diff / 3600))小时" }
         if diff < 86400 * 30 { return "\(Int(diff / 86400))天" }
-        let fmt = DateFormatter()
-        fmt.dateFormat = "MM/dd"
-        return fmt.string(from: Date(timeIntervalSince1970: ts))
+        return SharedDateFormatters.monthDaySlash(Date(timeIntervalSince1970: ts))
     }
 }
 
@@ -188,6 +186,7 @@ struct StagedImageAttachment: Identifiable, Equatable {
     var image: UIImage
     var serverPath: String?
     var mimeType: String
+    var compress: Bool
     var isUploading: Bool
     var errorMessage: String?
 
@@ -196,6 +195,7 @@ struct StagedImageAttachment: Identifiable, Equatable {
         image: UIImage,
         serverPath: String? = nil,
         mimeType: String = "image/jpeg",
+        compress: Bool = true,
         isUploading: Bool = true,
         errorMessage: String? = nil
     ) {
@@ -203,6 +203,7 @@ struct StagedImageAttachment: Identifiable, Equatable {
         self.image = image
         self.serverPath = serverPath
         self.mimeType = mimeType
+        self.compress = compress
         self.isUploading = isUploading
         self.errorMessage = errorMessage
     }
@@ -210,6 +211,7 @@ struct StagedImageAttachment: Identifiable, Equatable {
     static func == (lhs: StagedImageAttachment, rhs: StagedImageAttachment) -> Bool {
         lhs.id == rhs.id
             && lhs.serverPath == rhs.serverPath
+            && lhs.compress == rhs.compress
             && lhs.isUploading == rhs.isUploading
             && lhs.errorMessage == rhs.errorMessage
     }
@@ -347,6 +349,8 @@ struct ChatMessage: Identifiable, Equatable {
     var startedAt: Date?
     var sendStatus: MessageSendStatus?
     var sendStatusDetail: String?
+    var submissionId: String?
+    var attachmentRefs: [OutboxAttachmentRef]
 
     init(
         id: String = UUID().uuidString,
@@ -362,7 +366,9 @@ struct ChatMessage: Identifiable, Equatable {
         durationSeconds: Double? = nil,
         startedAt: Date? = nil,
         sendStatus: MessageSendStatus? = nil,
-        sendStatusDetail: String? = nil
+        sendStatusDetail: String? = nil,
+        submissionId: String? = nil,
+        attachmentRefs: [OutboxAttachmentRef] = []
     ) {
         self.id = id
         self.role = role
@@ -378,6 +384,8 @@ struct ChatMessage: Identifiable, Equatable {
         self.startedAt = startedAt
         self.sendStatus = sendStatus
         self.sendStatusDetail = sendStatusDetail
+        self.submissionId = submissionId
+        self.attachmentRefs = attachmentRefs
     }
 
     var hasProcess: Bool {
@@ -385,9 +393,7 @@ struct ChatMessage: Identifiable, Equatable {
     }
 
     var formattedTime: String {
-        let fmt = DateFormatter()
-        fmt.dateFormat = "HH:mm"
-        return fmt.string(from: timestamp)
+        SharedDateFormatters.hhmm(timestamp)
     }
 }
 

@@ -519,6 +519,20 @@ struct ClarifyCardView: View {
     let theme: AppTheme
     let onSubmit: ([String: String]) -> Void
     @State private var answers: [String: String] = [:]
+    @State private var multiAnswers: [String: Set<String>] = [:]
+
+    private var hasAnyAnswer: Bool {
+        for q in request.questions {
+            if q.multiSelect && !q.choices.isEmpty {
+                if !(multiAnswers[q.qid]?.isEmpty ?? true) { return true }
+            } else {
+                if !(answers[q.qid]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -532,18 +546,41 @@ struct ClarifyCardView: View {
 
             ForEach(request.questions) { q in
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(q.question)
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundColor(theme.textPrimary)
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(q.question)
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundColor(theme.textPrimary)
+                        if q.multiSelect && !q.choices.isEmpty {
+                            Text("多选")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundColor(theme.accent)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Capsule().fill(theme.accentSoft))
+                        }
+                    }
 
                     if !q.choices.isEmpty {
                         ForEach(q.choices, id: \.self) { choice in
-                            let selected = answers[q.qid] == choice
+                            let selected: Bool = q.multiSelect
+                                ? (multiAnswers[q.qid]?.contains(choice) ?? false)
+                                : (answers[q.qid] == choice)
                             Button {
-                                answers[q.qid] = choice
+                                Haptic.selection()
+                                if q.multiSelect {
+                                    var set = multiAnswers[q.qid] ?? []
+                                    if set.contains(choice) {
+                                        set.remove(choice)
+                                    } else {
+                                        set.insert(choice)
+                                    }
+                                    multiAnswers[q.qid] = set
+                                } else {
+                                    answers[q.qid] = choice
+                                }
                             } label: {
                                 HStack {
-                                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                    Image(systemName: choiceIcon(selected: selected, multiSelect: q.multiSelect))
                                         .foregroundColor(selected ? theme.accent : theme.textTertiary)
                                     Text(choice)
                                         .font(.system(size: 13))
@@ -558,6 +595,7 @@ struct ClarifyCardView: View {
                                 )
                             }
                             .buttonStyle(.plain)
+                            .accessibilityIdentifier("clarify_choice_\(q.qid)_\(choice)")
                         }
                     } else {
                         TextField("输入回答...", text: Binding(
@@ -573,16 +611,18 @@ struct ClarifyCardView: View {
             }
 
             Button {
-                onSubmit(answers)
+                onSubmit(buildSubmissionAnswers())
             } label: {
                 Text("提交回答")
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundColor(.white)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 10)
-                    .background(RoundedRectangle(cornerRadius: 10).fill(theme.accent))
+                    .background(RoundedRectangle(cornerRadius: 10).fill(hasAnyAnswer ? theme.accent : theme.accent.opacity(0.45)))
             }
             .buttonStyle(.plain)
+            .disabled(!hasAnyAnswer)
+            .accessibilityIdentifier("clarify_submit_button")
         }
         .padding(14)
         .background(theme.surface)
@@ -591,6 +631,29 @@ struct ClarifyCardView: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .stroke(theme.accent.opacity(0.4), lineWidth: 1)
         )
+    }
+
+    private func choiceIcon(selected: Bool, multiSelect: Bool) -> String {
+        if multiSelect {
+            return selected ? "checkmark.square.fill" : "square"
+        }
+        return selected ? "checkmark.circle.fill" : "circle"
+    }
+
+    private func buildSubmissionAnswers() -> [String: String] {
+        var result: [String: String] = [:]
+        for q in request.questions {
+            if q.multiSelect && !q.choices.isEmpty {
+                let pickedSet = multiAnswers[q.qid] ?? []
+                let ordered = q.choices.filter { pickedSet.contains($0) }
+                if !ordered.isEmpty {
+                    result[q.qid] = ordered.joined(separator: ", ")
+                }
+            } else if let text = answers[q.qid], !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                result[q.qid] = text
+            }
+        }
+        return result
     }
 }
 

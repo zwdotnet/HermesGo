@@ -22,6 +22,7 @@ struct ChatScreenView: View {
     @State private var sharePayload: SharePayload?
     @State private var previewImage: PreviewImagePayload?
     @State private var copiedMessageId: String?
+    @State private var sessionPendingDelete: SessionSummary?
 
     private var theme: AppTheme {
         AppTheme(isDark: colorScheme == .dark)
@@ -104,6 +105,21 @@ struct ChatScreenView: View {
         .fullScreenCover(item: $previewImage) { payload in
             FullscreenImageViewer(image: payload.image)
         }
+        .alert(
+            "删除会话？",
+            isPresented: Binding(
+                get: { sessionPendingDelete != nil },
+                set: { if !$0 { sessionPendingDelete = nil } }
+            ),
+            presenting: sessionPendingDelete
+        ) { session in
+            Button("删除", role: .destructive) {
+                Task { await store.deleteSession(session) }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { session in
+            Text("将永久删除「\(session.displayTitle)」，此操作无法撤销。")
+        }
     }
 
     // MARK: - Top Navigation Bar
@@ -163,7 +179,7 @@ struct ChatScreenView: View {
                     if let session = store.selectedSession {
                         Divider()
                         Button(role: .destructive) {
-                            Task { await store.deleteSession(session) }
+                            sessionPendingDelete = session
                         } label: {
                             Label("删除当前会话", systemImage: "trash")
                         }
@@ -314,11 +330,15 @@ struct ChatScreenView: View {
             sessionKey: sessionKey,
             scrollRequestId: store.scrollToBottomToken,
             scrollRequestAnimated: store.scrollToBottomAnimated,
+            scrollRequestOnlyIfPinned: store.scrollToBottomOnlyIfPinned,
             backgroundColor: UIColor(theme.background),
             horizontalInset: 18,
             handle: scrollHandle,
             onPinnedChanged: { pinned in
                 isPinnedToBottom = pinned
+            },
+            onReadingScrollChanged: { active in
+                store.setReadingScrollActive(active)
             },
             onContentWidthChanged: { width in
                 listContentWidth = width
@@ -447,7 +467,7 @@ struct ChatScreenView: View {
                             )
                     }
                     if let status = message.sendStatus {
-                        userSendStatusLabel(status, detail: message.sendStatusDetail)
+                        userSendStatusLabel(for: message, status: status)
                     }
                 }
             }
@@ -486,8 +506,13 @@ struct ChatScreenView: View {
                 }
 
                 if !message.text.isEmpty {
-                    MarkdownRendererView(markdown: message.text, theme: theme, contentWidth: listContentWidth)
-                        .equatable()
+                    MarkdownRendererView(
+                        markdown: message.text,
+                        theme: theme,
+                        contentWidth: listContentWidth,
+                        isStreaming: message.isStreaming
+                    )
+                    .equatable()
                 }
 
                 if let err = message.errorMessage, !err.isEmpty {
@@ -570,22 +595,17 @@ struct ChatScreenView: View {
                     .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(theme.border, lineWidth: 0.7))
             }
             .buttonStyle(.plain)
-        } else if let urlStr = item.remoteURL, let url = URL(string: urlStr) {
-            AsyncImage(url: url) { phase in
-                switch phase {
-                case .success(let image):
-                    image
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                        .frame(width: 96, height: 96)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                default:
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(theme.surfaceElevated)
-                        .frame(width: 96, height: 96)
-                        .overlay(Image(systemName: "photo").foregroundColor(theme.textTertiary))
+        } else if let urlStr = item.remoteURL, !urlStr.isEmpty {
+            AuthenticatedRemoteImageView(
+                urlString: urlStr,
+                theme: theme,
+                loadData: { targetURL in
+                    try await store.http.fetchImageData(from: targetURL)
+                },
+                onPreview: { uiImg in
+                    previewImage = PreviewImagePayload(image: uiImg)
                 }
-            }
+            )
         }
     }
 
@@ -602,7 +622,11 @@ struct ChatScreenView: View {
                                 ZStack(alignment: .topTrailing) {
                                     Button {
                                         Haptic.light()
-                                        previewImage = PreviewImagePayload(image: item.image)
+                                        if item.errorMessage != nil && !item.isUploading {
+                                            Task { await store.retryUploadStagedImage(item) }
+                                        } else {
+                                            previewImage = PreviewImagePayload(image: item.image)
+                                        }
                                     } label: {
                                         Image(uiImage: item.image)
                                             .resizable()
@@ -611,7 +635,7 @@ struct ChatScreenView: View {
                                             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                                             .overlay(
                                                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                    .stroke(theme.border, lineWidth: 0.7)
+                                                    .stroke(item.errorMessage != nil ? theme.dangerRed.opacity(0.85) : theme.border, lineWidth: item.errorMessage != nil ? 1.2 : 0.7)
                                             )
                                             .overlay(
                                                 Group {
@@ -622,6 +646,19 @@ struct ChatScreenView: View {
                                                                 ProgressView()
                                                                     .progressViewStyle(CircularProgressViewStyle(tint: .white))
                                                                     .scaleEffect(0.8)
+                                                            )
+                                                    } else if item.errorMessage != nil {
+                                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                            .fill(Color.black.opacity(0.58))
+                                                            .overlay(
+                                                                VStack(spacing: 2) {
+                                                                    Image(systemName: "arrow.clockwise")
+                                                                        .font(.system(size: 13, weight: .semibold))
+                                                                        .foregroundColor(.white)
+                                                                    Text("重试")
+                                                                        .font(.system(size: 10, weight: .medium))
+                                                                        .foregroundColor(.white)
+                                                                }
                                                             )
                                                     }
                                                 }
@@ -932,32 +969,71 @@ struct ChatScreenView: View {
     }
 
     @ViewBuilder
-    private func userSendStatusLabel(_ status: MessageSendStatus, detail: String?) -> some View {
-        HStack(spacing: 4) {
-            switch status {
-            case .sending:
-                ProgressView()
-                    .scaleEffect(0.52)
-                    .frame(width: 11, height: 11)
-                Text("发送中…")
-                    .foregroundColor(theme.textTertiary)
-            case .queued:
-                Image(systemName: "clock")
-                    .font(.system(size: 10))
-                    .foregroundColor(theme.warningAmber)
-                Text("排队中，等待当前步骤完成")
-                    .foregroundColor(theme.textTertiary)
-            case .failed:
-                Image(systemName: "exclamationmark.circle")
-                    .font(.system(size: 10.5))
-                    .foregroundColor(theme.dangerRed)
-                let suffix = (detail ?? "").isEmpty ? "" : "：\(detail!)"
-                Text("发送失败\(suffix)")
-                    .foregroundColor(theme.dangerRed)
-                    .lineLimit(2)
+    private func userSendStatusLabel(for message: ChatMessage, status: MessageSendStatus) -> some View {
+        VStack(alignment: .trailing, spacing: 5) {
+            HStack(spacing: 4) {
+                switch status {
+                case .sending:
+                    ProgressView()
+                        .scaleEffect(0.52)
+                        .frame(width: 11, height: 11)
+                    Text("发送中…")
+                        .foregroundColor(theme.textTertiary)
+                case .queued:
+                    Image(systemName: "clock")
+                        .font(.system(size: 10))
+                        .foregroundColor(theme.warningAmber)
+                    Text("排队中，等待当前步骤完成")
+                        .foregroundColor(theme.textTertiary)
+                case .failed:
+                    Image(systemName: "exclamationmark.circle")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(theme.dangerRed)
+                    let suffix = (message.sendStatusDetail ?? "").isEmpty ? "" : "：\(message.sendStatusDetail!)"
+                    Text("发送失败\(suffix)")
+                        .foregroundColor(theme.dangerRed)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.trailing)
+                }
+            }
+            .font(.system(size: 11.5))
+
+            if status == .failed {
+                HStack(spacing: 8) {
+                    Button {
+                        Haptic.light()
+                        Task { await store.retryFailedMessage(message) }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text("重试")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundColor(theme.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(theme.accentSoft))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("retry_failed_message_button")
+
+                    Button {
+                        Haptic.light()
+                        store.dismissFailedMessage(message)
+                    } label: {
+                        Text("移除")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(theme.textSecondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(theme.surfaceElevated))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("dismiss_failed_message_button")
+                }
             }
         }
-        .font(.system(size: 11.5))
         .padding(.trailing, 4)
         .accessibilityIdentifier("message_send_status_\(status.rawValue)")
     }

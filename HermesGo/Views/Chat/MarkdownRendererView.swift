@@ -54,6 +54,7 @@ struct MarkdownRendererView: View, Equatable {
     let markdown: String
     let theme: AppTheme
     var contentWidth: CGFloat = max(280, UIScreen.main.bounds.width - 36)
+    var isStreaming: Bool = false
     @State private var fullscreenTable: FullscreenTablePayload?
     @State private var copiedBlockId: Int?
 
@@ -61,6 +62,7 @@ struct MarkdownRendererView: View, Equatable {
         lhs.markdown == rhs.markdown
             && lhs.theme.isDark == rhs.theme.isDark
             && abs(lhs.contentWidth - rhs.contentWidth) < 0.5
+            && lhs.isStreaming == rhs.isStreaming
     }
 
     private static let blockCache: NSCache<NSString, CachedMarkdownBlocks> = {
@@ -79,12 +81,15 @@ struct MarkdownRendererView: View, Equatable {
     private static let brRegex = try? NSRegularExpression(pattern: #"(?i)<br\s*/?>"#)
 
     private var cachedBlocks: [MarkdownBlock] {
+        // Bypass block cache while streaming so transient deltas never evict settled history messages.
+        if isStreaming {
+            return Self.parse(markdown)
+        }
         let key = markdown as NSString
         if let hit = Self.blockCache.object(forKey: key) {
             return hit.blocks
         }
         let parsed = Self.parse(markdown)
-        // Avoid caching tiny transient single-character streaming deltas
         if markdown.count >= 4 {
             Self.blockCache.setObject(CachedMarkdownBlocks(parsed), forKey: key)
         }
@@ -391,7 +396,7 @@ struct MarkdownRendererView: View, Equatable {
             }
             // Fix leftover literal **「...」** / **（...）** that CommonMark flanking rules skipped
             Self.applyFallbackCJKInlineEmphasis(&attr)
-            if cleaned.count >= 2 && cleaned.count < 2000 {
+            if !isStreaming && cleaned.count >= 2 && cleaned.count < 2000 {
                 Self.inlineCache.setObject(CachedInlineAttr(attr), forKey: cacheKey)
             }
             return Text(attr)

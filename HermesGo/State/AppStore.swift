@@ -74,6 +74,7 @@ final class AppStore: ObservableObject {
     @Published var activeExecutionGeneration: Int = 0
     @Published var scrollToBottomToken: Int = 0
     var scrollToBottomAnimated: Bool = false
+    var scrollToBottomOnlyIfPinned: Bool = false
     @Published var isLoadingSessions: Bool = false
     @Published var isLoadingMessages: Bool = false
     @Published var sessionSearchText: String = ""
@@ -85,7 +86,12 @@ final class AppStore: ObservableObject {
 
     // MARK: - Chat State
     @Published var messages: [ChatMessage] = []
-    @Published var composerText: String = ""
+    @Published var composerText: String = "" {
+        didSet {
+            guard !isDemoMode, !isRestoringDraft else { return }
+            LocalDraftOutboxStore.shared.saveDraft(composerText, for: currentDraftKey)
+        }
+    }
     @Published var isStreaming: Bool = false
     @Published var activeTurnStartedAt: Date?
     @Published var statusLine: String?
@@ -153,6 +159,28 @@ final class AppStore: ObservableObject {
     private let maxCachedSessions = 16
     private var sessionOpenToken: Int = 0
 
+    // MARK: - Streaming Coalescer, Draft Restoration & Watchdog
+    private var isRestoringDraft: Bool = false
+    private var pendingDeltaText: String = ""
+    private var pendingDeltaReasoning: String = ""
+    private var deltaFlushTask: Task<Void, Never>?
+    private var isReadingScrollFrozen: Bool = false
+    private let streamFlushIntervalNs: UInt64 = 33_000_000 // ~30fps (aligned with AI-HUB 32ms cadence)
+
+    private var lastStreamEventAt: Date?
+    private var lastWatchdogReconcileAt: Date = .distantPast
+    private var streamWatchdogTask: Task<Void, Never>?
+    private var isReconcilingSession: Bool = false
+    private var enteredBackgroundAt: Date?
+    private let streamWatchdogTickNs: UInt64 = 5_000_000_000 // 5s (AI-HUB STREAM_WATCHDOG_TICK_MS)
+    private let streamStalledThreshold: TimeInterval = 18.0   // 18s (AI-HUB STREAM_STALLED_MS)
+    private let streamSilentThreshold: TimeInterval = 35.0    // 35s (AI-HUB STREAM_SILENT_MS)
+    private let streamReconcileInterval: TimeInterval = 15.0  // 15s (AI-HUB STREAM_CONNECTED_FALLBACK_POLL_MS)
+
+    var currentDraftKey: String {
+        LocalDraftOutboxStore.draftKey(serverId: activeServerId, sessionId: selectedSessionId)
+    }
+
     var activeServer: ServerProfile? {
         servers.first(where: { $0.id == activeServerId }) ?? servers.first
     }
@@ -188,6 +216,10 @@ final class AppStore: ObservableObject {
 
     var hasReadyStagedImages: Bool {
         stagedImages.contains(where: { $0.serverPath != nil && !$0.isUploading })
+    }
+
+    var hasFailedStagedImages: Bool {
+        stagedImages.contains(where: { $0.errorMessage != nil && !$0.isUploading })
     }
 
     static func shortModelName(_ model: String) -> String {
@@ -322,9 +354,11 @@ final class AppStore: ObservableObject {
         setupWebSocketCallbacks()
 
         if demoMode {
+            LocalDraftOutboxStore.shared.isDemoMode = true
             seedDemoData()
         } else {
-            AppLogger.shared.info("App", "HermesGo v0.1.4 (5) launched")
+            AppLogger.shared.info("App", "HermesGo \(AppVersion.fullDisplayString) launched")
+            restoreDraft(for: currentDraftKey)
             startNetworkMonitor()
             if let server = activeServer {
                 Task { await connect(to: server, userInitiated: true) }
@@ -487,7 +521,12 @@ final class AppStore: ObservableObject {
         switch phase {
         case .active:
             isInBackground = false
+            let backgroundDuration = enteredBackgroundAt.map { Date().timeIntervalSince($0) } ?? 0
+            enteredBackgroundAt = nil
             ws.setPausedForBackground(false)
+            if isStreaming {
+                startStreamWatchdogIfNeeded()
+            }
             guard shouldAutoReconnect, let server = activeServer else { return }
             if !ws.isConnected || !connectionState.isConnected {
                 reconnectAttempt = 0
@@ -495,11 +534,16 @@ final class AppStore: ObservableObject {
             } else {
                 // Verify socket didn't silently die while suspended in background
                 let connectedBefore = self.lastConnectedAt
+                let needsReconcile = self.isStreaming || (self.selectedSessionId != nil && backgroundDuration >= 10)
                 Task {
                     do {
                         let ms = try await ws.sendProtocolPing(timeoutSeconds: 3)
                         telemetry.recordSuccess(ms)
                         AppLogger.shared.net("App", "foreground resume ping ok (\(ms) ms)")
+                        if needsReconcile {
+                            await reconcileActiveSession(forceReconnectIfUnhealthy: false)
+                            await refreshActiveSessionStatuses()
+                        }
                     } catch {
                         // Ignore failure from a socket that was already replaced by NWPath/auto-reconnect
                         guard self.lastConnectedAt == connectedBefore else { return }
@@ -513,7 +557,11 @@ final class AppStore: ObservableObject {
             }
         case .background:
             isInBackground = true
+            enteredBackgroundAt = Date()
             ws.setPausedForBackground(true)
+            stopStreamWatchdog()
+            flushCurrentDraftImmediately()
+            LocalDraftOutboxStore.shared.flush()
             reconnectTask?.cancel()
             reconnectTask = nil
             pathDebounceTask?.cancel()
@@ -625,6 +673,8 @@ final class AppStore: ObservableObject {
 
     func deleteServer(_ profile: ServerProfile) {
         KeychainStore.delete(forKey: profile.keychainSecretKey)
+        LocalDraftOutboxStore.shared.removeAllDrafts(forServer: profile.id)
+        LocalDraftOutboxStore.shared.removeAllOutboxEntries(forServer: profile.id)
         servers.removeAll(where: { $0.id == profile.id })
         if activeServerId == profile.id {
             activeServerId = servers.first?.id
@@ -688,14 +738,19 @@ final class AppStore: ObservableObject {
 
         let secret = overrideSecret ?? KeychainStore.load(forKey: profile.keychainSecretKey) ?? ""
         let serverChanged = (activeServerId != profile.id)
+        if serverChanged {
+            flushCurrentDraftImmediately()
+        }
         activeServerId = profile.id
         if serverChanged {
             clearSessionCache()
+            RemoteImageMemoryCache.shared.clear()
             hasLoadedArchivedOnce = false
             hasExistingAuthCookie = false
             runningSessionIds.removeAll()
             unreadSessionIds.removeAll()
             http.clearCookies()
+            restoreDraft(for: currentDraftKey)
         }
         if overrideSecret != nil {
             hasExistingAuthCookie = false
@@ -763,7 +818,7 @@ final class AppStore: ObservableObject {
             Task { await refreshActiveSessionStatuses() }
 
             if let existing = selectedSessionId {
-                Task { await attachRuntimeSession(storedId: existing, showError: false) }
+                Task { await reconcileAfterReconnect(sessionId: existing) }
             }
         } catch let httpErr as HermesHTTPError {
             telemetry.lastErrorSummary = httpErr.localizedDescription
@@ -797,6 +852,8 @@ final class AppStore: ObservableObject {
         pathDebounceTask = nil
         sessionsRefreshDebounceTask?.cancel()
         sessionsRefreshDebounceTask = nil
+        discardPendingStreamDeltas()
+        stopStreamWatchdog()
         cancelInFlightAttachTasks()
         reconnectAttempt = 0
         hasExistingAuthCookie = false
@@ -1033,9 +1090,271 @@ final class AppStore: ObservableObject {
         sessionCacheOrder.removeAll()
     }
 
-    func requestScrollToBottom(animated: Bool = false) {
+    func requestScrollToBottom(animated: Bool = false, onlyIfPinned: Bool = false) {
         scrollToBottomAnimated = animated
+        scrollToBottomOnlyIfPinned = onlyIfPinned
         scrollToBottomToken &+= 1
+    }
+
+    // MARK: - Streaming Delta Coalescer & Reading-Scroll Freeze (P0-1)
+
+    func setReadingScrollActive(_ active: Bool) {
+        isReadingScrollFrozen = active
+        if !active && (!pendingDeltaText.isEmpty || !pendingDeltaReasoning.isEmpty) {
+            flushPendingStreamDeltas()
+        }
+    }
+
+    private func enqueueStreamDelta(text: String? = nil, reasoning: String? = nil) {
+        if let text = text, !text.isEmpty {
+            pendingDeltaText += text
+        }
+        if let reasoning = reasoning, !reasoning.isEmpty {
+            pendingDeltaReasoning += reasoning
+        }
+        guard !isReadingScrollFrozen else { return }
+        guard deltaFlushTask == nil else { return }
+        let interval = streamFlushIntervalNs
+        deltaFlushTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: interval)
+            guard !Task.isCancelled else { return }
+            self?.flushPendingStreamDeltas()
+        }
+    }
+
+    private func flushPendingStreamDeltas() {
+        deltaFlushTask?.cancel()
+        deltaFlushTask = nil
+        guard !pendingDeltaText.isEmpty || !pendingDeltaReasoning.isEmpty else { return }
+        let textChunk = pendingDeltaText
+        let reasoningChunk = pendingDeltaReasoning
+        pendingDeltaText = ""
+        pendingDeltaReasoning = ""
+
+        let idx = ensureStreamingAssistantMessage()
+        if !textChunk.isEmpty {
+            messages[idx].text += textChunk
+            statusLine = nil
+        }
+        if !reasoningChunk.isEmpty {
+            messages[idx].reasoning += reasoningChunk
+        }
+    }
+
+    private func discardPendingStreamDeltas() {
+        deltaFlushTask?.cancel()
+        deltaFlushTask = nil
+        pendingDeltaText = ""
+        pendingDeltaReasoning = ""
+        isReadingScrollFrozen = false
+    }
+
+    // MARK: - Persistent Draft Helpers (P0-2)
+
+    private func flushCurrentDraftImmediately() {
+        guard !isDemoMode else { return }
+        LocalDraftOutboxStore.shared.saveDraft(composerText, for: currentDraftKey, immediate: true)
+    }
+
+    private func restoreDraft(for key: String) {
+        guard !isDemoMode else { return }
+        let saved = LocalDraftOutboxStore.shared.loadDraft(for: key)
+        if composerText != saved {
+            isRestoringDraft = true
+            composerText = saved
+            isRestoringDraft = false
+        }
+    }
+
+    // MARK: - Streaming Watchdog & Reconciliation (P0-3)
+
+    private func startStreamWatchdogIfNeeded() {
+        guard !isDemoMode, !isInBackground, isStreaming else { return }
+        if lastStreamEventAt == nil {
+            lastStreamEventAt = Date()
+        }
+        guard streamWatchdogTask == nil else { return }
+        let tickNs = streamWatchdogTickNs
+        streamWatchdogTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: tickNs)
+                guard !Task.isCancelled, let self = self else { return }
+                await self.runStreamWatchdogTick()
+            }
+        }
+    }
+
+    private func stopStreamWatchdog() {
+        streamWatchdogTask?.cancel()
+        streamWatchdogTask = nil
+        lastStreamEventAt = nil
+    }
+
+    private func runStreamWatchdogTick() async {
+        guard !isDemoMode, !isInBackground, isStreaming else {
+            stopStreamWatchdog()
+            return
+        }
+        // Waiting on human approval or clarify is not a stalled stream.
+        guard pendingApprovals.isEmpty, pendingClarifies.isEmpty else { return }
+        guard !isReconcilingSession else { return }
+
+        let now = Date()
+        let referenceTime = lastStreamEventAt ?? activeTurnStartedAt ?? now
+        let silentFor = now.timeIntervalSince(referenceTime)
+        let sinceLastReconcile = now.timeIntervalSince(lastWatchdogReconcileAt)
+
+        if silentFor >= streamSilentThreshold && sinceLastReconcile >= streamReconcileInterval {
+            AppLogger.shared.warn("Watchdog", "stream silent for \(Int(silentFor))s, verifying WS and reconciling")
+            await reconcileActiveSession(forceReconnectIfUnhealthy: true)
+        } else if silentFor >= streamStalledThreshold && sinceLastReconcile >= streamReconcileInterval {
+            AppLogger.shared.warn("Watchdog", "stream stalled for \(Int(silentFor))s, reconciling via session.resume")
+            await reconcileActiveSession(forceReconnectIfUnhealthy: false)
+        }
+    }
+
+    private func reconcileAfterReconnect(sessionId: String) async {
+        _ = await attachRuntimeSession(storedId: sessionId, showError: false)
+        guard selectedSessionId == sessionId else { return }
+        if !isStreaming {
+            await refreshTranscriptForCurrentSession(sessionId: sessionId, onlyIfPinned: true)
+        }
+    }
+
+    func reconcileActiveSession(forceReconnectIfUnhealthy: Bool) async {
+        guard !isDemoMode, !isReconcilingSession, let sid = selectedSessionId else { return }
+        isReconcilingSession = true
+        lastWatchdogReconcileAt = Date()
+        defer { isReconcilingSession = false }
+
+        if !ws.isConnected {
+            if let server = activeServer, shouldAutoReconnect {
+                await connect(to: server, userInitiated: false, silentToast: true)
+            }
+            return
+        }
+
+        if forceReconnectIfUnhealthy {
+            do {
+                let ms = try await ws.sendProtocolPing(timeoutSeconds: 2.5)
+                telemetry.recordSuccess(ms)
+            } catch {
+                AppLogger.shared.warn("Watchdog", "WS ping failed during silent stream: \(error.localizedDescription), reconnecting")
+                if let server = activeServer, shouldAutoReconnect {
+                    reconnectAttempt = 0
+                    await connect(to: server, userInitiated: false, silentToast: true)
+                }
+                return
+            }
+        }
+
+        let wasStreaming = isStreaming
+        var params: [String: Any] = [
+            "session_id": sid,
+            "omit_messages": true
+        ]
+        if let profile = activeServer?.profileName, !profile.isEmpty {
+            params["profile"] = profile
+        }
+        do {
+            let res = try await ws.request(method: "session.resume", params: params, timeoutSeconds: 12, quietLog: true)
+            guard selectedSessionId == sid else { return }
+            let runtimeId = (res["session_id"] as? String) ?? sid
+            activeRuntimeSessionId = runtimeId
+            if let rev = res["revision"] as? Int {
+                activeSessionRevision = rev
+            }
+            if let gen = res["execution_generation"] as? Int {
+                activeExecutionGeneration = gen
+            }
+            if let info = res["info"] as? [String: Any] {
+                applySessionLiveInfo(info)
+            }
+            if let prompts = res["prompts"] as? [[String: Any]] {
+                for p in prompts { ingestCanonicalPendingPrompt(p, sessionId: runtimeId) }
+            }
+            let serverRunning = (res["running"] as? Bool) ?? false
+            if serverRunning {
+                isStreaming = true
+                runningSessionIds.insert(sid)
+                runningSessionIds.insert(runtimeId)
+                startStreamWatchdogIfNeeded()
+            } else {
+                flushPendingStreamDeltas()
+                if let idx = currentStreamingMessageIndex() {
+                    messages[idx].isStreaming = false
+                }
+                isStreaming = false
+                statusLine = nil
+                activeTurnStartedAt = nil
+                lastStreamMessageId = nil
+                runningSessionIds.remove(sid)
+                runningSessionIds.remove(runtimeId)
+                stopStreamWatchdog()
+                if wasStreaming {
+                    AppLogger.shared.info("Watchdog", "session completed while silent/backgrounded, syncing transcript sid=\(sid.prefix(16))")
+                }
+                await refreshTranscriptForCurrentSession(sessionId: sid, onlyIfPinned: true)
+                scheduleRefreshSessions()
+            }
+        } catch {
+            AppLogger.shared.warn("Watchdog", "reconcile session.resume failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func refreshTranscriptForCurrentSession(sessionId: String, onlyIfPinned: Bool) async {
+        do {
+            let loaded = try await http.fetchSessionMessages(sessionId: sessionId)
+            guard selectedSessionId == sessionId, lastStreamMessageId == nil else { return }
+            let merged = mergeOutboxEntries(into: loaded, sessionId: sessionId)
+            cacheMessages(merged, for: sessionId)
+            let changed = (merged.count != messages.count)
+                || (merged.last?.id != messages.last?.id)
+                || (merged.last?.text != messages.last?.text)
+                || (merged.last?.reasoning != messages.last?.reasoning)
+                || (merged.last?.toolCalls.count != messages.last?.toolCalls.count)
+                || (merged.last?.durationSeconds != messages.last?.durationSeconds)
+            if changed {
+                messages = merged
+                updateTurnCount()
+                requestScrollToBottom(animated: false, onlyIfPinned: onlyIfPinned)
+            }
+        } catch {
+            AppLogger.shared.warn("Session", "background transcript sync failed sid=\(sessionId.prefix(16)): \(error.localizedDescription)")
+        }
+    }
+
+    private func mergeOutboxEntries(into serverMessages: [ChatMessage], sessionId: String) -> [ChatMessage] {
+        let pending = LocalDraftOutboxStore.shared.entries(forServer: activeServerId, sessionId: sessionId)
+        guard !pending.isEmpty else { return serverMessages }
+        var combined = serverMessages
+        let recentUserTexts = Set(
+            serverMessages
+                .suffix(8)
+                .filter { $0.role == .user }
+                .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+        )
+        for entry in pending {
+            let trimmed = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && recentUserTexts.contains(trimmed) {
+                LocalDraftOutboxStore.shared.removeOutboxEntry(id: entry.id)
+                continue
+            }
+            if combined.contains(where: { $0.id == entry.id || ($0.submissionId != nil && $0.submissionId == entry.submissionId) }) {
+                continue
+            }
+            combined.append(ChatMessage(
+                id: entry.id,
+                role: .user,
+                text: entry.text,
+                timestamp: Date(timeIntervalSince1970: entry.createdAt),
+                sendStatus: entry.state == .sending ? .sending : .failed,
+                sendStatusDetail: entry.lastError,
+                submissionId: entry.submissionId,
+                attachmentRefs: entry.attachments
+            ))
+        }
+        return combined
     }
 
     private func resolveActiveTurnStart(for sessionId: String?) -> Date {
@@ -1052,6 +1371,9 @@ final class AppStore: ObservableObject {
     }
 
     func startNewSession(cwd: String? = nil) {
+        flushCurrentDraftImmediately()
+        discardPendingStreamDeltas()
+        stopStreamWatchdog()
         sessionOpenToken &+= 1
         activeOverlay = .none
         withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.88)) {
@@ -1074,10 +1396,16 @@ final class AppStore: ObservableObject {
         } else if selectedWorkspaceCwd.isEmpty && !defaultWorkspaceCwd.isEmpty {
             selectedWorkspaceCwd = defaultWorkspaceCwd
         }
+        restoreDraft(for: currentDraftKey)
     }
 
     func openSession(id: String) async {
         let isSameSession = (selectedSessionId == id && !messages.isEmpty)
+        if !isSameSession {
+            flushCurrentDraftImmediately()
+            discardPendingStreamDeltas()
+            stopStreamWatchdog()
+        }
         sessionOpenToken &+= 1
         let myToken = sessionOpenToken
 
@@ -1086,6 +1414,9 @@ final class AppStore: ObservableObject {
             isDrawerOpen = false
         }
         selectedSessionId = id
+        if !isSameSession {
+            restoreDraft(for: currentDraftKey)
+        }
         markSessionRead(id)
         if !isSameSession {
             activeRuntimeSessionId = nil
@@ -1097,6 +1428,9 @@ final class AppStore: ObservableObject {
             lastStreamMessageId = nil
             isStreaming = runningSessionIds.contains(id)
             activeTurnStartedAt = isStreaming ? resolveActiveTurnStart(for: id) : nil
+            if isStreaming {
+                startStreamWatchdogIfNeeded()
+            }
             usage = SessionUsage()
         }
 
@@ -1143,8 +1477,9 @@ final class AppStore: ObservableObject {
 
         let start = DispatchTime.now().uptimeNanoseconds
         do {
-            let loaded = try await http.fetchSessionMessages(sessionId: id)
+            let rawLoaded = try await http.fetchSessionMessages(sessionId: id)
             guard sessionOpenToken == myToken, selectedSessionId == id, lastStreamMessageId == nil else { return }
+            let loaded = mergeOutboxEntries(into: rawLoaded, sessionId: id)
             let elapsed = max(1, Int((Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000.0).rounded()))
             cacheMessages(loaded, for: id)
             let changed = (loaded.count != messages.count)
@@ -1209,10 +1544,17 @@ final class AppStore: ObservableObject {
                         if self.activeTurnStartedAt == nil {
                             self.activeTurnStartedAt = self.resolveActiveTurnStart(for: storedId)
                         }
+                        self.startStreamWatchdogIfNeeded()
                     } else {
+                        self.flushPendingStreamDeltas()
+                        if let idx = self.currentStreamingMessageIndex() {
+                            self.messages[idx].isStreaming = false
+                        }
+                        self.lastStreamMessageId = nil
                         self.runningSessionIds.remove(storedId)
                         self.runningSessionIds.remove(runtimeId)
                         self.activeTurnStartedAt = nil
+                        self.stopStreamWatchdog()
                     }
                 }
                 if let info = res["info"] as? [String: Any] {
@@ -1260,6 +1602,10 @@ final class AppStore: ObservableObject {
         }
         do {
             try await http.deleteSession(sessionId: session.id)
+            LocalDraftOutboxStore.shared.clearDraft(for: LocalDraftOutboxStore.draftKey(serverId: activeServerId, sessionId: session.id))
+            for entry in LocalDraftOutboxStore.shared.entries(forServer: activeServerId, sessionId: session.id) {
+                LocalDraftOutboxStore.shared.removeOutboxEntry(id: entry.id)
+            }
             if selectedSessionId == session.id {
                 startNewSession()
             }
@@ -1304,12 +1650,20 @@ final class AppStore: ObservableObject {
             showToast("图片仍在上传中，请稍候")
             return
         }
+        guard !hasFailedStagedImages else {
+            showToast("有图片上传失败，请点击缩略图重试或移除")
+            return
+        }
         guard !trimmed.isEmpty || hasReadyStagedImages else { return }
         activeOverlay = .none
 
         let outgoingText = trimmed
         let readyImages = stagedImages.filter { $0.serverPath != nil }
+        let draftKey = currentDraftKey
+        isRestoringDraft = true
         composerText = ""
+        isRestoringDraft = false
+        LocalDraftOutboxStore.shared.clearDraft(for: draftKey)
         stagedImages = []
 
         if outgoingText.hasPrefix("/") && readyImages.isEmpty {
@@ -1339,6 +1693,11 @@ final class AppStore: ObservableObject {
         sessionOpenToken &+= 1
         isLoadingMessages = false
 
+        let submissionId = UUID().uuidString.lowercased()
+        let attachmentRefs = readyImages.compactMap { item -> OutboxAttachmentRef? in
+            guard let path = item.serverPath else { return nil }
+            return OutboxAttachmentRef(path: path, mime: item.mimeType)
+        }
         let localImages = readyImages.map { ChatImageItem(imageData: $0.image.jpegData(compressionQuality: 0.7)) }
         let nowDate = Date()
         let userMsg = ChatMessage(
@@ -1346,7 +1705,9 @@ final class AppStore: ObservableObject {
             text: outgoingText,
             timestamp: nowDate,
             images: localImages,
-            sendStatus: .sending
+            sendStatus: .sending,
+            submissionId: submissionId,
+            attachmentRefs: attachmentRefs
         )
         let wasAlreadyStreaming = isStreaming
         var addedAssistantId: String? = nil
@@ -1358,24 +1719,140 @@ final class AppStore: ObservableObject {
             batch.append(assistantMsg)
             isStreaming = true
             activeTurnStartedAt = nowDate
+            lastStreamEventAt = nowDate
             statusLine = nil
+            startStreamWatchdogIfNeeded()
         }
         messages.append(contentsOf: batch)
         updateTurnCount()
         requestScrollToBottom(animated: false)
 
-        guard let runtimeId = await ensureLiveSession() else {
-            messages.removeAll { $0.id == userMsg.id || (addedAssistantId != nil && $0.id == addedAssistantId) }
-            if !wasAlreadyStreaming {
-                isStreaming = false
-                activeTurnStartedAt = nil
-                statusLine = nil
-                lastStreamMessageId = nil
+        LocalDraftOutboxStore.shared.recordSending(OutboxEntry(
+            id: userMsg.id,
+            submissionId: submissionId,
+            serverId: activeServerId?.uuidString ?? "default",
+            sessionId: selectedSessionId ?? "__new__",
+            text: outgoingText,
+            attachments: attachmentRefs,
+            createdAt: nowDate.timeIntervalSince1970,
+            state: .sending,
+            lastError: nil
+        ))
+
+        await submitUserMessage(
+            msgId: userMsg.id,
+            submissionId: submissionId,
+            text: outgoingText,
+            attachmentRefs: attachmentRefs,
+            addedAssistantId: addedAssistantId,
+            wasAlreadyStreaming: wasAlreadyStreaming
+        )
+    }
+
+    func retryFailedMessage(_ message: ChatMessage) async {
+        guard message.role == .user, message.sendStatus == .failed else { return }
+        if isDemoMode {
+            if let idx = messages.lastIndex(where: { $0.id == message.id }) {
+                messages[idx].sendStatus = nil
+                messages[idx].sendStatusDetail = nil
             }
+            messages.append(ChatMessage(
+                role: .assistant,
+                text: "已重发并收到：「\(message.text.isEmpty ? "图片" : message.text)」（演示模式）。",
+                tokenCount: 640
+            ))
             updateTurnCount()
-            composerText = outgoingText
-            stagedImages = readyImages
+            requestScrollToBottom(animated: true)
+            showToast("重试发送成功")
             return
+        }
+
+        if !ws.isConnected, let server = activeServer {
+            await connect(to: server, userInitiated: true, silentToast: true)
+        }
+        guard ws.isConnected else {
+            if let idx = messages.lastIndex(where: { $0.id == message.id }) {
+                messages[idx].sendStatusDetail = "当前未连接到 Hermes"
+            }
+            showToast("当前未连接到 Hermes")
+            return
+        }
+
+        let submissionId = message.submissionId ?? UUID().uuidString.lowercased()
+        let nowDate = Date()
+        if let idx = messages.lastIndex(where: { $0.id == message.id }) {
+            messages[idx].sendStatus = .sending
+            messages[idx].sendStatusDetail = nil
+            messages[idx].submissionId = submissionId
+        }
+        let wasAlreadyStreaming = isStreaming
+        var addedAssistantId: String? = nil
+        if !wasAlreadyStreaming {
+            let assistantMsg = ChatMessage(role: .assistant, text: "", timestamp: nowDate, isStreaming: true, startedAt: nowDate)
+            lastStreamMessageId = assistantMsg.id
+            addedAssistantId = assistantMsg.id
+            messages.append(assistantMsg)
+            isStreaming = true
+            activeTurnStartedAt = nowDate
+            lastStreamEventAt = nowDate
+            statusLine = nil
+            startStreamWatchdogIfNeeded()
+            requestScrollToBottom(animated: true)
+        }
+
+        LocalDraftOutboxStore.shared.recordSending(OutboxEntry(
+            id: message.id,
+            submissionId: submissionId,
+            serverId: activeServerId?.uuidString ?? "default",
+            sessionId: selectedSessionId ?? "__new__",
+            text: message.text,
+            attachments: message.attachmentRefs,
+            createdAt: message.timestamp.timeIntervalSince1970,
+            state: .sending,
+            lastError: nil
+        ))
+
+        await submitUserMessage(
+            msgId: message.id,
+            submissionId: submissionId,
+            text: message.text,
+            attachmentRefs: message.attachmentRefs,
+            addedAssistantId: addedAssistantId,
+            wasAlreadyStreaming: wasAlreadyStreaming
+        )
+    }
+
+    func dismissFailedMessage(_ message: ChatMessage) {
+        messages.removeAll { $0.id == message.id }
+        LocalDraftOutboxStore.shared.removeOutboxEntry(id: message.id)
+        updateTurnCount()
+        if let sid = selectedSessionId {
+            cacheMessages(messages, for: sid)
+        }
+    }
+
+    private func submitUserMessage(
+        msgId: String,
+        submissionId: String,
+        text outgoingText: String,
+        attachmentRefs: [OutboxAttachmentRef],
+        addedAssistantId: String?,
+        wasAlreadyStreaming: Bool
+    ) async {
+        guard let runtimeId = await ensureLiveSession() else {
+            let errText = "无法建立会话，请检查连接后重试"
+            markUserMessageFailed(
+                msgId: msgId,
+                errorText: errText,
+                runtimeId: nil,
+                addedAssistantId: addedAssistantId,
+                wasAlreadyStreaming: wasAlreadyStreaming
+            )
+            return
+        }
+
+        if let sid = selectedSessionId {
+            LocalDraftOutboxStore.shared.updateSessionId(entryId: msgId, sessionId: sid)
         }
 
         if !wasAlreadyStreaming {
@@ -1389,22 +1866,20 @@ final class AppStore: ObservableObject {
         }
 
         do {
-            // Canonical AuthorityConnection.submission() requires a non-empty submission_id (or input_id)
+            // Canonical AuthorityConnection.submission() requires a non-empty submission_id (reused on retry for idempotency)
             var params: [String: Any] = [
                 "session_id": runtimeId,
-                "submission_id": UUID().uuidString.lowercased(),
+                "submission_id": submissionId,
                 "text": outgoingText.isEmpty ? "请查看我发送的图片" : outgoingText
             ]
-            if !readyImages.isEmpty {
-                params["attachments"] = readyImages.compactMap { item -> [String: String]? in
-                    guard let path = item.serverPath else { return nil }
-                    return ["path": path, "mime": item.mimeType]
-                }
+            if !attachmentRefs.isEmpty {
+                params["attachments"] = attachmentRefs.map { ["path": $0.path, "mime": $0.mime] }
             }
             if let profile = activeServer?.profileName, !profile.isEmpty {
                 params["profile"] = profile
             }
             let res = try await ws.request(method: "prompt.submit", params: params, timeoutSeconds: 30)
+            lastStreamEventAt = Date()
             if let gen = res["execution_generation"] as? Int {
                 activeExecutionGeneration = gen
             }
@@ -1412,34 +1887,54 @@ final class AppStore: ObservableObject {
                 activeSessionRevision = rev
             }
             let isQueued = (res["status"] as? String) == "queued"
-            if let uIdx = messages.lastIndex(where: { $0.id == userMsg.id }) {
+            if let uIdx = messages.lastIndex(where: { $0.id == msgId }) {
                 messages[uIdx].sendStatus = isQueued ? .queued : nil
                 messages[uIdx].sendStatusDetail = nil
             }
+            LocalDraftOutboxStore.shared.removeOutboxEntry(id: msgId)
             scheduleRefreshSessions()
         } catch {
-            if let uIdx = messages.lastIndex(where: { $0.id == userMsg.id }) {
-                messages[uIdx].sendStatus = .failed
-                messages[uIdx].sendStatusDetail = error.localizedDescription
+            markUserMessageFailed(
+                msgId: msgId,
+                errorText: error.localizedDescription,
+                runtimeId: runtimeId,
+                addedAssistantId: addedAssistantId,
+                wasAlreadyStreaming: wasAlreadyStreaming
+            )
+        }
+    }
+
+    private func markUserMessageFailed(
+        msgId: String,
+        errorText: String,
+        runtimeId: String?,
+        addedAssistantId: String?,
+        wasAlreadyStreaming: Bool
+    ) {
+        if let uIdx = messages.lastIndex(where: { $0.id == msgId }) {
+            messages[uIdx].sendStatus = .failed
+            messages[uIdx].sendStatusDetail = errorText
+        }
+        LocalDraftOutboxStore.shared.markFailed(id: msgId, error: errorText)
+        if !wasAlreadyStreaming {
+            flushPendingStreamDeltas()
+            isStreaming = false
+            statusLine = nil
+            activeTurnStartedAt = nil
+            stopStreamWatchdog()
+            if let rt = runtimeId { runningSessionIds.remove(rt) }
+            if let sid = selectedSessionId { runningSessionIds.remove(sid) }
+            if let aId = addedAssistantId,
+               let aIdx = messages.lastIndex(where: { $0.id == aId }),
+               messages[aIdx].text.isEmpty && !messages[aIdx].hasProcess {
+                messages.remove(at: aIdx)
+                lastStreamMessageId = nil
+            } else {
+                appendErrorToCurrentAssistant(errorText)
             }
-            if !wasAlreadyStreaming {
-                isStreaming = false
-                statusLine = nil
-                activeTurnStartedAt = nil
-                runningSessionIds.remove(runtimeId)
-                if let sid = selectedSessionId { runningSessionIds.remove(sid) }
-                if let aId = addedAssistantId,
-                   let aIdx = messages.lastIndex(where: { $0.id == aId }),
-                   messages[aIdx].text.isEmpty && !messages[aIdx].hasProcess {
-                    messages.remove(at: aIdx)
-                    lastStreamMessageId = nil
-                } else {
-                    appendErrorToCurrentAssistant(error.localizedDescription)
-                }
-            }
-            if let sid = selectedSessionId {
-                cacheMessages(messages, for: sid)
-            }
+        }
+        if let sid = selectedSessionId {
+            cacheMessages(messages, for: sid)
         }
     }
 
@@ -1486,9 +1981,11 @@ final class AppStore: ObservableObject {
     }
 
     func stopStreaming() async {
+        flushPendingStreamDeltas()
         if isDemoMode {
             isStreaming = false
             statusLine = nil
+            stopStreamWatchdog()
             if let idx = currentStreamingMessageIndex() {
                 messages[idx].isStreaming = false
             }
@@ -1496,6 +1993,7 @@ final class AppStore: ObservableObject {
         }
         guard let runtimeId = activeRuntimeSessionId, ws.isConnected else {
             isStreaming = false
+            stopStreamWatchdog()
             return
         }
         do {
@@ -1567,37 +2065,56 @@ final class AppStore: ObservableObject {
         }
     }
 
-    // MARK: - Image Upload (Immediate Thumbnail Preview)
+    // MARK: - Image Upload (Immediate Thumbnail Preview + Failure Retry)
 
     func uploadImage(_ image: UIImage, compress: Bool = true) async {
-        let item = StagedImageAttachment(image: image, isUploading: true)
+        let item = StagedImageAttachment(image: image, compress: compress, isUploading: true)
         stagedImages.append(item)
+        await performImageUpload(id: item.id, image: image, compress: compress)
+    }
 
+    func retryUploadStagedImage(_ item: StagedImageAttachment) async {
+        guard let idx = stagedImages.firstIndex(where: { $0.id == item.id }),
+              !stagedImages[idx].isUploading else { return }
+        stagedImages[idx].isUploading = true
+        stagedImages[idx].errorMessage = nil
+        await performImageUpload(id: item.id, image: item.image, compress: item.compress)
+    }
+
+    private func performImageUpload(id: UUID, image: UIImage, compress: Bool) async {
         if isDemoMode {
             try? await Task.sleep(nanoseconds: 250_000_000)
-            if let idx = stagedImages.firstIndex(where: { $0.id == item.id }) {
+            if let idx = stagedImages.firstIndex(where: { $0.id == id }) {
                 stagedImages[idx].isUploading = false
-                stagedImages[idx].serverPath = "/tmp/demo_\(item.id.uuidString.prefix(6)).jpg"
+                stagedImages[idx].errorMessage = nil
+                stagedImages[idx].serverPath = "/tmp/demo_\(id.uuidString.prefix(6)).jpg"
             }
             return
         }
 
         let quality: CGFloat = compress ? 0.72 : 0.94
         guard let data = image.jpegData(compressionQuality: quality) else {
-            stagedImages.removeAll(where: { $0.id == item.id })
+            if let idx = stagedImages.firstIndex(where: { $0.id == id }) {
+                stagedImages[idx].isUploading = false
+                stagedImages[idx].errorMessage = "图片编码失败"
+            }
             showToast("图片编码失败")
             return
         }
         do {
             let filename = "ios_\(Int(Date().timeIntervalSince1970)).jpg"
             let path = try await http.uploadChatImage(data: data, filename: filename, mimeType: "image/jpeg")
-            if let idx = stagedImages.firstIndex(where: { $0.id == item.id }) {
+            if let idx = stagedImages.firstIndex(where: { $0.id == id }) {
                 stagedImages[idx].serverPath = path
+                stagedImages[idx].errorMessage = nil
                 stagedImages[idx].isUploading = false
             }
         } catch {
-            stagedImages.removeAll(where: { $0.id == item.id })
-            showToast("图片上传失败: \(error.localizedDescription)")
+            if let idx = stagedImages.firstIndex(where: { $0.id == id }) {
+                stagedImages[idx].isUploading = false
+                stagedImages[idx].errorMessage = error.localizedDescription
+            }
+            showToast("图片上传失败，点击缩略图可重试")
         }
     }
 
@@ -1638,6 +2155,10 @@ final class AppStore: ObservableObject {
     }
 
     func selectModel(provider: String, model: String) async {
+        let prevProvider = currentProvider
+        let prevModel = currentModel
+        let prevEffort = reasoningEffort
+
         currentProvider = provider
         currentModel = model
         usage.model = model
@@ -1653,6 +2174,14 @@ final class AppStore: ObservableObject {
         if isDemoMode {
             showToast("已切换: \(Self.shortModelName(model))")
             return
+        }
+
+        func rollbackModel() {
+            currentProvider = prevProvider
+            currentModel = prevModel
+            usage.provider = prevProvider
+            usage.model = prevModel
+            reasoningEffort = prevEffort
         }
 
         if let runtimeId = activeRuntimeSessionId, ws.isConnected {
@@ -1681,9 +2210,11 @@ final class AppStore: ObservableObject {
                     _ = try await ws.request(method: "config.set", params: params, timeoutSeconds: 20)
                     showToast("已切换为 \(currentModelShortName)")
                 } catch {
+                    rollbackModel()
                     showToast("切换模型失败: \(error.localizedDescription)")
                 }
             } catch {
+                rollbackModel()
                 showToast("切换模型失败: \(error.localizedDescription)")
             }
         } else {
@@ -1691,6 +2222,7 @@ final class AppStore: ObservableObject {
                 try await http.setDefaultModel(provider: provider, model: model)
                 showToast("默认模型已设为 \(currentModelShortName)")
             } catch {
+                rollbackModel()
                 showToast("保存模型失败: \(error.localizedDescription)")
             }
         }
@@ -1736,6 +2268,7 @@ final class AppStore: ObservableObject {
 
     func setReasoningEffort(_ level: ReasoningEffortLevel) async {
         guard level != reasoningEffort else { return }
+        let previous = reasoningEffort
         reasoningEffort = level
         if isDemoMode { return }
         // Canonical config.set key=reasoning requires a live session_id; on empty home, keep locally for session.create
@@ -1751,6 +2284,7 @@ final class AppStore: ObservableObject {
         do {
             _ = try await ws.request(method: "config.set", params: params, timeoutSeconds: 10)
         } catch {
+            reasoningEffort = previous
             showToast("设置推理等级失败: \(error.localizedDescription)")
         }
     }
@@ -1766,9 +2300,10 @@ final class AppStore: ObservableObject {
     }
 
     func applyApprovalMode(_ mode: ApprovalModeOption) async {
-        approvalMode = mode
+        let previous = approvalMode
         activeOverlay = .none
         if isDemoMode {
+            approvalMode = mode
             showToast("审批模式: \(mode.title)")
             return
         }
@@ -1776,6 +2311,7 @@ final class AppStore: ObservableObject {
             showToast("请先连接服务器")
             return
         }
+        approvalMode = mode
         do {
             var params: [String: Any] = [
                 "key": "approvals.mode",
@@ -1787,6 +2323,7 @@ final class AppStore: ObservableObject {
             _ = try await ws.request(method: "config.set", params: params, timeoutSeconds: 10)
             showToast("已切换为 \(mode.title)")
         } catch {
+            approvalMode = previous
             showToast("设置审批模式失败: \(error.localizedDescription)")
         }
     }
@@ -1822,13 +2359,25 @@ final class AppStore: ObservableObject {
             return
         }
         if let promptId = request.promptId {
-            let singleAnswer = answers.values.first ?? ""
+            let combinedAnswer: String
+            if request.questions.count <= 1 {
+                let firstQid = request.questions.first?.qid ?? ""
+                combinedAnswer = answers[firstQid] ?? answers.values.first ?? ""
+            } else {
+                combinedAnswer = request.questions.compactMap { q -> String? in
+                    guard let val = answers[q.qid]?.trimmingCharacters(in: .whitespacesAndNewlines), !val.isEmpty else { return nil }
+                    return "\(q.question): \(val)"
+                }.joined(separator: "\n")
+            }
             var params: [String: Any] = [
                 "session_id": request.sessionId,
                 "execution_generation": request.executionGeneration ?? activeExecutionGeneration,
                 "prompt_id": promptId,
-                "answer": singleAnswer
+                "answer": combinedAnswer
             ]
+            if request.questions.count > 1 || answers.count > 1 {
+                params["answers"] = answers
+            }
             if let profile = activeServer?.profileName, !profile.isEmpty {
                 params["profile"] = profile
             }
@@ -1952,7 +2501,7 @@ final class AppStore: ObservableObject {
                     "server_requests": true,
                     "client": [
                         "name": "hermesgo",
-                        "version": "0.1.4",
+                        "version": AppVersion.shortVersion,
                         "kind": "mobile"
                     ]
                 ], timeoutSeconds: 8)
@@ -1982,12 +2531,14 @@ final class AppStore: ObservableObject {
         }
 
         guard isEventForCurrentSession(sessionId) else { return }
+        lastStreamEventAt = Date()
 
         switch type {
         case "message.start":
             isStreaming = true
             let startNow = activeTurnStartedAt ?? Date()
             activeTurnStartedAt = startNow
+            startStreamWatchdogIfNeeded()
             for i in messages.indices where messages[i].role == .user && (messages[i].sendStatus == .queued || messages[i].sendStatus == .sending) {
                 messages[i].sendStatus = nil
                 messages[i].sendStatusDetail = nil
@@ -2000,13 +2551,12 @@ final class AppStore: ObservableObject {
 
         case "message.delta":
             if let text = payload["text"] as? String, !text.isEmpty {
-                let idx = ensureStreamingAssistantMessage()
-                messages[idx].text += text
-                statusLine = nil
+                enqueueStreamDelta(text: text)
             }
 
         case "message.interim":
             if let text = payload["text"] as? String, !text.isEmpty {
+                flushPendingStreamDeltas()
                 let already = (payload["already_streamed"] as? Bool) ?? false
                 let idx = ensureStreamingAssistantMessage()
                 if !already {
@@ -2017,12 +2567,12 @@ final class AppStore: ObservableObject {
 
         case "reasoning.delta", "thinking.delta":
             if let text = payload["text"] as? String, !text.isEmpty {
-                let idx = ensureStreamingAssistantMessage()
-                messages[idx].reasoning += text
+                enqueueStreamDelta(reasoning: text)
             }
 
         case "reasoning.available":
             if let text = payload["text"] as? String, !text.isEmpty {
+                flushPendingStreamDeltas()
                 let idx = ensureStreamingAssistantMessage()
                 if messages[idx].reasoning.isEmpty {
                     messages[idx].reasoning = text
@@ -2030,6 +2580,7 @@ final class AppStore: ObservableObject {
             }
 
         case "tool.start":
+            flushPendingStreamDeltas()
             let toolId = (payload["tool_id"] as? String) ?? UUID().uuidString
             let name = (payload["name"] as? String) ?? "tool"
             let rawArgs: String
@@ -2071,19 +2622,34 @@ final class AppStore: ObservableObject {
             }
 
         case "tool.complete":
+            flushPendingStreamDeltas()
             let toolId = (payload["tool_id"] as? String) ?? ""
             if let mIdx = currentStreamingMessageIndex(),
                let tIdx = messages[mIdx].toolCalls.firstIndex(where: { $0.id == toolId }) {
-                messages[mIdx].toolCalls[tIdx].status = .completed
+                let okFlag = payload["ok"] as? Bool
+                let isErrorFlag = (payload["is_error"] as? Bool) ?? (payload["failed"] as? Bool) ?? false
+                let statusStr = (payload["status"] as? String)?.lowercased() ?? ""
+                let errorStr = (payload["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let didFail = (okFlag == false)
+                    || isErrorFlag
+                    || statusStr == "failed"
+                    || statusStr == "error"
+                    || statusStr == "denied"
+                    || !errorStr.isEmpty
+                messages[mIdx].toolCalls[tIdx].status = didFail ? .failed : .completed
                 messages[mIdx].toolCalls[tIdx].durationSeconds = payload["duration_s"] as? Double
-                messages[mIdx].toolCalls[tIdx].summary = payload["summary"] as? String
-                messages[mIdx].toolCalls[tIdx].resultText = payload["result_text"] as? String
+                let rawSummary = payload["summary"] as? String
+                messages[mIdx].toolCalls[tIdx].summary = (rawSummary?.isEmpty == false) ? rawSummary : (errorStr.isEmpty ? nil : errorStr)
+                let rawResult = payload["result_text"] as? String
+                messages[mIdx].toolCalls[tIdx].resultText = (rawResult?.isEmpty == false) ? rawResult : (errorStr.isEmpty ? nil : errorStr)
                 messages[mIdx].toolCalls[tIdx].inlineDiff = payload["inline_diff"] as? String
             }
 
         case "message.complete":
+            flushPendingStreamDeltas()
             isStreaming = false
             statusLine = nil
+            stopStreamWatchdog()
             if let sel = selectedSessionId { runningSessionIds.remove(sel) }
             if let rt = activeRuntimeSessionId { runningSessionIds.remove(rt) }
             let idx = ensureStreamingAssistantMessage()
@@ -2119,7 +2685,8 @@ final class AppStore: ObservableObject {
             }
             lastStreamMessageId = nil
             updateTurnCount()
-            requestScrollToBottom(animated: true)
+            // Only auto-scroll on completion if user is already pinned at bottom (never hijack upward history reading)
+            requestScrollToBottom(animated: true, onlyIfPinned: true)
             if let sid = selectedSessionId {
                 cacheMessages(messages, for: sid)
             }
@@ -2140,10 +2707,10 @@ final class AppStore: ObservableObject {
             if let gen = payload["execution_generation"] as? Int { activeExecutionGeneration = gen }
 
         case "approval.request":
-            ingestCanonicalPendingPrompt(payload.merging(["kind": "approval"]) { cur, _ in cur }, sessionId: sessionId ?? activeRuntimeSessionId ?? "")
+            ingestCanonicalPendingPrompt(payload, sessionId: sessionId ?? activeRuntimeSessionId ?? "", forcedPromptType: "approval")
 
         case "clarify.request":
-            ingestCanonicalPendingPrompt(payload.merging(["kind": "clarify"]) { cur, _ in cur }, sessionId: sessionId ?? activeRuntimeSessionId ?? "")
+            ingestCanonicalPendingPrompt(payload, sessionId: sessionId ?? activeRuntimeSessionId ?? "", forcedPromptType: "clarify")
 
         case "approval.cancelled", "request.cancel":
             if let pid = (payload["prompt_id"] as? String) ?? (payload["request_id"] as? String) {
@@ -2157,9 +2724,11 @@ final class AppStore: ObservableObject {
             }
 
         case "error":
+            flushPendingStreamDeltas()
             isStreaming = false
             statusLine = nil
             activeTurnStartedAt = nil
+            stopStreamWatchdog()
             if let sid = sessionId { turnStartTimes.removeValue(forKey: sid) }
             if let sel = selectedSessionId { runningSessionIds.remove(sel) }
             if let rt = activeRuntimeSessionId { runningSessionIds.remove(rt) }
@@ -2176,42 +2745,73 @@ final class AppStore: ObservableObject {
         }
     }
 
-    private func ingestCanonicalPendingPrompt(_ p: [String: Any], sessionId: String) {
-        let kind = (p["kind"] as? String) ?? "approval"
+    private func ingestCanonicalPendingPrompt(_ p: [String: Any], sessionId: String, forcedPromptType: String? = nil) {
+        let rawPromptType = forcedPromptType
+            ?? (p["prompt_type"] as? String)
+            ?? (p["type"] as? String)
+            ?? (p["kind"] as? String)
+            ?? "approval"
         let promptId = (p["prompt_id"] as? String) ?? (p["request_id"] as? String) ?? UUID().uuidString
         let gen = (p["execution_generation"] as? Int) ?? activeExecutionGeneration
-        if kind == "clarify" {
-            let question = (p["question"] as? String) ?? ""
-            guard !question.isEmpty else { return }
-            let item = ClarifyQuestionItem(
-                qid: promptId,
-                question: question,
-                choices: (p["choices"] as? [String]) ?? [],
-                multiSelect: (p["multi_select"] as? Bool) ?? false
-            )
+        if rawPromptType.lowercased() == "clarify" {
+            var questions: [ClarifyQuestionItem] = []
+            if let rawQs = p["questions"] as? [[String: Any]], !rawQs.isEmpty {
+                questions = rawQs.enumerated().compactMap { idx, q -> ClarifyQuestionItem? in
+                    guard let text = q["question"] as? String, !text.isEmpty else { return nil }
+                    let qid = (q["qid"] as? String) ?? "\(promptId)-q\(idx)"
+                    return ClarifyQuestionItem(
+                        qid: qid,
+                        question: text,
+                        choices: (q["choices"] as? [String]) ?? [],
+                        multiSelect: (q["multi_select"] as? Bool) ?? false
+                    )
+                }
+            } else if let question = p["question"] as? String, !question.isEmpty {
+                questions = [
+                    ClarifyQuestionItem(
+                        qid: promptId,
+                        question: question,
+                        choices: (p["choices"] as? [String]) ?? [],
+                        multiSelect: (p["multi_select"] as? Bool) ?? false
+                    )
+                ]
+            }
+            guard !questions.isEmpty else { return }
             let req = PendingClarifyRequest(
                 id: promptId,
                 rpcId: nil,
                 promptId: promptId,
                 executionGeneration: gen,
                 sessionId: sessionId,
-                questions: [item]
+                questions: questions
             )
             if !pendingClarifies.contains(where: { $0.id == req.id }) {
                 pendingClarifies.append(req)
             }
         } else {
+            let command = (p["command"] as? String) ?? ""
+            let path = p["path"] as? String
+            let host = p["host"] as? String
+            let resolvedKind: String = {
+                let raw = ((p["approval_kind"] as? String) ?? (p["kind"] as? String) ?? "").lowercased()
+                if raw == "access" || raw == "path" || raw == "directory" || raw == "file" { return "access" }
+                if raw == "network" || raw == "host" || raw == "http" { return "network" }
+                if raw == "command" || raw == "shell" || raw == "exec" { return "command" }
+                if let h = host, !h.isEmpty { return "network" }
+                if let pa = path, !pa.isEmpty, command.isEmpty { return "access" }
+                return "command"
+            }()
             let req = PendingApprovalRequest(
                 id: promptId,
                 rpcId: nil,
                 promptId: promptId,
                 executionGeneration: gen,
                 sessionId: sessionId,
-                kind: "command",
-                command: (p["command"] as? String) ?? "",
+                kind: resolvedKind,
+                command: command,
                 description: (p["description"] as? String) ?? "请求执行操作",
-                path: p["path"] as? String,
-                host: p["host"] as? String,
+                path: path,
+                host: host,
                 risk: p["risk"] as? String,
                 choices: (p["choices"] as? [String]) ?? ["once", "session", "deny"]
             )
@@ -2324,9 +2924,11 @@ final class AppStore: ObservableObject {
             if running {
                 if let sel = selectedSessionId { runningSessionIds.insert(sel) }
                 if let rt = activeRuntimeSessionId { runningSessionIds.insert(rt) }
+                startStreamWatchdogIfNeeded()
             } else {
                 if let sel = selectedSessionId { runningSessionIds.remove(sel) }
                 if let rt = activeRuntimeSessionId { runningSessionIds.remove(rt) }
+                stopStreamWatchdog()
             }
         }
         if let rev = info["revision"] as? Int { activeSessionRevision = rev }
@@ -2536,6 +3138,34 @@ final class AppStore: ObservableObject {
         }
         if ProcessInfo.processInfo.arguments.contains("--uitest-long-draft") {
             composerText = "这是一段用于验证 iOS 15 输入框自动换行与高度自适应的较长中文测试文本，请确认文字会在右边界正常折行而不会横向溢出。"
+        }
+        if ProcessInfo.processInfo.arguments.contains("--uitest-failed-send") {
+            messages.append(ChatMessage(
+                id: "m-failed-demo",
+                role: .user,
+                text: "请帮我拉取昨天的 nginx 错误日志并做统计。",
+                timestamp: Date(),
+                sendStatus: .failed,
+                sendStatusDetail: "请求超时: prompt.submit",
+                submissionId: "demo-sub-retry-1"
+            ))
+            pendingClarifies = [
+                PendingClarifyRequest(
+                    id: "clarify-demo-multi",
+                    rpcId: nil,
+                    promptId: "clarify-demo-multi",
+                    executionGeneration: 1,
+                    sessionId: "demo-1",
+                    questions: [
+                        ClarifyQuestionItem(
+                            qid: "q-targets",
+                            question: "需要检查哪些日志源？（可多选）",
+                            choices: ["nginx error.log", "wireguard journal", "docker logs"],
+                            multiSelect: true
+                        )
+                    ]
+                )
+            ]
         }
     }
 
