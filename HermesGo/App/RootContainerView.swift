@@ -8,7 +8,7 @@ struct RootContainerView: View {
     @State private var dragAxisIsHorizontal: Bool? = nil
 
     private var theme: AppTheme {
-        AppTheme(isDark: colorScheme == .dark)
+        AppTheme(isDark: colorScheme == .dark, typography: store.typography)
     }
 
     var body: some View {
@@ -41,7 +41,7 @@ struct RootContainerView: View {
                             .allowsHitTesting(store.isDrawerOpen)
                             .onTapGesture {
                                 Haptic.light()
-                                withAnimation(.interactiveSpring(response: 0.30, dampingFraction: 0.86)) {
+                                withAnimation(MotionCurves.drawer) {
                                     store.isDrawerOpen = false
                                 }
                             }
@@ -72,7 +72,7 @@ struct RootContainerView: View {
                     .allowsHitTesting(false)
                 }
             }
-            .animation(.easeInOut(duration: 0.2), value: store.toastMessage)
+            .animation(MotionCurves.swift, value: store.toastMessage)
             .simultaneousGesture(
                 DragGesture(minimumDistance: 16, coordinateSpace: .local)
                     .onChanged { value in
@@ -117,7 +117,7 @@ struct RootContainerView: View {
                         if targetOpen != store.isDrawerOpen {
                             Haptic.light()
                         }
-                        withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.88)) {
+                        withAnimation(MotionCurves.drawer) {
                             if targetOpen && !store.isDrawerOpen {
                                 store.activeOverlay = .none
                             }

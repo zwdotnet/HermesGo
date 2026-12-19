@@ -11,13 +11,16 @@ struct ChatScreenView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @StateObject private var scrollHandle = ChatScrollHandle()
+    @StateObject private var recentPhotoMonitor = RecentPhotoStripMonitor(
+        isDemoMode: ProcessInfo.processInfo.arguments.contains("--uitest-demo")
+    )
     @State private var inputHeight: CGFloat = 36
     @State private var visibleLimit: Int = 50
     @State private var expandedProcessIds: Set<String> = []
     @State private var isPinnedToBottom: Bool = true
     @State private var listContentWidth: CGFloat = max(240, UIScreen.main.bounds.width - 36)
-    @State private var showImagePicker: Bool = false
-    @State private var imagePickerSource: UIImagePickerController.SourceType = .photoLibrary
+    @State private var showCameraPicker: Bool = false
+    @State private var showPhotoLibraryPicker: Bool = false
     @State private var compressUpload: Bool = true
     @State private var sharePayload: SharePayload?
     @State private var previewImage: PreviewImagePayload?
@@ -25,7 +28,7 @@ struct ChatScreenView: View {
     @State private var sessionPendingDelete: SessionSummary?
 
     private var theme: AppTheme {
-        AppTheme(isDark: colorScheme == .dark)
+        AppTheme(isDark: colorScheme == .dark, typography: store.typography)
     }
 
     private var isEmptyHome: Bool {
@@ -68,25 +71,29 @@ struct ChatScreenView: View {
                                 .frame(width: 44, height: 44)
                                 .contentShape(Circle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(PressScaleButtonStyle(pressedScale: 0.90))
                         .accessibilityIdentifier("scroll_to_bottom_button")
                         .padding(.trailing, 12)
                         .padding(.bottom, 8)
                     }
-                    .transition(.opacity.combined(with: .scale))
+                    .transition(.opacity.combined(with: .scale(scale: 0.85)))
                 }
             }
+            .animation(MotionCurves.control, value: isPinnedToBottom)
 
             composerSection
         }
         .background(theme.background)
+        .onAppear {
+            recentPhotoMonitor.refresh()
+        }
         .overlay(
             Group {
                 if store.activeOverlay != .none {
                     Color.black.opacity(0.28)
                         .ignoresSafeArea()
                         .onTapGesture {
-                            withAnimation(.easeOut(duration: 0.16)) {
+                            withAnimation(MotionCurves.swift) {
                                 store.activeOverlay = .none
                             }
                         }
@@ -94,9 +101,14 @@ struct ChatScreenView: View {
             }
         )
         .overlay(overlayPopovers, alignment: .bottom)
-        .sheet(isPresented: $showImagePicker) {
-            LegacyImagePicker(sourceType: imagePickerSource) { image in
+        .sheet(isPresented: $showCameraPicker) {
+            LegacyImagePicker(sourceType: .camera) { image in
                 Task { await store.uploadImage(image, compress: compressUpload) }
+            }
+        }
+        .sheet(isPresented: $showPhotoLibraryPicker) {
+            MultiPhotoPicker(maxSelection: 4) { images in
+                Task { await store.uploadImages(images, compress: compressUpload) }
             }
         }
         .sheet(item: $sharePayload) { payload in
@@ -130,7 +142,7 @@ struct ChatScreenView: View {
                 Haptic.light()
                 hideKeyboard()
                 store.activeOverlay = .none
-                withAnimation(.interactiveSpring(response: 0.30, dampingFraction: 0.86)) {
+                withAnimation(MotionCurves.drawer) {
                     store.isDrawerOpen.toggle()
                 }
             } label: {
@@ -140,7 +152,7 @@ struct ChatScreenView: View {
                     .frame(width: 36, height: 36)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PressScaleButtonStyle())
             .accessibilityIdentifier("nav_drawer_button")
 
             if isEmptyHome {
@@ -154,7 +166,7 @@ struct ChatScreenView: View {
                             .frame(width: 13, height: 13)
                     }
                     Text(store.selectedSession?.displayTitle ?? "新对话")
-                        .font(.system(size: 15.5, weight: .medium))
+                        .font(theme.font(15.5, weight: .medium, scalable: false))
                         .foregroundColor(theme.textPrimary)
                         .lineLimit(1)
                 }
@@ -454,9 +466,9 @@ struct ChatScreenView: View {
                     }
                     if !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Text(message.text)
-                            .font(.system(size: 16))
+                            .font(theme.font(16))
                             .foregroundColor(theme.textPrimary)
-                            .lineSpacing(5)
+                            .lineSpacing(theme.lineSpacing(5))
                             .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)
                             .padding(.horizontal, 16)
@@ -613,6 +625,12 @@ struct ChatScreenView: View {
 
     private var composerSection: some View {
         VStack(spacing: 6) {
+            if let recent = recentPhotoMonitor.suggestion {
+                recentPhotoStrip(recent)
+                    .padding(.horizontal, 14)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
             VStack(alignment: .leading, spacing: 8) {
                 // Staged image thumbnails INSIDE composer top (matches Screenshot 4)
                 if !store.stagedImages.isEmpty {
@@ -692,6 +710,7 @@ struct ChatScreenView: View {
                     text: $store.composerText,
                     calculatedHeight: $inputHeight,
                     placeholder: isEmptyHome ? "描述你想要构建的内容，/ 调用指令" : "发消息或创建任务，/ 调用指令",
+                    font: theme.uiFont(16),
                     textColor: UIColor(theme.textPrimary),
                     placeholderColor: UIColor(theme.textTertiary),
                     enterToSend: store.enterToSend,
@@ -701,6 +720,7 @@ struct ChatScreenView: View {
                 )
                 .frame(maxWidth: .infinity)
                 .frame(height: inputHeight)
+                .animation(MotionCurves.grow, value: inputHeight)
                 .padding(.horizontal, 4)
 
                 HStack(spacing: 12) {
@@ -708,7 +728,7 @@ struct ChatScreenView: View {
                     Button {
                         Haptic.light()
                         hideKeyboard()
-                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                        withAnimation(MotionCurves.panel) {
                             store.activeOverlay = (store.activeOverlay == .actions) ? .none : .actions
                         }
                     } label: {
@@ -718,14 +738,14 @@ struct ChatScreenView: View {
                             .frame(width: 32, height: 32)
                             .background(Circle().fill(theme.surfaceElevated))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PressScaleButtonStyle(pressedScale: 0.92))
                     .accessibilityIdentifier("composer_plus_button")
 
                     // Shield approval mode button
                     Button {
                         Haptic.light()
                         hideKeyboard()
-                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                        withAnimation(MotionCurves.panel) {
                             store.activeOverlay = (store.activeOverlay == .permissions) ? .none : .permissions
                         }
                     } label: {
@@ -734,7 +754,7 @@ struct ChatScreenView: View {
                             .foregroundColor(store.activeOverlay == .permissions ? theme.accent : theme.textSecondary)
                             .frame(width: 30, height: 30)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PressScaleButtonStyle(pressedScale: 0.92))
                     .accessibilityIdentifier("composer_shield_button")
 
                     Spacer(minLength: 4)
@@ -743,7 +763,7 @@ struct ChatScreenView: View {
                     Button {
                         Haptic.light()
                         hideKeyboard()
-                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                        withAnimation(MotionCurves.panel) {
                             store.activeOverlay = isModelOverlayOpen ? .none : .modelSettings
                         }
                         if store.modelProviders.isEmpty {
@@ -752,12 +772,12 @@ struct ChatScreenView: View {
                     } label: {
                         HStack(spacing: 5) {
                             Text(store.currentModelShortName)
-                                .font(.system(size: 13.5, weight: .medium))
+                                .font(theme.font(13.5, weight: .medium, scalable: false))
                                 .foregroundColor(theme.textSecondary)
                                 .lineLimit(1)
                             if store.currentModelSupportsReasoning && store.supportedEffortsForCurrentModel.count > 1 && !store.currentModel.isEmpty {
                                 Text(store.reasoningEffort.displayName)
-                                    .font(.system(size: 13, weight: .semibold))
+                                    .font(theme.font(13, weight: .semibold, scalable: false))
                                     .foregroundColor(store.reasoningEffort.accentColor)
                                     .fixedSize()
                             }
@@ -766,7 +786,7 @@ struct ChatScreenView: View {
                                 .foregroundColor(theme.textTertiary)
                         }
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PressScaleButtonStyle())
                     .accessibilityIdentifier("composer_model_button")
 
                     // Send / Stop circular button
@@ -799,7 +819,7 @@ struct ChatScreenView: View {
                             }
                         }
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PressScaleButtonStyle(pressedScale: 0.90))
                     .disabled(!canSend && !store.isStreaming)
                     .accessibilityIdentifier("composer_send_button")
                 }
@@ -846,6 +866,7 @@ struct ChatScreenView: View {
                         .font(.system(size: 10))
                     Text(leftParts.joined(separator: " · "))
                         .font(.system(size: 10.5))
+                        .monospacedDigit()
                         .lineLimit(1)
                 }
             }
@@ -859,6 +880,7 @@ struct ChatScreenView: View {
                     let cachePart = store.usage.cacheHitPct.map { " · 缓存命中 \($0)%" } ?? ""
                     Text("\(SessionUsage.formatTokenCount(total)) tok\(cachePart)")
                         .font(.system(size: 10.5))
+                        .monospacedDigit()
                         .lineLimit(1)
                 }
             }
@@ -877,10 +899,74 @@ struct ChatScreenView: View {
                     .frame(width: 11, height: 11)
                     Text("\(pct)%")
                         .font(.system(size: 10.5, design: .monospaced))
+                        .monospacedDigit()
                 }
             }
         }
         .foregroundColor(theme.textTertiary)
+    }
+
+    private func recentPhotoStrip(_ item: RecentPhotoSuggestion) -> some View {
+        HStack(spacing: 10) {
+            Button {
+                Haptic.light()
+                recentPhotoMonitor.consumeCurrent { fullImage in
+                    Task { await store.uploadImage(fullImage, compress: compressUpload) }
+                }
+            } label: {
+                HStack(spacing: 10) {
+                    Image(uiImage: item.thumbnail)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: 36, height: 36)
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(theme.border, lineWidth: 0.6)
+                        )
+
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        Text(item.isScreenshot ? "刚刚截的图" : "刚拍的照片")
+                            .font(theme.font(13, weight: .semibold, scalable: false))
+                            .foregroundColor(theme.textPrimary)
+                        Text("点击一键贴入当前对话")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(theme.textSecondary)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Image(systemName: "plus.circle.fill")
+                        .font(.system(size: 17))
+                        .foregroundColor(theme.accent)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(PressScaleButtonStyle(pressedScale: 0.98))
+
+            Button {
+                Haptic.light()
+                recentPhotoMonitor.dismissCurrent()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(theme.textTertiary)
+                    .frame(width: 24, height: 24)
+                    .background(Circle().fill(theme.surfaceElevated))
+            }
+            .buttonStyle(PressScaleButtonStyle(pressedScale: 0.90))
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(theme.floatSurface)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(theme.menuBorder, lineWidth: 0.8)
+                )
+        )
+        .shadow(color: .black.opacity(theme.isDark ? 0.28 : 0.08), radius: 10, y: 4)
     }
 
     // MARK: - Floating Overlays Anchored Above Composer
@@ -899,7 +985,7 @@ struct ChatScreenView: View {
                 HStack {
                     Spacer()
                     ModelSettingsPopover(theme: theme) {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        withAnimation(MotionCurves.panel) {
                             store.activeOverlay = .modelPicker
                         }
                     }
@@ -911,7 +997,7 @@ struct ChatScreenView: View {
                 HStack {
                     Spacer()
                     ModelPickerPopover(theme: theme) {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        withAnimation(MotionCurves.panel) {
                             store.activeOverlay = .modelSettings
                         }
                     }
@@ -925,13 +1011,11 @@ struct ChatScreenView: View {
                     compressUpload: $compressUpload,
                     onCamera: {
                         store.activeOverlay = .none
-                        imagePickerSource = .camera
-                        showImagePicker = true
+                        showCameraPicker = true
                     },
                     onPhotoLibrary: {
                         store.activeOverlay = .none
-                        imagePickerSource = .photoLibrary
-                        showImagePicker = true
+                        showPhotoLibraryPicker = true
                     },
                     onSlashCommand: { cmd in
                         Task { await store.executeSlashCommand(cmd) }

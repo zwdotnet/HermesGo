@@ -115,6 +115,17 @@ final class HermesGoSnapshotTests: XCTestCase {
             let retryGone = expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: retryBtn)
             wait(for: [retryGone], timeout: 4)
         }
+
+        // 10. Open Settings and verify 4-step font scale controls & live typography preview
+        app.buttons["nav_drawer_button"].tap()
+        let settingsBtn = app.buttons["sidebar_settings_button"]
+        if settingsBtn.waitForExistence(timeout: 4) {
+            settingsBtn.tap()
+            let largeScaleBtn = app.buttons["settings_font_scale_large"]
+            XCTAssertTrue(largeScaleBtn.waitForExistence(timeout: 5), "Font scale controls should render in Settings")
+            largeScaleBtn.tap()
+            capture("09_settings_typography")
+        }
         app.terminate()
     }
 }

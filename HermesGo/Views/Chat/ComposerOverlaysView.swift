@@ -49,7 +49,7 @@ struct ModelSettingsPopover: View {
     var body: some View {
         let effort = store.reasoningEffort
         let levels = store.supportedEffortsForCurrentModel
-        let cardBg = theme.isDark ? Color(hex: 0x24252A) : Color.white
+        let cardBg = theme.floatSurface
 
         VStack(alignment: .leading, spacing: 10) {
             // Model selector row -> taps into Stage 2 full ModelPickerPopover
@@ -107,7 +107,7 @@ struct ModelSettingsPopover: View {
                 .padding(.vertical, 12)
                 .background(
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(theme.isDark ? Color(hex: 0x1D1E23) : Color(hex: 0xFAFAFC))
+                        .fill(theme.sunken)
                         .overlay(
                             RoundedRectangle(cornerRadius: 14, style: .continuous)
                                 .stroke(
@@ -123,7 +123,7 @@ struct ModelSettingsPopover: View {
                 )
                 .padding(.horizontal, 8)
                 .padding(.bottom, 8)
-                .animation(.easeInOut(duration: 0.25), value: effort)
+                .animation(MotionCurves.control, value: effort)
             }
         }
         .frame(width: 292)
@@ -132,10 +132,10 @@ struct ModelSettingsPopover: View {
                 .fill(cardBg)
                 .overlay(
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .stroke(theme.border, lineWidth: 0.9)
+                        .stroke(theme.menuBorder, lineWidth: 0.9)
                 )
         )
-        .shadow(color: .black.opacity(0.42), radius: 22, y: 10)
+        .shadow(color: .black.opacity(theme.isDark ? 0.48 : 0.16), radius: 22, y: 10)
     }
 }
 
@@ -198,7 +198,7 @@ struct ReasoningEffortSlider: View {
                     }
                     .frame(width: min(totalWidth, fillWidth + thumbSize * 0.48), height: trackHeight)
                     .clipShape(Capsule())
-                    .animation(.interactiveSpring(response: 0.22, dampingFraction: 0.85), value: activeIndex)
+                    .animation(MotionCurves.control, value: activeIndex)
                 }
 
                 // Crisp circular white thumb
@@ -207,7 +207,7 @@ struct ReasoningEffortSlider: View {
                     .frame(width: thumbSize - 2, height: thumbSize - 2)
                     .shadow(color: .black.opacity(0.24), radius: 4, x: 0, y: 1.5)
                     .offset(x: thumbX + 1)
-                    .animation(.interactiveSpring(response: 0.22, dampingFraction: 0.82), value: activeIndex)
+                    .animation(MotionCurves.control, value: activeIndex)
             }
             .frame(height: geo.size.height)
             .contentShape(Rectangle())
@@ -380,7 +380,7 @@ struct ModelPickerPopover: View {
                                         Task {
                                             await store.selectModel(provider: item.provider.slug, model: model)
                                         }
-                                        withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
+                                        withAnimation(MotionCurves.panel) {
                                             store.activeOverlay = .modelSettings
                                         }
                                     } label: {
@@ -414,13 +414,13 @@ struct ModelPickerPopover: View {
         .frame(width: 300)
         .background(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(theme.isDark ? Color(hex: 0x26272C) : Color.white)
+                .fill(theme.floatSurface)
                 .overlay(
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .stroke(theme.border, lineWidth: 0.9)
+                        .stroke(theme.menuBorder, lineWidth: 0.9)
                 )
         )
-        .shadow(color: .black.opacity(0.42), radius: 22, y: 10)
+        .shadow(color: .black.opacity(theme.isDark ? 0.48 : 0.16), radius: 22, y: 10)
     }
 }
 
@@ -509,13 +509,13 @@ struct ActionsPopover: View {
         .padding(.vertical, 12)
         .background(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(theme.isDark ? Color(hex: 0x24252A) : Color.white)
+                .fill(theme.floatSurface)
                 .overlay(
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .stroke(theme.border, lineWidth: 0.9)
+                        .stroke(theme.menuBorder, lineWidth: 0.9)
                 )
         )
-        .shadow(color: .black.opacity(0.42), radius: 22, y: 10)
+        .shadow(color: .black.opacity(theme.isDark ? 0.48 : 0.16), radius: 22, y: 10)
     }
 
     private func sectionHeader(_ text: String) -> some View {
@@ -625,12 +625,12 @@ struct PermissionPopover: View {
         .padding(.vertical, 6)
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(theme.isDark ? Color(hex: 0x24252A) : Color.white)
+                .fill(theme.floatSurface)
                 .overlay(
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .stroke(theme.border, lineWidth: 0.9)
+                        .stroke(theme.menuBorder, lineWidth: 0.9)
                 )
         )
-        .shadow(color: .black.opacity(0.42), radius: 20, y: 8)
+        .shadow(color: .black.opacity(theme.isDark ? 0.46 : 0.15), radius: 20, y: 8)
     }
 }

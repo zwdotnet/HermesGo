@@ -136,7 +136,8 @@ struct ProcessGroupView: View {
                             )
                         } else {
                             Text(completedSummaryText)
-                                .font(.system(size: 13.5))
+                                .font(theme.font(13.5, scalable: false))
+                                .monospacedDigit()
                                 .foregroundColor(theme.textSecondary)
                                 .lineLimit(1)
                         }
@@ -241,6 +242,7 @@ struct ProcessStepDetailSheet: View {
                                 if let dur = tool.durationSeconds {
                                     Text(String(format: "%.2fs", dur))
                                         .font(.system(size: 12, design: .monospaced))
+                                        .monospacedDigit()
                                         .foregroundColor(theme.textSecondary)
                                         .padding(.horizontal, 7)
                                         .padding(.vertical, 2)
@@ -259,7 +261,19 @@ struct ProcessStepDetailSheet: View {
                                 detailBlock(title: "执行输出", content: String(out.prefix(12000)), mono: true)
                             }
                             if let diff = tool.inlineDiff, !diff.isEmpty {
-                                detailBlock(title: "变更 Diff", content: String(diff.prefix(12000)), mono: true)
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("变更 Diff")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundColor(theme.textSecondary)
+                                    DiffBlockView(
+                                        diffText: String(diff.prefix(12000)),
+                                        theme: theme,
+                                        fontSize: 12.5
+                                    )
+                                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(theme.codeBlockBackground))
+                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(theme.border, lineWidth: 0.7))
+                                }
                             }
                             if tool.rawArgs.isEmpty && (tool.resultText ?? "").isEmpty && (tool.summary ?? "").isEmpty {
                                 Text("暂无更多详情")
@@ -686,6 +700,7 @@ struct AutoGrowingTextView: UIViewRepresentable {
     @Binding var text: String
     @Binding var calculatedHeight: CGFloat
     var placeholder: String
+    var font: UIFont = UIFont.systemFont(ofSize: 16)
     var textColor: UIColor
     var placeholderColor: UIColor
     var enterToSend: Bool
@@ -701,9 +716,9 @@ struct AutoGrowingTextView: UIViewRepresentable {
         let tv = WrappingUITextView()
         tv.delegate = context.coordinator
         tv.backgroundColor = .clear
-        tv.font = UIFont.systemFont(ofSize: 16)
+        tv.font = font
         tv.textColor = textColor
-        tv.tintColor = UIColor(red: 0.357, green: 0.553, blue: 0.949, alpha: 1.0)
+        tv.tintColor = UIColor(red: 0.404, green: 0.620, blue: 0.996, alpha: 1.0)
         tv.isScrollEnabled = false
         tv.showsHorizontalScrollIndicator = false
         tv.showsVerticalScrollIndicator = true
@@ -722,7 +737,7 @@ struct AutoGrowingTextView: UIViewRepresentable {
 
         let label = UILabel()
         label.text = placeholder
-        label.font = UIFont.systemFont(ofSize: 16)
+        label.font = font
         label.textColor = placeholderColor
         label.numberOfLines = 1
         label.lineBreakMode = .byTruncatingTail
@@ -741,6 +756,10 @@ struct AutoGrowingTextView: UIViewRepresentable {
         context.coordinator.parent = self
         if uiView.text != text && uiView.markedTextRange == nil {
             uiView.text = text
+        }
+        if uiView.font != font {
+            uiView.font = font
+            context.coordinator.placeholderLabel?.font = font
         }
         uiView.textColor = textColor
         uiView.returnKeyType = enterToSend ? .send : .default

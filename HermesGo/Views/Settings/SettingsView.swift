@@ -9,7 +9,7 @@ struct SettingsView: View {
     @Environment(\.presentationMode) private var presentationMode
 
     private var theme: AppTheme {
-        AppTheme(isDark: colorScheme == .dark)
+        AppTheme(isDark: colorScheme == .dark, typography: store.typography)
     }
 
     var body: some View {
@@ -42,19 +42,28 @@ struct SettingsView: View {
                             .buttonStyle(.plain)
                         }
 
-                        settingsGroup(title: "外观") {
+                        settingsGroup(title: "外观与排版") {
                             HStack(spacing: 14) {
                                 iconTile("paintbrush")
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text("主题模式")
-                                        .font(.system(size: 16, weight: .medium))
+                                        .font(theme.font(16, weight: .medium, scalable: false))
                                         .foregroundColor(theme.textPrimary)
                                     Text("当前：\(store.colorSchemePreference.displayName)")
                                         .font(.system(size: 13))
                                         .foregroundColor(theme.textSecondary)
                                 }
                                 Spacer()
-                                Picker("", selection: $store.colorSchemePreference) {
+                                Picker("", selection: Binding(
+                                    get: { store.colorSchemePreference },
+                                    set: { newValue in
+                                        guard newValue != store.colorSchemePreference else { return }
+                                        Haptic.selection()
+                                        ThemeRevealAnimator.shared.reveal(from: nil) {
+                                            store.colorSchemePreference = newValue
+                                        }
+                                    }
+                                )) {
                                     ForEach(AppColorSchemePreference.allCases) { pref in
                                         Text(pref.displayName).tag(pref)
                                     }
@@ -64,6 +73,113 @@ struct SettingsView: View {
                             }
                             .padding(.horizontal, 16)
                             .padding(.vertical, 13)
+
+                            groupDivider
+
+                            // 4-step AI-HUB font scale selector + live preview
+                            VStack(alignment: .leading, spacing: 12) {
+                                HStack(spacing: 14) {
+                                    iconTile("textformat.size")
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text("对话字号")
+                                            .font(theme.font(16, weight: .medium, scalable: false))
+                                            .foregroundColor(theme.textPrimary)
+                                        Text("正文 \(String(format: "%.1f", theme.scaled(16))) pt · 四档比例调节")
+                                            .font(.system(size: 13))
+                                            .monospacedDigit()
+                                            .foregroundColor(theme.textSecondary)
+                                    }
+                                    Spacer()
+                                }
+
+                                HStack(spacing: 6) {
+                                    ForEach(FontScaleLevel.allCases) { level in
+                                        let active = (store.fontScaleLevel == level)
+                                        Button {
+                                            Haptic.selection()
+                                            withAnimation(MotionCurves.control) {
+                                                store.fontScaleLevel = level
+                                            }
+                                        } label: {
+                                            Text(level.displayName)
+                                                .font(.system(size: 13, weight: active ? .semibold : .regular))
+                                                .foregroundColor(active ? .white : theme.textSecondary)
+                                                .frame(maxWidth: .infinity)
+                                                .padding(.vertical, 7)
+                                                .background(
+                                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                                        .fill(active ? theme.accent : theme.surfaceElevated)
+                                                )
+                                                .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                        }
+                                        .buttonStyle(PressScaleButtonStyle())
+                                        .accessibilityIdentifier("settings_font_scale_\(level.rawValue)")
+                                    }
+                                }
+
+                                // Live miniature typography preview card
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("排版预览 · HermesGo")
+                                        .font(theme.font(15, weight: .semibold))
+                                        .foregroundColor(theme.textPrimary)
+                                    Text("深色 OLED 降档字重让中英混排与 128 tok/s 数据更锐利、长时间阅读不发胖。")
+                                        .font(theme.font(16))
+                                        .monospacedDigit()
+                                        .lineSpacing(theme.lineSpacing(5))
+                                        .foregroundColor(theme.textPrimary)
+                                    Text("let latencyMs = 4.2 // 120Hz 原生渲染")
+                                        .font(.system(size: max(11.5, theme.scaled(13)), design: .monospaced))
+                                        .foregroundColor(theme.accent)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(RoundedRectangle(cornerRadius: 6).fill(theme.codeBlockBackground))
+                                }
+                                .padding(12)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(theme.sunken)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                .stroke(theme.border, lineWidth: 0.7)
+                                        )
+                                )
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 13)
+
+                            groupDivider
+
+                            HStack(spacing: 14) {
+                                iconTile("textformat")
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("正文字体")
+                                        .font(theme.font(16, weight: .medium, scalable: false))
+                                        .foregroundColor(theme.textPrimary)
+                                    Text("代码块始终保持等宽字体")
+                                        .font(.system(size: 13))
+                                        .foregroundColor(theme.textSecondary)
+                                }
+                                Spacer()
+                                Picker("", selection: $store.fontStyle) {
+                                    ForEach(AppFontStyle.allCases) { style in
+                                        Text(style.displayName).tag(style)
+                                    }
+                                }
+                                .pickerStyle(.menu)
+                                .accentColor(theme.accent)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 13)
+
+                            groupDivider
+
+                            toggleRow(
+                                icon: "moon.stars",
+                                title: "OLED 暗色字重降档",
+                                subtitle: "深色模式减轻一档笔画，消除黑底白字发光发胖",
+                                isOn: $store.oledWeightStepDown
+                            )
                         }
 
                         settingsGroup(title: "输入与屏幕") {
@@ -100,8 +216,8 @@ struct SettingsView: View {
                             NavigationLink(destination: DiagnosticLogView()) {
                                 settingsRow(
                                     icon: "doc.text.magnifyingglass",
-                                    title: "运行与连接日志",
-                                    subtitle: "查看、复制与导出脱敏日志（支持文件 App 与巨魔提取）",
+                                    title: "运行与崩溃日志",
+                                    subtitle: "查看、复制与导出脱敏日志及崩溃堆栈（支持巨魔/文件提取）",
                                     showChevron: true
                                 )
                             }
@@ -237,7 +353,7 @@ struct ServerManagementView: View {
     @State private var showAddSheet: Bool = false
 
     private var theme: AppTheme {
-        AppTheme(isDark: colorScheme == .dark)
+        AppTheme(isDark: colorScheme == .dark, typography: store.typography)
     }
 
     var body: some View {
@@ -337,7 +453,7 @@ struct ServerSetupView: View {
     @State private var testSucceeded: Bool = false
 
     private var theme: AppTheme {
-        AppTheme(isDark: colorScheme == .dark)
+        AppTheme(isDark: colorScheme == .dark, typography: store.typography)
     }
 
     var body: some View {
@@ -577,7 +693,7 @@ struct CronJobsContentView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     private var theme: AppTheme {
-        AppTheme(isDark: colorScheme == .dark)
+        AppTheme(isDark: colorScheme == .dark, typography: store.typography)
     }
 
     var body: some View {

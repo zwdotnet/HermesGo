@@ -496,13 +496,13 @@ enum ReasoningEffortLevel: String, CaseIterable, Identifiable, Codable {
 
     var accentColor: Color {
         switch self {
-        case .none: return Color(hex: 0x8E8E93)
-        case .minimal: return Color(hex: 0x60A5FA)
-        case .low: return Color(hex: 0x4A89F3)
-        case .medium: return Color(hex: 0x5B7CFA)
-        case .high: return Color(hex: 0x7058E8)
-        case .xhigh: return Color(hex: 0x8B3DFF)
-        case .max: return Color(hex: 0x9333EA)
+        case .none: return Color(hex: 0x81858C)
+        case .minimal: return Color(hex: 0x679EFE)
+        case .low: return Color(hex: 0x4D93F8)
+        case .medium: return Color(hex: 0x6366F1)
+        case .high: return Color(hex: 0x9333EA)
+        case .xhigh: return Color(hex: 0x8B5CF6)
+        case .max: return Color(hex: 0xA855F7)
         }
     }
 
@@ -511,13 +511,13 @@ enum ReasoningEffortLevel: String, CaseIterable, Identifiable, Codable {
         case .none:
             return [Color.gray.opacity(0.25), Color.gray.opacity(0.25)]
         case .minimal, .low:
-            return [Color(hex: 0x3B82F6), Color(hex: 0x60A5FA)]
+            return [Color(hex: 0x4176E6), Color(hex: 0x4D93F8)]
         case .medium:
-            return [Color(hex: 0x3B82F6), Color(hex: 0x6366F1)]
+            return [Color(hex: 0x4176E6), Color(hex: 0x6D28D9)]
         case .high:
-            return [Color(hex: 0x3B5BDB), Color(hex: 0x6D4AFF), Color(hex: 0x8B46F6)]
+            return [Color(hex: 0x3B1178), Color(hex: 0x6D28D9), Color(hex: 0x9333EA)]
         case .xhigh, .max:
-            return [Color(hex: 0x3B1080), Color(hex: 0x6D28D9), Color(hex: 0x9333EA), Color(hex: 0xB35CFF)]
+            return [Color(hex: 0x3B1178), Color(hex: 0x6D28D9), Color(hex: 0x9333EA), Color(hex: 0xC084FC)]
         }
     }
 

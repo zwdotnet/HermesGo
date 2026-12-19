@@ -30,6 +30,9 @@ final class AppStore: ObservableObject {
         static let reasoningEffort = "hermesgo.reasoningEffort.v1"
         static let showAllModels = "hermesgo.showAllModels.v1"
         static let readSessionTimestamps = "hermesgo.readSessionTs.v1"
+        static let fontScaleLevel = "hermesgo.fontScaleLevel.v1"
+        static let fontStyle = "hermesgo.fontStyle.v1"
+        static let oledWeightStepDown = "hermesgo.oledWeightStepDown.v1"
     }
 
     // MARK: - Services
@@ -135,6 +138,23 @@ final class AppStore: ObservableObject {
     }
     @Published var approvalMode: ApprovalModeOption = .smart {
         didSet { UserDefaults.standard.set(approvalMode.rawValue, forKey: Keys.approvalMode) }
+    }
+    @Published var fontScaleLevel: FontScaleLevel = .standard {
+        didSet { UserDefaults.standard.set(fontScaleLevel.rawValue, forKey: Keys.fontScaleLevel) }
+    }
+    @Published var fontStyle: AppFontStyle = .system {
+        didSet { UserDefaults.standard.set(fontStyle.rawValue, forKey: Keys.fontStyle) }
+    }
+    @Published var oledWeightStepDown: Bool = true {
+        didSet { UserDefaults.standard.set(oledWeightStepDown, forKey: Keys.oledWeightStepDown) }
+    }
+
+    var typography: TypographySettings {
+        TypographySettings(
+            scaleLevel: fontScaleLevel,
+            fontStyle: fontStyle,
+            oledDarkWeightStepDown: oledWeightStepDown
+        )
     }
 
     // MARK: - Internal Connection Control
@@ -373,6 +393,17 @@ final class AppStore: ObservableObject {
         if let rawScheme = defaults.string(forKey: Keys.colorScheme),
            let pref = AppColorSchemePreference(rawValue: rawScheme) {
             colorSchemePreference = pref
+        }
+        if let rawScale = defaults.string(forKey: Keys.fontScaleLevel),
+           let scale = FontScaleLevel(rawValue: rawScale) {
+            fontScaleLevel = scale
+        }
+        if let rawFont = defaults.string(forKey: Keys.fontStyle),
+           let style = AppFontStyle(rawValue: rawFont) {
+            fontStyle = style
+        }
+        if defaults.object(forKey: Keys.oledWeightStepDown) != nil {
+            oledWeightStepDown = defaults.bool(forKey: Keys.oledWeightStepDown)
         }
         keepScreenAwake = defaults.bool(forKey: Keys.keepScreenAwake)
         UIApplication.shared.isIdleTimerDisabled = keepScreenAwake
@@ -2067,6 +2098,12 @@ final class AppStore: ObservableObject {
 
     // MARK: - Image Upload (Immediate Thumbnail Preview + Failure Retry)
 
+    func uploadImages(_ images: [UIImage], compress: Bool = true) async {
+        for image in images {
+            await uploadImage(image, compress: compress)
+        }
+    }
+
     func uploadImage(_ image: UIImage, compress: Bool = true) async {
         let item = StagedImageAttachment(image: image, compress: compress, isUploading: true)
         stagedImages.append(item)
@@ -2092,8 +2129,7 @@ final class AppStore: ObservableObject {
             return
         }
 
-        let quality: CGFloat = compress ? 0.72 : 0.94
-        guard let data = image.jpegData(compressionQuality: quality) else {
+        guard let data = await ImagePreparer.prepareJPEGData(from: image, compress: compress) else {
             if let idx = stagedImages.firstIndex(where: { $0.id == id }) {
                 stagedImages[idx].isUploading = false
                 stagedImages[idx].errorMessage = "图片编码失败"
@@ -2102,7 +2138,7 @@ final class AppStore: ObservableObject {
             return
         }
         do {
-            let filename = "ios_\(Int(Date().timeIntervalSince1970)).jpg"
+            let filename = "ios_\(Int(Date().timeIntervalSince1970))_\(id.uuidString.prefix(4)).jpg"
             let path = try await http.uploadChatImage(data: data, filename: filename, mimeType: "image/jpeg")
             if let idx = stagedImages.firstIndex(where: { $0.id == id }) {
                 stagedImages[idx].serverPath = path
@@ -3207,6 +3243,16 @@ final class AppStore: ObservableObject {
             ("tool_search", "queries=(network diagnostics)")
         ]
         for (i, pair) in samples.enumerated() {
+            let sampleDiff: String? = (pair.0 == "edit_file") ? """
+            --- a/srv/workspace/ops/router.md
+            +++ b/srv/workspace/ops/router.md
+            @@ -12,4 +12,5 @@
+             # WireGuard Firewall Rules
+            -option proto 'tcp'
+            +option proto 'udp'
+            +option dest_port '51820'
+             option target 'ACCEPT'
+            """ : nil
             tools.append(ToolCallItem(
                 id: "tc-\(i)",
                 name: pair.0,
@@ -3216,7 +3262,7 @@ final class AppStore: ObservableObject {
                 durationSeconds: 0.35 + Double(i) * 0.1,
                 summary: "执行完成",
                 resultText: "OK: step \(i + 1) succeeded with clean output.",
-                inlineDiff: nil,
+                inlineDiff: sampleDiff,
                 progressPercent: nil,
                 progressMessage: nil
             ))
@@ -3239,8 +3285,14 @@ final class AppStore: ObservableObject {
 
                 ## 1. 误会点一：`--host 192.168.1.10` 不是「指向台式机」，而是「绑定 NAS 自己的网卡」
 
-                - **OpenClaw**：和 Hermes 同赛道（7×24 IM 个人助理），但 Hermes 原生内置了 `hermes import-agent openclaw`，且在工程完成度上更新、更省心，**新装直接选 Hermes 即可**。
-                - **过程折叠**：11 步排查已统一收拢到上方固定高度滚动容器中，默认折叠不刷屏。
+                - [x] 已放行 `wg0` 入站 UDP `51820` 端口并验证握手
+                - [ ] 后续可在 NAS 侧追加定时健康检查脚本
+
+                ```bash
+                # 验证 WireGuard 隧道与路由表
+                wg show wg0 latest-handshakes
+                ip route get 192.168.1.10 --brief
+                ```
 
                 ## 2. 规则对比
 

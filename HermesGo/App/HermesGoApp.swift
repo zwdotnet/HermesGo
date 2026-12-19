@@ -7,6 +7,7 @@ struct HermesGoApp: App {
 
     init() {
         let isDemo = ProcessInfo.processInfo.arguments.contains("--uitest-demo")
+        CrashDiagnostics.shared.install(isDemoMode: isDemo)
         _store = StateObject(wrappedValue: AppStore(demoMode: isDemo))
     }
 

@@ -152,6 +152,10 @@ final class AppLogger {
             if fileManager.fileExists(atPath: metricsURL.path) {
                 urls.append(metricsURL)
             }
+            let crashURL = CrashDiagnostics.crashLogURL
+            if fileManager.fileExists(atPath: crashURL.path) {
+                urls.append(crashURL)
+            }
             return urls
         }
     }
@@ -159,7 +163,7 @@ final class AppLogger {
     func totalSizeDescription() -> String {
         queue.sync {
             var total: UInt64 = 0
-            for url in [activeLogURL, backupLogURL, NetworkMetricsStore.shared.metricsFileURL] {
+            for url in [activeLogURL, backupLogURL, NetworkMetricsStore.shared.metricsFileURL, CrashDiagnostics.crashLogURL] {
                 if let attrs = try? fileManager.attributesOfItem(atPath: url.path),
                    let size = attrs[.size] as? UInt64 {
                     total += size
@@ -177,6 +181,7 @@ final class AppLogger {
             guard !isDemoMode else { return }
             try? fileManager.removeItem(at: activeLogURL)
             try? fileManager.removeItem(at: backupLogURL)
+            try? fileManager.removeItem(at: CrashDiagnostics.crashLogURL)
         }
         info("Logger", "日志已清空")
     }

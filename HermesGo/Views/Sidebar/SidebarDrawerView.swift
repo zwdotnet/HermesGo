@@ -10,11 +10,12 @@ struct SidebarDrawerView: View {
     @State private var renameDraft: String = ""
     @State private var showRenameSheet: Bool = false
     @State private var sessionPendingDelete: SessionSummary?
+    @State private var themeToggleCenter: CGPoint = .zero
 
     private let maxVisibleSessionsPerFolder = 5
 
     private var theme: AppTheme {
-        AppTheme(isDark: colorScheme == .dark)
+        AppTheme(isDark: colorScheme == .dark, typography: store.typography)
     }
 
     var body: some View {
@@ -24,7 +25,7 @@ struct SidebarDrawerView: View {
                 ForEach(SidebarTab.allCases, id: \.self) { tab in
                     Button {
                         Haptic.selection()
-                        withAnimation(.easeInOut(duration: 0.16)) {
+                        withAnimation(MotionCurves.swift) {
                             store.sidebarTab = tab
                         }
                         if tab == .archived {
@@ -32,10 +33,10 @@ struct SidebarDrawerView: View {
                         }
                     } label: {
                         Text(tab.rawValue)
-                            .font(.system(size: 15.5, weight: store.sidebarTab == tab ? .semibold : .regular))
+                            .font(theme.font(15.5, weight: store.sidebarTab == tab ? .semibold : .regular, scalable: false))
                             .foregroundColor(store.sidebarTab == tab ? theme.accent : theme.textSecondary)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PressScaleButtonStyle())
 
                     if tab == .active {
                         Rectangle()
@@ -48,7 +49,7 @@ struct SidebarDrawerView: View {
 
                 Button {
                     Haptic.light()
-                    withAnimation(.easeInOut(duration: 0.18)) {
+                    withAnimation(isSearchVisible ? MotionCurves.foldClose : MotionCurves.foldOpen) {
                         isSearchVisible.toggle()
                         if !isSearchVisible { store.sessionSearchText = "" }
                     }
@@ -157,7 +158,9 @@ struct SidebarDrawerView: View {
 
                 Button {
                     Haptic.selection()
-                    store.toggleThemeQuick()
+                    ThemeRevealAnimator.shared.reveal(from: themeToggleCenter) {
+                        store.toggleThemeQuick()
+                    }
                 } label: {
                     Image(systemName: colorScheme == .dark ? "moon.fill" : "sun.max.fill")
                         .font(.system(size: 13, weight: .medium))
@@ -165,7 +168,8 @@ struct SidebarDrawerView: View {
                         .frame(width: 34, height: 34)
                         .background(Circle().fill(theme.surfaceElevated))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PressScaleButtonStyle(pressedScale: 0.92))
+                .captureGlobalCenter($themeToggleCenter)
                 .accessibilityIdentifier("sidebar_theme_toggle")
 
                 Button {
@@ -178,7 +182,7 @@ struct SidebarDrawerView: View {
                         .frame(width: 34, height: 34)
                         .background(Circle().fill(theme.surfaceElevated))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PressScaleButtonStyle(pressedScale: 0.92))
                 .accessibilityIdentifier("sidebar_settings_button")
             }
             .padding(.horizontal, 16)
@@ -269,8 +273,9 @@ struct SidebarDrawerView: View {
             HStack(spacing: 8) {
                 Button {
                     Haptic.selection()
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        if store.expandedWorkspaces.contains(name) {
+                    let closing = store.expandedWorkspaces.contains(name)
+                    withAnimation(closing ? MotionCurves.foldClose : MotionCurves.foldOpen) {
+                        if closing {
                             store.expandedWorkspaces.remove(name)
                         } else {
                             store.expandedWorkspaces.insert(name)
@@ -282,7 +287,7 @@ struct SidebarDrawerView: View {
                             .font(.system(size: 14, weight: .regular))
                             .foregroundColor(theme.textSecondary)
                         Text(name)
-                            .font(.system(size: 14, weight: .medium))
+                            .font(theme.font(14, weight: .medium, scalable: false))
                             .foregroundColor(theme.textPrimary)
                             .lineLimit(1)
                         Spacer(minLength: 4)
@@ -323,7 +328,7 @@ struct SidebarDrawerView: View {
                 if hasOverflow && !isSearching {
                     Button {
                         Haptic.selection()
-                        withAnimation(.easeInOut(duration: 0.18)) {
+                        withAnimation(isShowingAll ? MotionCurves.foldClose : MotionCurves.foldOpen) {
                             if isShowingAll {
                                 store.fullyExpandedWorkspaceFolders.remove(name)
                             } else {
@@ -376,7 +381,7 @@ struct SidebarDrawerView: View {
             } label: {
                 HStack(spacing: 6) {
                     Text(session.displayTitle)
-                        .font(.system(size: 13.5, weight: isSelected ? .medium : .regular))
+                        .font(theme.font(13.5, weight: isSelected ? .medium : .regular, scalable: false))
                         .foregroundColor(isSelected ? theme.textPrimary : theme.textSecondary)
                         .lineLimit(1)
                     Spacer(minLength: 4)
@@ -429,6 +434,7 @@ struct SidebarDrawerView: View {
             } else {
                 Text(session.relativeTimeString)
                     .font(.system(size: 11.5))
+                    .monospacedDigit()
                     .foregroundColor(theme.textTertiary)
                     .fixedSize()
             }
@@ -490,6 +496,7 @@ private struct SidebarLatencyBadge: View {
                         VStack(spacing: 2) {
                             Text("\(ms) ms")
                                 .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .monospacedDigit()
                                 .foregroundColor(theme.textSecondary)
                             HStack(spacing: 2) {
                                 ForEach(0..<10, id: \.self) { i in
