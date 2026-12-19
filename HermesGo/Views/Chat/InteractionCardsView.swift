@@ -593,6 +593,7 @@ struct ClarifyCardView: View {
                                     RoundedRectangle(cornerRadius: 8)
                                         .fill(selected ? theme.accentSoft : theme.surfaceElevated)
                                 )
+                                .contentShape(RoundedRectangle(cornerRadius: 8))
                             }
                             .buttonStyle(.plain)
                             .accessibilityIdentifier("clarify_choice_\(q.qid)_\(choice)")

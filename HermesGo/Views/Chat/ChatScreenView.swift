@@ -997,6 +997,8 @@ struct ChatScreenView: View {
                 }
             }
             .font(.system(size: 11.5))
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("message_send_status_\(status.rawValue)")
 
             if status == .failed {
                 HStack(spacing: 8) {
@@ -1014,6 +1016,7 @@ struct ChatScreenView: View {
                         .padding(.horizontal, 10)
                         .padding(.vertical, 4)
                         .background(Capsule().fill(theme.accentSoft))
+                        .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("retry_failed_message_button")
@@ -1028,6 +1031,7 @@ struct ChatScreenView: View {
                             .padding(.horizontal, 10)
                             .padding(.vertical, 4)
                             .background(Capsule().fill(theme.surfaceElevated))
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("dismiss_failed_message_button")
@@ -1035,7 +1039,6 @@ struct ChatScreenView: View {
             }
         }
         .padding(.trailing, 4)
-        .accessibilityIdentifier("message_send_status_\(status.rawValue)")
     }
 
     private func hideKeyboard() {

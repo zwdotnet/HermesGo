@@ -106,14 +106,14 @@ final class HermesGoSnapshotTests: XCTestCase {
         let submitClarify = app.buttons["clarify_submit_button"]
         if submitClarify.waitForExistence(timeout: 3) && submitClarify.isEnabled {
             submitClarify.tap()
-            RunLoop.current.run(until: Date().addingTimeInterval(0.4))
-            XCTAssertFalse(submitClarify.exists, "Clarify card should dismiss after submitting multi-select answers")
+            let clarifyGone = expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: submitClarify)
+            wait(for: [clarifyGone], timeout: 4)
         }
 
-        if retryBtn.waitForExistence(timeout: 3) {
+        if retryBtn.waitForExistence(timeout: 4) {
             retryBtn.tap()
-            RunLoop.current.run(until: Date().addingTimeInterval(0.5))
-            XCTAssertFalse(retryBtn.exists, "Failed message retry button should clear after retry succeeds")
+            let retryGone = expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: retryBtn)
+            wait(for: [retryGone], timeout: 4)
         }
         app.terminate()
     }
