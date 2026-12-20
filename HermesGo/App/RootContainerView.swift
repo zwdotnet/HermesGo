@@ -97,7 +97,7 @@ struct RootContainerView: View {
             InAppBrowserSheet(
                 request: req,
                 theme: theme,
-                authServerBaseURL: store.activeServer?.baseURL,
+                authServerBaseURL: store.activeServer?.normalizedBaseURL,
                 authCookies: store.browserAuthCookies,
                 authBearerToken: store.browserAuthBearerToken
             )

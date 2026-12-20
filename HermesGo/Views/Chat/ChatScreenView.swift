@@ -475,7 +475,7 @@ struct ChatScreenView: View {
                                 theme: theme,
                                 baseSize: 16,
                                 lineSpacingBase: 5,
-                                baseURL: store.activeServer?.baseURL
+                                baseURL: store.activeServer?.normalizedBaseURL
                             ),
                             maxWidth: bubbleMaxW,
                             shrinkToFitWidth: true,
@@ -535,7 +535,7 @@ struct ChatScreenView: View {
                         theme: theme,
                         contentWidth: listContentWidth,
                         isStreaming: message.isStreaming,
-                        baseURL: store.activeServer?.baseURL,
+                        baseURL: store.activeServer?.normalizedBaseURL,
                         onOpenURL: { url in store.openLink(url) }
                     )
                     .equatable()

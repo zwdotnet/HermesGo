@@ -472,7 +472,7 @@ final class AppStore: ObservableObject {
     }
 
     func openLinkString(_ raw: String) {
-        let baseURL = activeServer?.baseURL
+        let baseURL = activeServer?.normalizedBaseURL
         guard let resolved = LinkResolver.resolve(raw, baseURL: baseURL) else {
             showToast("无法识别链接地址")
             return
