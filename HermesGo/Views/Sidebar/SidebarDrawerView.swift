@@ -56,14 +56,12 @@ struct SidebarDrawerView: View {
                             if !isSearchVisible { sessionList.sessionSearchText = "" }
                         }
                     } label: {
-                        ZStack {
-                            Color.primary.opacity(0.001)
-                            Image(systemName: "magnifyingglass")
-                                .font(.system(size: 15.5, weight: .regular))
-                                .foregroundColor(isSearchVisible ? theme.accent : theme.textSecondary)
-                        }
-                        .frame(width: 32, height: 32)
-                        .contentShape(Rectangle())
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 15.5, weight: .regular))
+                            .foregroundColor(isSearchVisible ? theme.accent : theme.textSecondary)
+                            .frame(width: 32, height: 32)
+                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(theme.sidebarBackground))
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
 
@@ -71,14 +69,12 @@ struct SidebarDrawerView: View {
                         Haptic.light()
                         navigation.isBookmarksPresented = true
                     } label: {
-                        ZStack {
-                            Color.primary.opacity(0.001)
-                            Image(systemName: "bookmark")
-                                .font(.system(size: 14.5, weight: .regular))
-                                .foregroundColor(theme.textSecondary)
-                        }
-                        .frame(width: 32, height: 32)
-                        .contentShape(Rectangle())
+                        Image(systemName: "bookmark")
+                            .font(.system(size: 14.5, weight: .regular))
+                            .foregroundColor(theme.textSecondary)
+                            .frame(width: 32, height: 32)
+                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(theme.sidebarBackground))
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("sidebar_bookmarks_button")
@@ -88,14 +84,12 @@ struct SidebarDrawerView: View {
                         Haptic.light()
                         navigation.isCronSheetPresented = true
                     } label: {
-                        ZStack {
-                            Color.primary.opacity(0.001)
-                            Image(systemName: "clock.arrow.2.circlepath")
-                                .font(.system(size: 15, weight: .regular))
-                                .foregroundColor(theme.textSecondary)
-                        }
-                        .frame(width: 32, height: 32)
-                        .contentShape(Rectangle())
+                        Image(systemName: "clock.arrow.2.circlepath")
+                            .font(.system(size: 15, weight: .regular))
+                            .foregroundColor(theme.textSecondary)
+                            .frame(width: 32, height: 32)
+                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(theme.sidebarBackground))
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("定时任务")
@@ -279,14 +273,12 @@ struct SidebarDrawerView: View {
                 Haptic.light()
                 store.startNewSession()
             } label: {
-                ZStack {
-                    Color.primary.opacity(0.001)
-                    Image(systemName: "square.and.pencil")
-                        .font(.system(size: 16, weight: .regular))
-                        .foregroundColor(theme.textSecondary)
-                }
-                .frame(width: 30, height: 30)
-                .contentShape(Rectangle())
+                Image(systemName: "square.and.pencil")
+                    .font(.system(size: 16, weight: .regular))
+                    .foregroundColor(theme.textSecondary)
+                    .frame(width: 30, height: 30)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(theme.sidebarBackground))
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("sidebar_new_chat_button")

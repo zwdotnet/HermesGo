@@ -174,6 +174,8 @@ private struct DrawerOffsetContainer<Sidebar: View, Main: View>: View {
             // Main chat canvas sliding cleanly over sidebar
             main()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .allowsHitTesting(!isDrawerOpen)
+                .accessibilityHidden(isDrawerOpen)
                 .background(theme.background.ignoresSafeArea())
                 .overlay(
                     Color.black
