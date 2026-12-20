@@ -29,6 +29,7 @@ final class RemoteImageMemoryCache {
 struct AuthenticatedRemoteImageView: View {
     let urlString: String
     let theme: AppTheme
+    var isInlineCard: Bool = false
     let loadData: (String) async throws -> Data
     let onPreview: (UIImage) -> Void
 
@@ -44,15 +45,27 @@ struct AuthenticatedRemoteImageView: View {
                     Haptic.light()
                     onPreview(uiImg)
                 } label: {
-                    Image(uiImage: uiImg)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                        .frame(width: 96, height: 96)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .stroke(theme.border, lineWidth: 0.7)
-                        )
+                    if isInlineCard {
+                        Image(uiImage: uiImg)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(maxWidth: .infinity, maxHeight: 280, alignment: .leading)
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .stroke(theme.border, lineWidth: 0.7)
+                            )
+                    } else {
+                        Image(uiImage: uiImg)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                            .frame(width: 96, height: 96)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .stroke(theme.border, lineWidth: 0.7)
+                            )
+                    }
                 }
                 .buttonStyle(.plain)
             } else if failed {
@@ -64,29 +77,31 @@ struct AuthenticatedRemoteImageView: View {
                         Image(systemName: "arrow.clockwise")
                             .font(.system(size: 15, weight: .medium))
                             .foregroundColor(theme.textSecondary)
-                        Text("重试")
-                            .font(.system(size: 11))
+                        Text(isInlineCard ? "图片加载失败 · 点击重试" : "重试")
+                            .font(.system(size: 11.5))
                             .foregroundColor(theme.textTertiary)
                     }
-                    .frame(width: 96, height: 96)
+                    .frame(width: isInlineCard ? nil : 96, height: isInlineCard ? 120 : 96)
+                    .frame(maxWidth: isInlineCard ? .infinity : nil)
                     .background(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        RoundedRectangle(cornerRadius: isInlineCard ? 14 : 12, style: .continuous)
                             .fill(theme.surfaceElevated)
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        RoundedRectangle(cornerRadius: isInlineCard ? 14 : 12, style: .continuous)
                             .stroke(theme.border, lineWidth: 0.7)
                     )
                 }
                 .buttonStyle(.plain)
             } else {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                RoundedRectangle(cornerRadius: isInlineCard ? 14 : 12, style: .continuous)
                     .fill(theme.surfaceElevated)
-                    .frame(width: 96, height: 96)
+                    .frame(width: isInlineCard ? nil : 96, height: isInlineCard ? 140 : 96)
+                    .frame(maxWidth: isInlineCard ? .infinity : nil)
                     .overlay(
                         Group {
                             if isLoading {
-                                ProgressView().scaleEffect(0.75)
+                                ProgressView().scaleEffect(0.8)
                             } else {
                                 Image(systemName: "photo")
                                     .foregroundColor(theme.textTertiary)

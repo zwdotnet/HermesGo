@@ -147,7 +147,9 @@ struct ChatScreenView: View {
                 Haptic.light()
                 hideKeyboard()
                 store.activeOverlay = .none
-                store.isDrawerOpen.toggle()
+                withAnimation(MotionCurves.drawer) {
+                    store.isDrawerOpen.toggle()
+                }
             } label: {
                 Image(systemName: "line.3.horizontal")
                     .font(.system(size: 18, weight: .medium))
@@ -468,27 +470,34 @@ struct ChatScreenView: View {
                         }
                     }
                     if !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        let bubbleMaxW = max(160, listContentWidth - 44 - 32)
-                        SelectableAttributedText(
-                            attributedText: MarkdownRendererView.renderPlainSelectableText(
-                                message.text,
-                                theme: theme,
-                                baseSize: 16,
-                                lineSpacingBase: 5,
-                                baseURL: store.activeServer?.normalizedBaseURL
-                            ),
-                            maxWidth: bubbleMaxW,
-                            shrinkToFitWidth: true,
-                            linkTintColor: UIColor(theme.accent),
-                            onOpenURL: { url in store.openLink(url) }
+                        MarkdownRendererView.renderPlainLinkedText(
+                            message.text,
+                            theme: theme,
+                            linkContext: store.currentLinkContext
                         )
-                        .fixedSize(horizontal: true, vertical: true)
+                        .font(theme.font(16))
+                        .foregroundColor(theme.textPrimary)
+                        .lineSpacing(theme.lineSpacing(5))
+                        .fixedSize(horizontal: false, vertical: true)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 11)
                         .background(
                             RoundedRectangle(cornerRadius: 18, style: .continuous)
                                 .fill(theme.userBubble)
                         )
+                        .contextMenu {
+                            Button {
+                                freeSelectPayload = FreeTextSelectionPayload(text: message.text, title: "自由选择文字")
+                            } label: {
+                                Label("自由选择文字", systemImage: "text.cursor")
+                            }
+                            Button {
+                                UIPasteboard.general.string = message.text
+                                store.showToast("已复制消息")
+                            } label: {
+                                Label("复制消息", systemImage: "doc.on.doc")
+                            }
+                        }
                     }
                     if let status = message.sendStatus {
                         userSendStatusLabel(for: message, status: status)
@@ -535,10 +544,33 @@ struct ChatScreenView: View {
                         theme: theme,
                         contentWidth: listContentWidth,
                         isStreaming: message.isStreaming,
-                        baseURL: store.activeServer?.normalizedBaseURL,
-                        onOpenURL: { url in store.openLink(url) }
+                        linkContext: store.currentLinkContext,
+                        onLoadImageData: { urlStr in
+                            try await store.http.fetchImageData(from: urlStr, sessionId: store.selectedSessionId)
+                        },
+                        onPreviewImage: { img in
+                            previewImage = PreviewImagePayload(image: img)
+                        }
                     )
                     .equatable()
+                    .contextMenu {
+                        Button {
+                            freeSelectPayload = FreeTextSelectionPayload(text: message.text, title: "自由选择文字")
+                        } label: {
+                            Label("自由选择文字", systemImage: "text.cursor")
+                        }
+                        Button {
+                            UIPasteboard.general.string = message.text
+                            store.showToast("已复制回复")
+                        } label: {
+                            Label("复制全文", systemImage: "doc.on.doc")
+                        }
+                        Button {
+                            sharePayload = SharePayload(text: message.text)
+                        } label: {
+                            Label("分享", systemImage: "square.and.arrow.up")
+                        }
+                    }
                 }
 
                 if let err = message.errorMessage, !err.isEmpty {
@@ -637,7 +669,7 @@ struct ChatScreenView: View {
                 urlString: urlStr,
                 theme: theme,
                 loadData: { targetURL in
-                    try await store.http.fetchImageData(from: targetURL)
+                    try await store.http.fetchImageData(from: targetURL, sessionId: store.selectedSessionId)
                 },
                 onPreview: { uiImg in
                     previewImage = PreviewImagePayload(image: uiImg)

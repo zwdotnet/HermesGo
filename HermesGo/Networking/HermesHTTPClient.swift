@@ -317,13 +317,16 @@ final class HermesHTTPClient {
         )
         let (data, _) = try await perform(req)
         let capturedBase = baseURL
+        let capturedProfile = profileName.isEmpty ? "default" : profileName
+        let capturedSessionId = sessionId
         // Decode JSON + inline base64 images off the main actor so switching sessions never stalls UI
         return await Task.detached(priority: .userInitiated) {
             guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let rawMessages = root["messages"] as? [[String: Any]] else {
                 return []
             }
-            return Self.parseTranscriptRows(rawMessages, baseURL: capturedBase)
+            let ctx = LinkContext(baseURL: capturedBase, profileName: capturedProfile, sessionId: capturedSessionId)
+            return Self.parseTranscriptRows(rawMessages, linkContext: ctx)
         }.value
     }
 
@@ -397,17 +400,13 @@ final class HermesHTTPClient {
     }
 
     /// Fetches remote image bytes via the authenticated ephemeral URLSession (carries login cookies and, for same-host URLs, Bearer headers).
-    func fetchImageData(from urlString: String) async throws -> Data {
-        let resolvedURL: URL
-        if urlString.hasPrefix("/") {
-            guard let base = baseURL,
-                  let url = URL(string: base.absoluteString + urlString) else {
-                throw HermesHTTPError.invalidURL
-            }
-            resolvedURL = url
-        } else if let url = URL(string: urlString) {
-            resolvedURL = url
-        } else {
+    func fetchImageData(from urlString: String, sessionId: String? = nil) async throws -> Data {
+        let ctx = LinkContext(
+            baseURL: baseURL,
+            profileName: profileName.isEmpty ? "default" : profileName,
+            sessionId: sessionId
+        )
+        guard let resolvedURL = LinkResolver.resolve(urlString, context: ctx) else {
             throw HermesHTTPError.invalidURL
         }
 
@@ -517,7 +516,7 @@ final class HermesHTTPClient {
 
     // MARK: - Transcript Parser (Honors display_kind=hidden, display_content, inline images)
 
-    static func parseTranscriptRows(_ rows: [[String: Any]], baseURL: URL?) -> [ChatMessage] {
+    static func parseTranscriptRows(_ rows: [[String: Any]], linkContext: LinkContext) -> [ChatMessage] {
         var result: [ChatMessage] = []
         var toolIndexById: [String: (msgIdx: Int, toolIdx: Int)] = [:]
         var lastUserTimestamp: Date? = nil
@@ -554,7 +553,7 @@ final class HermesHTTPClient {
             } else {
                 effectiveContent = row["content"]
             }
-            let (contentText, extractedImages) = extractContentAndImages(effectiveContent, rowId: rowId, baseURL: baseURL)
+            let (contentText, extractedImages) = extractContentAndImages(effectiveContent, rowId: rowId, linkContext: linkContext)
 
             let reasoningCandidates: [String] = [
                 row["reasoning"] as? String,
@@ -682,14 +681,22 @@ final class HermesHTTPClient {
         return result
     }
 
-    static func extractContentAndImages(_ raw: Any?, rowId: String, baseURL: URL?) -> (String, [ChatImageItem]) {
-        if let str = raw as? String { return (str, []) }
+    private static let atImageRegex = try? NSRegularExpression(pattern: #"@image:([^\s\n]+)"#)
+
+    static func extractContentAndImages(_ raw: Any?, rowId: String, linkContext: LinkContext) -> (String, [ChatImageItem]) {
+        if let str = raw as? String {
+            return extractInlineAtImages(from: str, rowId: rowId, linkContext: linkContext)
+        }
         if let parts = raw as? [[String: Any]] {
             var chunks: [String] = []
             var images: [ChatImageItem] = []
             for (pIdx, part) in parts.enumerated() {
                 if let text = part["text"] as? String {
-                    chunks.append(text)
+                    let (cleanedText, atImgs) = extractInlineAtImages(from: text, rowId: "\(rowId)-p\(pIdx)", linkContext: linkContext)
+                    if !cleanedText.isEmpty {
+                        chunks.append(cleanedText)
+                    }
+                    images.append(contentsOf: atImgs)
                 } else if (part["type"] as? String) == "image_url",
                           let imgObj = part["image_url"] as? [String: Any],
                           let urlStr = imgObj["url"] as? String, !urlStr.isEmpty {
@@ -699,16 +706,44 @@ final class HermesHTTPClient {
                         if let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) {
                             images.append(ChatImageItem(id: "\(rowId)-img-\(pIdx)", imageData: data))
                         }
-                    } else if urlStr.hasPrefix("http://") || urlStr.hasPrefix("https://") {
-                        images.append(ChatImageItem(id: "\(rowId)-img-\(pIdx)", remoteURL: urlStr))
-                    } else if urlStr.hasPrefix("/"), let base = baseURL {
-                        images.append(ChatImageItem(id: "\(rowId)-img-\(pIdx)", remoteURL: base.absoluteString + urlStr))
+                    } else if let resolved = LinkResolver.resolve(urlStr, context: linkContext) {
+                        images.append(ChatImageItem(id: "\(rowId)-img-\(pIdx)", remoteURL: resolved.absoluteString))
                     }
                 }
             }
             return (chunks.joined(separator: "\n"), images)
         }
         return ("", [])
+    }
+
+    /// Extracts Hermes `@image:/abs/path` directives from historical user messages into authenticated
+    /// `/api/fs/download?...` thumbnails so sent images stay rendered after switching sessions.
+    private static func extractInlineAtImages(from text: String, rowId: String, linkContext: LinkContext) -> (String, [ChatImageItem]) {
+        guard text.contains("@image:"), let regex = atImageRegex else {
+            return (text, [])
+        }
+        let ns = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return (text, []) }
+
+        var images: [ChatImageItem] = []
+        let mutable = NSMutableString(string: text)
+        for (idx, m) in matches.enumerated() {
+            guard m.numberOfRanges >= 2 else { continue }
+            let path = ns.substring(with: m.range(at: 1))
+            if let dlURL = LinkResolver.buildHermesDownloadURL(fsPath: path, context: linkContext) {
+                images.append(ChatImageItem(id: "\(rowId)-atimg-\(idx)", remoteURL: dlURL.absoluteString))
+            }
+        }
+        for m in matches.reversed() {
+            mutable.replaceCharacters(in: m.range, with: "")
+        }
+        let cleaned = (mutable as String)
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+        return (cleaned, images)
     }
 
     static func compactArgsSummary(_ raw: String) -> String {

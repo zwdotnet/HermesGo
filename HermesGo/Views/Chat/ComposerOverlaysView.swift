@@ -45,9 +45,10 @@ struct ModelSettingsPopover: View {
     @EnvironmentObject var store: AppStore
     let theme: AppTheme
     let onOpenModelPicker: () -> Void
+    @State private var previewEffort: ReasoningEffortLevel? = nil
 
     var body: some View {
-        let effort = store.reasoningEffort
+        let effort = previewEffort ?? store.reasoningEffort
         let levels = store.supportedEffortsForCurrentModel
         let cardBg = theme.floatSurface
 
@@ -95,9 +96,13 @@ struct ModelSettingsPopover: View {
 
                     ReasoningEffortSlider(
                         levels: levels,
-                        selected: effort,
+                        selected: store.reasoningEffort,
                         theme: theme,
+                        onPreviewChanged: { liveLevel in
+                            previewEffort = liveLevel
+                        },
                         onSelect: { newLevel in
+                            previewEffort = nil
                             Task { await store.setReasoningEffort(newLevel) }
                         }
                     )
@@ -143,6 +148,7 @@ struct ReasoningEffortSlider: View {
     let levels: [ReasoningEffortLevel]
     let selected: ReasoningEffortLevel
     let theme: AppTheme
+    var onPreviewChanged: (ReasoningEffortLevel?) -> Void = { _ in }
     let onSelect: (ReasoningEffortLevel) -> Void
 
     @State private var dragIndex: Int?
@@ -221,6 +227,7 @@ struct ReasoningEffortSlider: View {
                         if dragIndex != safeIdx {
                             dragIndex = safeIdx
                             haptic.selectionChanged()
+                            onPreviewChanged(levels[safeIdx])
                         }
                     }
                     .onEnded { value in
@@ -228,6 +235,7 @@ struct ReasoningEffortSlider: View {
                         let ratio = clampedX / totalWidth
                         let idx = max(0, min(levels.count - 1, Int((ratio * CGFloat(stepCount)).rounded())))
                         dragIndex = nil
+                        onPreviewChanged(nil)
                         onSelect(levels[idx])
                     }
             )

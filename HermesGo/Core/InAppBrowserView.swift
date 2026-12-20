@@ -3,7 +3,15 @@ import SwiftUI
 import UIKit
 import WebKit
 
-// MARK: - Link Resolution (Handles Intranet HTTP/IP, Relative NAS Paths, and CJK/Space URLs)
+// MARK: - Link Resolution (Handles MEDIA: Paths, @image: Paths, Intranet HTTP/IP, Relative NAS Paths, and CJK/Space URLs)
+
+struct LinkContext: Equatable {
+    var baseURL: URL?
+    var profileName: String = "default"
+    var sessionId: String? = nil
+
+    static let empty = LinkContext(baseURL: nil, profileName: "default", sessionId: nil)
+}
 
 struct BrowserLaunchRequest: Identifiable, Equatable {
     let id = UUID()
@@ -19,7 +27,40 @@ struct BrowserLaunchRequest: Identifiable, Equatable {
 enum LinkResolver {
     private static let trailingTrimChars = CharacterSet(charactersIn: ".,;!?)]}>\"'，。！？；：、】）》」』")
 
+    /// Strict RFC 3986 query-value character set (matching JS `encodeURIComponent`, encoding `/` as `%2F`).
+    private static let queryValueAllowed: CharacterSet = {
+        var cs = CharacterSet.alphanumerics
+        cs.insert(charactersIn: "-_.!~*'()")
+        return cs
+    }()
+
+    /// Rewrites a Hermes server filesystem path (from `MEDIA:/...` or `@image:/...`) into the exact
+    /// Hermes Web download endpoint: `<baseURL>/api/fs/download?path=<encoded>&profile=<profile>&session_id=<sid>`.
+    static func buildHermesDownloadURL(fsPath: String, context: LinkContext) -> URL? {
+        guard let base = context.baseURL else { return nil }
+        let cleanPath = fsPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanPath.isEmpty else { return nil }
+
+        let baseStr = base.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let encodedPath = cleanPath.addingPercentEncoding(withAllowedCharacters: queryValueAllowed) ?? cleanPath
+        let profile = context.profileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveProfile = profile.isEmpty ? "default" : profile
+        let encodedProfile = effectiveProfile.addingPercentEncoding(withAllowedCharacters: queryValueAllowed) ?? effectiveProfile
+
+        var query = "path=\(encodedPath)&profile=\(encodedProfile)"
+        if let sid = context.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
+            let encodedSid = sid.addingPercentEncoding(withAllowedCharacters: queryValueAllowed) ?? sid
+            query += "&session_id=\(encodedSid)"
+        }
+        return URL(string: "\(baseStr)/api/fs/download?\(query)")
+    }
+
     static func resolve(_ raw: String, baseURL: URL?) -> URL? {
+        resolve(raw, context: LinkContext(baseURL: baseURL))
+    }
+
+    static func resolve(_ raw: String, context: LinkContext) -> URL? {
+        let baseURL = context.baseURL
         var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         while let last = trimmed.unicodeScalars.last, trailingTrimChars.contains(last) {
             // Preserve balanced closing parentheses in Wikipedia/doc links like foo_(bar)
@@ -31,6 +72,32 @@ enum LinkResolver {
             trimmed.removeLast()
         }
         guard !trimmed.isEmpty else { return nil }
+
+        let lower = trimmed.lowercased()
+
+        // Hermes `MEDIA:/abs/path` -> `<server>/api/fs/download?path=...&profile=...&session_id=...`
+        if lower.hasPrefix("media:") {
+            let fsPath = String(trimmed.dropFirst(6))
+            return buildHermesDownloadURL(fsPath: fsPath, context: context)
+        }
+
+        // Hermes `@image:/abs/path` or `@file:/abs/path`
+        if lower.hasPrefix("@image:") {
+            let fsPath = String(trimmed.dropFirst(7))
+            return buildHermesDownloadURL(fsPath: fsPath, context: context)
+        }
+        if lower.hasPrefix("@file:") {
+            let fsPath = String(trimmed.dropFirst(6))
+            return buildHermesDownloadURL(fsPath: fsPath, context: context)
+        }
+
+        // `file:///abs/path` -> rewrite to Hermes download endpoint if server is connected
+        if lower.hasPrefix("file://") {
+            let fsPath = String(trimmed.dropFirst(7))
+            if let dl = buildHermesDownloadURL(fsPath: fsPath, context: context) {
+                return dl
+            }
+        }
 
         // Protocol-relative `//host/path`
         if trimmed.hasPrefix("//") {
@@ -45,7 +112,7 @@ enum LinkResolver {
             }
         }
 
-        // Relative path against active Hermes server (e.g. `/api/files/...` or `/downloads/...`)
+        // Relative path against active Hermes server (e.g. `/api/fs/download?...` or `/downloads/...`)
         if trimmed.hasPrefix("/"), let base = baseURL {
             if let rel = URL(string: trimmed, relativeTo: base)?.absoluteURL {
                 return rel
@@ -269,6 +336,32 @@ struct InAppBrowserSheet: View {
 
             Button {
                 Haptic.light()
+                Task {
+                    await controller.downloadCurrentURL(
+                        authServerBaseURL: authServerBaseURL,
+                        authCookies: authCookies,
+                        authBearerToken: authBearerToken
+                    )
+                }
+            } label: {
+                if controller.isDownloadingManual {
+                    ProgressView()
+                        .scaleEffect(0.72)
+                        .frame(width: 44, height: 38)
+                } else {
+                    Image(systemName: "arrow.down.circle")
+                        .font(.system(size: 16.5, weight: .medium))
+                        .foregroundColor(theme.textPrimary)
+                        .frame(width: 44, height: 38)
+                }
+            }
+            .buttonStyle(PressScaleButtonStyle())
+            .accessibilityLabel("下载保存文件")
+
+            Spacer()
+
+            Button {
+                Haptic.light()
                 UIPasteboard.general.string = controller.currentURL.absoluteString
                 shareURLPayload = BrowserSharePayload(items: [controller.currentURL])
             } label: {
@@ -417,6 +510,7 @@ final class InAppBrowserController: ObservableObject {
     @Published var canGoForward: Bool = false
     @Published var errorMessage: String?
     @Published var downloadedFile: DownloadedFilePayload?
+    @Published var isDownloadingManual: Bool = false
 
     weak var webView: WKWebView?
 
@@ -431,6 +525,59 @@ final class InAppBrowserController: ObservableObject {
             } else {
                 wv.load(URLRequest(url: currentURL))
             }
+        }
+    }
+
+    /// Manually downloads the current URL (including inline JSON/images/PDFs from `/api/fs/download`) into a local file
+    /// so the user can preview via QuickLook or save to the iOS Files app with one tap.
+    func downloadCurrentURL(authServerBaseURL: URL?, authCookies: [HTTPCookie], authBearerToken: String?) async {
+        guard !isDownloadingManual else { return }
+        isDownloadingManual = true
+        defer { isDownloadingManual = false }
+
+        let targetURL = currentURL
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = true
+        config.httpCookieAcceptPolicy = .always
+        for cookie in authCookies {
+            config.httpCookieStorage?.setCookie(cookie)
+        }
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+
+        var req = URLRequest(url: targetURL, timeoutInterval: 30)
+        req.httpMethod = "GET"
+        if let token = authBearerToken, !token.isEmpty,
+           let serverHost = authServerBaseURL?.host?.lowercased(),
+           targetURL.host?.lowercased() == serverHost {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.setValue(token, forHTTPHeaderField: "X-Hermes-Session-Token")
+        }
+
+        do {
+            let (data, resp) = try await session.data(for: req)
+            let suggested: String = {
+                if let comps = URLComponents(url: targetURL, resolvingAgainstBaseURL: false),
+                   let p = comps.queryItems?.first(where: { $0.name == "path" })?.value,
+                   !p.isEmpty {
+                    return URL(fileURLWithPath: p).lastPathComponent
+                }
+                if let name = resp.suggestedFilename, !name.isEmpty, name != "download" {
+                    return name
+                }
+                let last = targetURL.lastPathComponent
+                return last.isEmpty ? "download.bin" : last
+            }()
+            let safeName = suggested.replacingOccurrences(of: "/", with: "_")
+            let fm = FileManager.default
+            let dir = fm.temporaryDirectory.appendingPathComponent("HermesGoDownloads", isDirectory: true)
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let dest = dir.appendingPathComponent("\(Int(Date().timeIntervalSince1970))_\(safeName)")
+            try data.write(to: dest, options: .atomic)
+            Haptic.success()
+            downloadedFile = DownloadedFilePayload(url: dest, filename: safeName)
+        } catch {
+            errorMessage = "下载失败：\(error.localizedDescription)"
         }
     }
 }
@@ -475,6 +622,7 @@ private struct InAppWebViewRepresentable: UIViewRepresentable {
                let serverHost = authServerBaseURL?.host?.lowercased(),
                initialURL.host?.lowercased() == serverHost {
                 req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                req.setValue(token, forHTTPHeaderField: "X-Hermes-Session-Token")
             }
             wv.load(req)
         }

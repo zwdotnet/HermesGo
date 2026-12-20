@@ -3,67 +3,70 @@ import SwiftUI
 struct RootContainerView: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.colorScheme) private var colorScheme
+    @StateObject private var drawerDrag = DrawerDragController()
 
     private var theme: AppTheme {
         AppTheme(isDark: colorScheme == .dark, typography: store.typography)
     }
 
     var body: some View {
-        let drawerWidth = min(UIScreen.main.bounds.width * 0.82, 336)
+        GeometryReader { geo in
+            let drawerWidth = min(geo.size.width * 0.82, 336)
 
-        ZStack {
-            NativeDrawerContainerView(
-                isOpen: $store.isDrawerOpen,
-                swipeEnabled: store.activeOverlay == .none,
-                sidebarBackgroundColor: UIColor(theme.sidebarBackground),
-                onWillBeginOpening: {
-                    if store.activeOverlay != .none {
-                        store.activeOverlay = .none
+            DrawerOffsetContainer(
+                drawerWidth: drawerWidth,
+                isDrawerOpen: store.isDrawerOpen,
+                theme: theme,
+                drawerDrag: drawerDrag,
+                onTapBackdrop: {
+                    Haptic.light()
+                    withAnimation(MotionCurves.drawer) {
+                        store.isDrawerOpen = false
                     }
                 },
                 sidebar: {
                     SidebarDrawerView(drawerWidth: drawerWidth)
-                        .environmentObject(store)
-                        .environmentObject(store.telemetry)
-                        .preferredColorScheme(store.colorSchemePreference.colorScheme)
                 },
                 main: {
                     ChatScreenView()
-                        .environmentObject(store)
-                        .environmentObject(store.telemetry)
-                        .preferredColorScheme(store.colorSchemePreference.colorScheme)
-                        .environment(\.openURL, OpenURLAction { url in
-                            store.openLink(url)
-                            return .handled
-                        })
                 }
             )
-            .ignoresSafeArea(.container, edges: .vertical)
-
-            // Toast notification banner
-            if let toast = store.toastMessage {
-                VStack {
-                    Text(toast)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                        .background(
-                            Capsule()
-                                .fill(Color(hex: 0x26272E).opacity(0.96))
-                                .overlay(Capsule().stroke(Color.white.opacity(0.12), lineWidth: 0.8))
-                        )
-                        .shadow(color: .black.opacity(0.3), radius: 10, y: 4)
-                        .padding(.top, 54)
-                    Spacer()
-                }
-                .frame(maxWidth: .infinity)
-                .transition(.move(edge: .top).combined(with: .opacity))
-                .zIndex(50)
-                .allowsHitTesting(false)
-            }
+            .background(
+                WindowDrawerPanInstaller(
+                    isOpen: store.isDrawerOpen,
+                    isEnabled: store.activeOverlay == .none,
+                    drawerWidth: drawerWidth,
+                    onPanBegan: {
+                        drawerDrag.isDragging = true
+                        if !store.isDrawerOpen && store.activeOverlay != .none {
+                            store.activeOverlay = .none
+                        }
+                    },
+                    onPanChanged: { dx in
+                        var t = Transaction()
+                        t.disablesAnimations = true
+                        withTransaction(t) {
+                            drawerDrag.dragTranslation = dx
+                        }
+                    },
+                    onPanEnded: { targetOpen in
+                        if targetOpen != store.isDrawerOpen {
+                            Haptic.light()
+                        }
+                        withAnimation(MotionCurves.drawer) {
+                            if targetOpen && !store.isDrawerOpen {
+                                store.activeOverlay = .none
+                            }
+                            store.isDrawerOpen = targetOpen
+                            drawerDrag.dragTranslation = 0
+                            drawerDrag.isDragging = false
+                        }
+                    }
+                )
+                .frame(width: 0, height: 0)
+            )
+            .overlay(toastOverlay)
         }
-        .animation(MotionCurves.swift, value: store.toastMessage)
         .background(theme.sidebarBackground.ignoresSafeArea())
         .environment(\.openURL, OpenURLAction { url in
             store.openLink(url)
@@ -103,5 +106,78 @@ struct RootContainerView: View {
             )
             .preferredColorScheme(store.colorSchemePreference.colorScheme)
         }
+    }
+
+    @ViewBuilder
+    private var toastOverlay: some View {
+        Group {
+            if let toast = store.toastMessage {
+                VStack {
+                    Text(toast)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(
+                            Capsule()
+                                .fill(Color(hex: 0x26272E).opacity(0.96))
+                                .overlay(Capsule().stroke(Color.white.opacity(0.12), lineWidth: 0.8))
+                        )
+                        .shadow(color: .black.opacity(0.3), radius: 10, y: 4)
+                        .padding(.top, 54)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity)
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .zIndex(50)
+                .allowsHitTesting(false)
+            }
+        }
+        .animation(MotionCurves.swift, value: store.toastMessage)
+    }
+}
+
+/// Scoped offset container so live 120Hz drag updates only touch `.offset(x:)` & dim opacity
+/// without re-running `SidebarDrawerView` or `ChatScreenView` bodies, and with zero sidebar transform drift.
+private struct DrawerOffsetContainer<Sidebar: View, Main: View>: View {
+    let drawerWidth: CGFloat
+    let isDrawerOpen: Bool
+    let theme: AppTheme
+    @ObservedObject var drawerDrag: DrawerDragController
+    let onTapBackdrop: () -> Void
+    @ViewBuilder let sidebar: () -> Sidebar
+    @ViewBuilder let main: () -> Main
+
+    var body: some View {
+        let baseOffset: CGFloat = isDrawerOpen ? drawerWidth : 0
+        let clampedOffset = min(drawerWidth, max(0, baseOffset + drawerDrag.dragTranslation))
+        let progress = drawerWidth > 0 ? clampedOffset / drawerWidth : 0
+
+        ZStack(alignment: .leading) {
+            theme.sidebarBackground
+                .ignoresSafeArea()
+
+            // Fixed-position sidebar (zero transform/offset shift -> 100% pixel-accurate hit-testing on iOS 15)
+            sidebar()
+                .frame(width: drawerWidth)
+                .opacity(0.35 + 0.65 * progress)
+                .allowsHitTesting(isDrawerOpen && !drawerDrag.isDragging)
+                .accessibilityHidden(!isDrawerOpen)
+
+            // Main chat canvas sliding cleanly over sidebar
+            main()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(theme.background.ignoresSafeArea())
+                .overlay(
+                    Color.black
+                        .opacity(0.45 * progress)
+                        .ignoresSafeArea()
+                        .allowsHitTesting(isDrawerOpen)
+                        .onTapGesture(perform: onTapBackdrop)
+                )
+                .offset(x: clampedOffset)
+                .shadow(color: progress > 0.01 ? Color.black.opacity(0.35 * progress) : .clear, radius: 18, x: -4, y: 0)
+        }
+        .animation(drawerDrag.isDragging ? nil : MotionCurves.drawer, value: isDrawerOpen)
     }
 }

@@ -465,15 +465,22 @@ final class AppStore: ObservableObject {
         http.bearerToken.isEmpty ? nil : http.bearerToken
     }
 
-    /// Routes all chat/markdown URLs (external HTTPS, intranet HTTP/LAN IPs, relative NAS paths) into
-    /// the built-in WebKit browser so intranet links work reliably without triggering iOS background Jetsam.
+    var currentLinkContext: LinkContext {
+        LinkContext(
+            baseURL: activeServer?.normalizedBaseURL,
+            profileName: activeServer?.profileName ?? "default",
+            sessionId: selectedSessionId ?? activeRuntimeSessionId
+        )
+    }
+
+    /// Routes all chat/markdown URLs (MEDIA: Hermes files, external HTTPS, intranet HTTP/LAN IPs, relative paths)
+    /// into the built-in WebKit browser so intranet links work reliably without triggering iOS background Jetsam.
     func openLink(_ rawURL: URL) {
         openLinkString(rawURL.absoluteString)
     }
 
     func openLinkString(_ raw: String) {
-        let baseURL = activeServer?.normalizedBaseURL
-        guard let resolved = LinkResolver.resolve(raw, baseURL: baseURL) else {
+        guard let resolved = LinkResolver.resolve(raw, context: currentLinkContext) else {
             showToast("无法识别链接地址")
             return
         }
@@ -3324,7 +3331,7 @@ final class AppStore: ObservableObject {
                 - [x] 已放行 `wg0` 入站 UDP `51820` 端口并验证握手
                 - [ ] 后续可在 NAS 侧追加定时健康检查脚本
 
-                > 链路验证：4G 抖动 → 路由变化 → 应用重连，完整快照见 [wg-rules.conf](http://192.168.1.10:8080/files/wg-rules.conf)
+                > 链路验证：4G 抖动 → 路由变化 → 应用重连，完整快照见 [wg-rules.conf](MEDIA:/home/zhangwei/.hermes/cache/scratch/wg-rules.conf)
 
                 ```bash
                 # 验证 WireGuard 隧道与路由表
