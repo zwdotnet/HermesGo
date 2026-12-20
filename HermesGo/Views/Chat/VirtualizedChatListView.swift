@@ -43,6 +43,8 @@ private final class HostingChatCell: UICollectionViewCell {
     private var lastMeasuredWidth: CGFloat = 0
     private var lastMeasuredHeight: CGFloat = 0
     private var isConfiguring: Bool = false
+    private var isMeasuringAsync: Bool = false
+    private var asyncResizePasses: Int = 0
 
     var onAsyncHeightChanged: ((String, CGFloat) -> Void)?
 
@@ -72,6 +74,7 @@ private final class HostingChatCell: UICollectionViewCell {
         super.prepareForReuse()
         boundItemId = nil
         boundSignature = nil
+        asyncResizePasses = 0
         onAsyncHeightChanged = nil
     }
 
@@ -97,6 +100,7 @@ private final class HostingChatCell: UICollectionViewCell {
         boundItemId = item.id
         boundSignature = item.contentSignature
         lastMeasuredWidth = contentWidth
+        asyncResizePasses = 0
 
         let wrapped = AnyView(
             item.makeView()
@@ -133,27 +137,38 @@ private final class HostingChatCell: UICollectionViewCell {
             hostVC = vc
         }
 
-        let measured = measureHeight(width: contentWidth)
+        let measured = measureHeight(width: contentWidth, invalidateIntrinsic: true)
         lastMeasuredHeight = measured
         return measured
     }
 
-    func measureHeight(width: CGFloat) -> CGFloat {
+    func measureHeight(width: CGFloat, invalidateIntrinsic: Bool = false) -> CGFloat {
         guard let vc = hostVC, width > 1 else { return max(1, lastMeasuredHeight) }
-        vc.view.invalidateIntrinsicContentSize()
-        vc.view.setNeedsLayout()
+        if invalidateIntrinsic {
+            vc.view.invalidateIntrinsicContentSize()
+        }
         let fitting = vc.sizeThatFits(in: CGSize(width: width, height: .greatestFiniteMagnitude))
         return max(1, ceil(fitting.height))
     }
 
     private func handleAsyncLayoutPass() {
+        // Never call setNeedsLayout() or invalidateIntrinsicContentSize() inside viewDidLayoutSubviews(),
+        // otherwise CoreAnimation schedules an infinite layout loop that blocks XCTest idle detection.
         guard !isConfiguring,
+              !isMeasuringAsync,
+              asyncResizePasses < 3,
               let itemId = boundItemId,
               lastMeasuredWidth > 1 else { return }
-        let next = measureHeight(width: lastMeasuredWidth)
-        guard abs(next - lastMeasuredHeight) > 0.5 else { return }
+        isMeasuringAsync = true
+        let next = measureHeight(width: lastMeasuredWidth, invalidateIntrinsic: false)
+        isMeasuringAsync = false
+        guard abs(next - lastMeasuredHeight) > 1.0 else { return }
+        asyncResizePasses += 1
         lastMeasuredHeight = next
-        onAsyncHeightChanged?(itemId, next)
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.boundItemId == itemId else { return }
+            self.onAsyncHeightChanged?(itemId, next)
+        }
     }
 }
 
@@ -229,15 +244,21 @@ private final class AnchorPreservingChatLayout: UICollectionViewLayout {
     override func prepare() {
         super.prepare()
         let boundsW = collectionView?.bounds.width ?? 0
-        if boundsW > 1 && abs(boundsW - cachedWidth) > 0.5 {
+        if boundsW > 1 {
+            if cachedWidth > 1 && abs(boundsW - cachedWidth) > 0.5 {
+                exactHeights.removeAll(keepingCapacity: true)
+            }
             cachedWidth = boundsW
-            exactHeights.removeAll(keepingCapacity: true)
         }
         rebuildFrames()
     }
 
     private func rebuildFrames() {
-        let boundsW = max(1, collectionView?.bounds.width ?? cachedWidth)
+        let rawBoundsW = collectionView?.bounds.width ?? 0
+        if rawBoundsW > 1 && cachedWidth <= 1 {
+            cachedWidth = rawBoundsW
+        }
+        let boundsW = max(1, rawBoundsW > 1 ? rawBoundsW : cachedWidth)
         let contentW = max(1, boundsW - horizontalInset * 2)
         var nextAttrs: [UICollectionViewLayoutAttributes] = []
         nextAttrs.reserveCapacity(items.count)
@@ -477,9 +498,17 @@ final class ChatCollectionViewController: UIViewController, UICollectionViewData
             UIView.performWithoutAnimation {
                 layout.clearHeightCache()
                 layout.invalidateLayout()
+                layout.prepare()
                 collectionView.reloadData()
+                if isPinnedToBottom && !items.isEmpty {
+                    hasPerformedInitialScroll = true
+                    jumpToLayoutBottomBeforeLayout()
+                }
                 collectionView.layoutIfNeeded()
                 settleVisibleHeights(pinBottom: isPinnedToBottom)
+                if isPinnedToBottom && !items.isEmpty {
+                    applyOffsetY(maxOffsetY, animated: false)
+                }
             }
         } else if !hasPerformedInitialScroll && !items.isEmpty {
             hasPerformedInitialScroll = true
