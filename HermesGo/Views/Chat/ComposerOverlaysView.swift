@@ -96,14 +96,17 @@ struct ModelSettingsPopover: View {
 
                     ReasoningEffortSlider(
                         levels: levels,
-                        selected: store.reasoningEffort,
+                        selected: effort,
                         theme: theme,
                         onPreviewChanged: { liveLevel in
                             previewEffort = liveLevel
                         },
                         onSelect: { newLevel in
-                            previewEffort = nil
-                            Task { await store.setReasoningEffort(newLevel) }
+                            previewEffort = newLevel
+                            Task {
+                                await store.setReasoningEffort(newLevel)
+                                previewEffort = nil
+                            }
                         }
                     )
                     .frame(height: 36)
@@ -235,7 +238,7 @@ struct ReasoningEffortSlider: View {
                         let ratio = clampedX / totalWidth
                         let idx = max(0, min(levels.count - 1, Int((ratio * CGFloat(stepCount)).rounded())))
                         dragIndex = nil
-                        onPreviewChanged(nil)
+                        onPreviewChanged(levels[idx])
                         onSelect(levels[idx])
                     }
             )

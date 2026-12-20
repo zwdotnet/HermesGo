@@ -145,20 +145,50 @@ struct WindowDrawerPanInstaller: UIViewRepresentable {
             }
 
             let v = panGesture.velocity(in: win)
-            guard abs(v.x) > abs(v.y) * 1.25, abs(v.x) > 18 else {
+            let t = panGesture.translation(in: win)
+            let dx = abs(v.x) > 1 ? v.x : t.x
+            let dy = abs(v.x) > 1 ? v.y : t.y
+            guard abs(dx) > abs(dy) * 1.25, (abs(v.x) > 12 || abs(t.x) > 6) else {
                 return false
             }
 
             if parent.isOpen {
-                return v.x < 0
+                return dx < 0
             } else {
-                guard v.x > 0 else { return false }
+                guard dx > 0 else { return false }
                 let loc = panGesture.location(in: win)
                 if let hit = win.hitTest(loc, with: nil), shouldYieldToSubview(hit, in: win) {
                     return false
                 }
                 return true
             }
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            guard gestureRecognizer === panGesture,
+                  parent.isEnabled,
+                  let win = attachedWindow,
+                  win.rootViewController?.presentedViewController == nil else {
+                return false
+            }
+            // Only coordinate against UIScrollView's pan gesture (never taps/long-press/contextMenu).
+            // Take priority over vertical scroll views (chat list / sidebar list), and over horizontal
+            // scroll views that are currently at their leading edge when the drawer is closed.
+            if let sv = otherGestureRecognizer.view as? UIScrollView,
+               otherGestureRecognizer === sv.panGestureRecognizer {
+                let canScrollHorizontally = sv.contentSize.width > sv.bounds.width + 2
+                if !canScrollHorizontally {
+                    return true
+                }
+                if !parent.isOpen {
+                    let minX = -sv.adjustedContentInset.left
+                    return sv.contentOffset.x <= minX + 2
+                }
+            }
+            return false
         }
 
         private func shouldYieldToSubview(_ startView: UIView, in window: UIWindow) -> Bool {

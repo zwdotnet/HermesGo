@@ -116,15 +116,14 @@ final class HermesGoSnapshotTests: XCTestCase {
             wait(for: [retryGone], timeout: 4)
         }
 
-        // 10. Open Settings via mid-screen full-screen swipe right (native UIKit drawer) & verify typography controls
+        // 10. Open Settings via mid-screen full-screen swipe right (native UIKit window pan drawer) & verify typography controls
         let startCoord = app.coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.50))
         let endCoord = app.coordinate(withNormalizedOffset: CGVector(dx: 0.88, dy: 0.50))
         startCoord.press(forDuration: 0.02, thenDragTo: endCoord)
         let settingsBtn = app.buttons["sidebar_settings_button"]
-        if !settingsBtn.waitForExistence(timeout: 3) {
-            app.buttons["nav_drawer_button"].tap()
-        }
-        XCTAssertTrue(settingsBtn.waitForExistence(timeout: 4), "Sidebar drawer should open cleanly via mid-screen swipe")
+        let becameHittable = expectation(for: NSPredicate(format: "isHittable == true"), evaluatedWith: settingsBtn)
+        let waitResult = XCTWaiter.wait(for: [becameHittable], timeout: 4)
+        XCTAssertEqual(waitResult, .completed, "Mid-screen swipe right should open drawer and make sidebar_settings_button hittable")
         settingsBtn.tap()
         let largeScaleBtn = app.buttons["settings_font_scale_large"]
         XCTAssertTrue(largeScaleBtn.waitForExistence(timeout: 5), "Font scale controls should render in Settings")
