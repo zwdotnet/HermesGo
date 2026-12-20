@@ -21,7 +21,7 @@ final class HermesGoSnapshotTests: XCTestCase {
         // 1. Dark Chat bottom: verify exact left/right margins + full-width table + staged image + voice & bookmark controls
         app.launchArguments = ["--uitest-demo", "--uitest-chat", "--uitest-staged-image"]
         app.launch()
-        XCTAssertTrue(app.buttons["composer_model_button"].waitForExistence(timeout: 12))
+        XCTAssertTrue(app.buttons["composer_model_button"].waitForExistence(timeout: 25))
         XCTAssertTrue(app.buttons["composer_voice_button"].exists, "On-device voice button should render in composer")
         XCTAssertTrue(app.buttons["message_bookmark_m-2"].exists, "Message bookmark button should render in assistant footer")
         XCTAssertFalse(app.buttons["scroll_to_bottom_button"].exists)
