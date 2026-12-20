@@ -657,12 +657,9 @@ private struct ChatMessageListSection: View {
                 h.combine(isBookmarked)
 
                 let estimatedLines = max(1, (message.text.count + 19) / 20)
-                let estH = max(
-                    46,
-                    CGFloat(estimatedLines) * 23 + 24
-                        + (message.images.isEmpty ? 0 : 104)
-                        + (message.sendStatus != nil ? 48 : 0)
-                )
+                let imgExtra: CGFloat = message.images.isEmpty ? 0 : 104
+                let statusExtra: CGFloat = (message.sendStatus != nil) ? 48 : 0
+                let estH: CGFloat = max(46, CGFloat(estimatedLines) * 23 + 24 + imgExtra + statusExtra)
 
                 rows.append(ChatListRowDescriptor(
                     id: "msg-\(message.id)",
@@ -752,13 +749,10 @@ private struct ChatMessageListSection: View {
 
                     let newlineCount = message.text.filter { $0 == "\n" }.count
                     let estLines = max(1, (message.text.count + 23) / 24)
-                    let estH = max(
-                        44,
-                        CGFloat(estLines) * 23 + CGFloat(newlineCount) * 12
-                            + (message.images.isEmpty ? 0 : 108)
-                            + ((message.errorMessage ?? "").isEmpty ? 0 : 54)
-                            + (!message.isStreaming && !message.text.isEmpty ? 28 : 0)
-                    )
+                    let imgExtra: CGFloat = message.images.isEmpty ? 0 : 108
+                    let errExtra: CGFloat = (message.errorMessage ?? "").isEmpty ? 0 : 54
+                    let footerExtra: CGFloat = (!message.isStreaming && !message.text.isEmpty) ? 28 : 0
+                    let estH: CGFloat = max(44, CGFloat(estLines) * 23 + CGFloat(newlineCount) * 12 + imgExtra + errExtra + footerExtra)
 
                     rows.append(ChatListRowDescriptor(
                         id: "body-\(message.id)",
@@ -808,7 +802,11 @@ private struct ChatMessageListSection: View {
             ch.combine(themeSig)
             ch.combine(req.id)
             ch.combine(req.questions.count)
-            let estH = CGFloat(116 + req.questions.reduce(0) { $0 + 38 + max(1, $1.choices.count) * 42 })
+            var questionsHeight = 116
+            for q in req.questions {
+                questionsHeight += 38 + max(1, q.choices.count) * 42
+            }
+            let estH = CGFloat(questionsHeight)
             rows.append(ChatListRowDescriptor(
                 id: "clarify-\(req.id)",
                 contentSignature: ch.finalize(),
