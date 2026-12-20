@@ -170,7 +170,11 @@ enum DemoDataSeeder {
         )
         store.timeline.bookmarks = [bmRecord]
 
-        if ProcessInfo.processInfo.arguments.contains("--uitest-chat") {
+        if ProcessInfo.processInfo.arguments.contains("--uitest-long-chat") {
+            store.sessionList.selectedSessionId = "demo-1"
+            loadLongChatDemoMessages(into: store, count: 220)
+            store.timeline.refreshBookmarkIdSet(forSessionId: "demo-1")
+        } else if ProcessInfo.processInfo.arguments.contains("--uitest-chat") {
             store.sessionList.selectedSessionId = "demo-1"
             loadDemoMessages(into: store, for: "demo-1")
             store.timeline.refreshBookmarkIdSet(forSessionId: "demo-1")
@@ -370,6 +374,117 @@ enum DemoDataSeeder {
                 durationSeconds: 84
             )
         ]
+        store.timeline.hasMoreHistory = false
+        store.timeline.hasSyncedCurrentSession = true
+    }
+
+    /// Seeds a 220-message conversation to stress-test `VirtualizedChatListView` cell reuse,
+    /// instant bottom-landing without rendering offscreen cells, smooth upward fling, and
+    /// `PROCESS_TOGGLE_Y delta=0.0` at 200+ messages.
+    static func loadLongChatDemoMessages(into store: AppStore, count: Int = 220) {
+        let total = max(20, count)
+        let baseDate = Date().addingTimeInterval(-Double(total * 30))
+        var list: [ChatMessage] = []
+        list.reserveCapacity(total)
+
+        for i in 1...(total - 2) {
+            let ts = baseDate.addingTimeInterval(Double(i * 25))
+            if i % 2 == 1 {
+                list.append(ChatMessage(
+                    id: "m-long-\(i)",
+                    role: .user,
+                    text: "第 \(i) 条压测提问：检查节点 #\(i) 的延迟、连接池与 SQLite WAL 写入耗时。",
+                    timestamp: ts
+                ))
+            } else if i % 10 == 0 {
+                list.append(ChatMessage(
+                    id: "m-long-\(i)",
+                    role: .assistant,
+                    text: """
+                    节点 #\(i) 巡检通过：平均 RTT **3.2 ms**，缓存命中率 `94%`。
+
+                    ```swift
+                    // Cell reuse benchmark #\(i)
+                    let budgetMs = 8.3 // 120Hz frame budget
+                    ```
+                    """,
+                    timestamp: ts,
+                    tokenCount: 520 + i
+                ))
+            } else {
+                list.append(ChatMessage(
+                    id: "m-long-\(i)",
+                    role: .assistant,
+                    text: "第 \(i) 条回复：已核对 `wg0` 隧道与本地 SQLite 索引，所有指标正常，未触发额外重绘。",
+                    timestamp: ts,
+                    tokenCount: 310 + i
+                ))
+            }
+        }
+
+        let finalUserTs = baseDate.addingTimeInterval(Double((total - 1) * 25))
+        list.append(ChatMessage(
+            id: "m-long-\(total - 1)",
+            role: .user,
+            text: "这是第 \(total - 1) 条消息：汇总 220 条长对话虚拟化压测结果与核心指标。",
+            timestamp: finalUserTs
+        ))
+
+        let tools: [ToolCallItem] = (0..<8).map { idx in
+            ToolCallItem(
+                id: "tc-long-\(idx)",
+                name: idx % 2 == 0 ? "execute_code" : "read_file",
+                argsSummary: "benchmark_step_\(idx + 1).sh --rows=\(total)",
+                rawArgs: "{\"step\": \(idx + 1)}",
+                status: .completed,
+                durationSeconds: 0.25 + Double(idx) * 0.08,
+                summary: "执行完成",
+                resultText: "OK: step \(idx + 1) verified 220 rows.",
+                inlineDiff: nil,
+                progressPercent: nil,
+                progressMessage: nil
+            )
+        }
+
+        list.append(ChatMessage(
+            id: "m-long-\(total)",
+            role: .assistant,
+            text: """
+            已完成 **\(total) 条长对话** 虚拟化列表验证：
+
+            ## 虚拟化关键指标
+
+            | 项目 | 状态 | 目标值 |
+            | --- | --- | --- |
+            | 复用池 | UICollectionView | 仅实例化可见 Cell |
+            | 锚点展开 | 零跳动 | delta = 0.0 |
+            | 列表宽度 | 严格锁定 | 零横向漂移 |
+
+            ```bash
+            # 第 \(total) 条消息底部落点校验
+            echo "virtualized_rows=\(total) status=ok"
+            ```
+            """,
+            reasoning: "核对 220 条长对话的 Cell 复用池、首帧直接跳底策略以及向上锚点展开精度。",
+            toolCalls: tools,
+            timestamp: finalUserTs.addingTimeInterval(18),
+            tokenCount: 168_400,
+            durationSeconds: 18
+        ))
+
+        store.timeline.messages = list
+        store.timeline.usage = SessionUsage(
+            model: store.modelConfig.currentModel,
+            provider: store.modelConfig.currentProvider,
+            turns: total / 2,
+            calls: 42,
+            inputTokens: 128_000,
+            outputTokens: 40_400,
+            totalTokens: 168_400,
+            contextPercent: 22,
+            cacheHitPct: 81,
+            avgTPS: 132
+        )
         store.timeline.hasMoreHistory = false
         store.timeline.hasSyncedCurrentSession = true
     }

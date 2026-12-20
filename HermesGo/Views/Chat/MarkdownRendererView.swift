@@ -64,6 +64,7 @@ struct MarkdownRendererView: View, Equatable {
     var linkContext: LinkContext = .empty
     var onLoadImageData: ((String) async throws -> Data)? = nil
     var onPreviewImage: ((UIImage) -> Void)? = nil
+    var onOpenFullscreenTable: ((FullscreenTablePayload) -> Void)? = nil
 
     @State private var fullscreenTable: FullscreenTablePayload?
     @State private var copiedBlockId: Int?
@@ -347,7 +348,12 @@ struct MarkdownRendererView: View, Equatable {
                     Spacer()
                     Button {
                         Haptic.light()
-                        fullscreenTable = FullscreenTablePayload(headers: headers, rows: rows)
+                        let payload = FullscreenTablePayload(headers: headers, rows: rows)
+                        if let onOpenFullscreenTable = onOpenFullscreenTable {
+                            onOpenFullscreenTable(payload)
+                        } else {
+                            fullscreenTable = payload
+                        }
                     } label: {
                         Text("全屏查看")
                             .font(.system(size: 12.5, weight: .medium))

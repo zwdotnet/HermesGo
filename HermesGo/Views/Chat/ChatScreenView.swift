@@ -7,7 +7,7 @@ struct SharePayload: Identifiable {
 }
 
 /// Thin redraw-isolated chat screen shell.
-/// Typing in `ComposerBarView` NEVER redraws `ChatMessageListSection` (`NativeChatListView`),
+/// Typing in `ComposerBarView` NEVER redraws `ChatMessageListSection` (`VirtualizedChatListView`),
 /// and 33ms streaming deltas NEVER redraw `ComposerBarView`.
 struct ChatScreenView: View {
     @EnvironmentObject var store: AppStore
@@ -27,6 +27,8 @@ struct ChatScreenView: View {
     @State private var sharePayload: SharePayload?
     @State private var freeSelectPayload: FreeTextSelectionPayload?
     @State private var previewImage: PreviewImagePayload?
+    @State private var inspectedProcessEntry: ProcessEntry?
+    @State private var fullscreenTablePayload: FullscreenTablePayload?
     @State private var sessionPendingDelete: SessionSummary?
     @State private var editingQueuedMessage: ChatMessage?
     @State private var queuedEditDraft: String = ""
@@ -49,6 +51,8 @@ struct ChatScreenView: View {
                 onFreeSelect: { freeSelectPayload = $0 },
                 onShare: { sharePayload = $0 },
                 onPreviewImage: { previewImage = $0 },
+                onInspectProcessEntry: { inspectedProcessEntry = $0 },
+                onOpenFullscreenTable: { fullscreenTablePayload = $0 },
                 onEditQueuedMessage: { msg in
                     editingQueuedMessage = msg
                     queuedEditDraft = msg.text
@@ -122,6 +126,14 @@ struct ChatScreenView: View {
             SelectableTextSheet(payload: payload, theme: theme)
                 .preferredColorScheme(preferences.colorSchemePreference.colorScheme)
         }
+        .sheet(item: $inspectedProcessEntry) { entry in
+            ProcessStepDetailSheet(entry: entry, theme: theme)
+                .preferredColorScheme(preferences.colorSchemePreference.colorScheme)
+        }
+        .sheet(item: $fullscreenTablePayload) { payload in
+            FullscreenTableSheet(payload: payload, theme: theme, linkContext: store.currentLinkContext)
+                .preferredColorScheme(preferences.colorSchemePreference.colorScheme)
+        }
         .sheet(item: $editingQueuedMessage) { queuedMsg in
             QueuedMessageEditSheet(
                 draft: $queuedEditDraft,
@@ -190,11 +202,17 @@ private struct ChatTopBarView: View {
                 Haptic.light()
                 hideKeyboardGlobal()
                 navigation.activeOverlay = .none
-                withAnimation(MotionCurves.drawer) {
-                    navigation.isDrawerOpen.toggle()
+                if navigation.isSplitLayoutActive {
+                    withAnimation(MotionCurves.drawer) {
+                        navigation.isSplitSidebarVisible.toggle()
+                    }
+                } else {
+                    withAnimation(MotionCurves.drawer) {
+                        navigation.isDrawerOpen.toggle()
+                    }
                 }
             } label: {
-                Image(systemName: "line.3.horizontal")
+                Image(systemName: navigation.isSplitLayoutActive ? "sidebar.left" : "line.3.horizontal")
                     .font(.system(size: 18, weight: .medium))
                     .foregroundColor(theme.textPrimary)
                     .frame(width: 36, height: 36)
@@ -276,6 +294,8 @@ private struct ChatMainContentContainer: View {
     let onFreeSelect: (FreeTextSelectionPayload) -> Void
     let onShare: (SharePayload) -> Void
     let onPreviewImage: (PreviewImagePayload) -> Void
+    let onInspectProcessEntry: (ProcessEntry) -> Void
+    let onOpenFullscreenTable: (FullscreenTablePayload) -> Void
     let onEditQueuedMessage: (ChatMessage) -> Void
 
     @State private var isPinnedToBottom: Bool = true
@@ -296,6 +316,8 @@ private struct ChatMainContentContainer: View {
                     onFreeSelect: onFreeSelect,
                     onShare: onShare,
                     onPreviewImage: onPreviewImage,
+                    onInspectProcessEntry: onInspectProcessEntry,
+                    onOpenFullscreenTable: onOpenFullscreenTable,
                     onEditQueuedMessage: onEditQueuedMessage
                 )
             }
@@ -465,12 +487,15 @@ private struct ChatMessageListSection: View {
     @EnvironmentObject var store: AppStore
     @EnvironmentObject var timeline: ChatTimelineStore
     @EnvironmentObject var sessionList: SessionListStore
+    @Environment(\.colorScheme) private var colorScheme
     let theme: AppTheme
     let scrollHandle: ChatScrollHandle
     @Binding var isPinnedToBottom: Bool
     let onFreeSelect: (FreeTextSelectionPayload) -> Void
     let onShare: (SharePayload) -> Void
     let onPreviewImage: (PreviewImagePayload) -> Void
+    let onInspectProcessEntry: (ProcessEntry) -> Void
+    let onOpenFullscreenTable: (FullscreenTablePayload) -> Void
     let onEditQueuedMessage: (ChatMessage) -> Void
 
     @State private var expandedProcessIds: Set<String> = []
@@ -481,9 +506,11 @@ private struct ChatMessageListSection: View {
         let sessionKey = sessionList.selectedSessionId ?? "new_session"
         let lastHasProcess = timeline.messages.last(where: { $0.role == .assistant })?.isStreaming == true
             && timeline.messages.last(where: { $0.role == .assistant })?.hasProcess == true
+        let rows = buildRowDescriptors(lastHasProcess: lastHasProcess)
 
-        return NativeChatListView(
+        return VirtualizedChatListView(
             sessionKey: sessionKey,
+            items: rows,
             scrollRequestId: timeline.scrollToBottomToken,
             scrollRequestAnimated: timeline.scrollToBottomAnimated,
             scrollRequestOnlyIfPinned: timeline.scrollToBottomOnlyIfPinned,
@@ -505,70 +532,7 @@ private struct ChatMessageListSection: View {
             onNearTop: {
                 triggerLoadOlderIfNeeded()
             }
-        ) {
-            VStack(alignment: .leading, spacing: 22) {
-                if timeline.isLoadingMessages && timeline.messages.isEmpty {
-                    VStack(spacing: 10) {
-                        ProgressView()
-                        Text("加载会话中...")
-                            .font(.system(size: 13))
-                            .foregroundColor(theme.textTertiary)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, 96)
-                } else if !timeline.isLoadingMessages && timeline.messages.isEmpty {
-                    VStack(spacing: 8) {
-                        Image(systemName: "bubble.left.and.bubble.right")
-                            .font(.system(size: 24))
-                            .foregroundColor(theme.textTertiary.opacity(0.75))
-                        Text("暂无消息，在下方输入开始对话")
-                            .font(.system(size: 13.5))
-                            .foregroundColor(theme.textTertiary)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, 110)
-                } else {
-                    historyPaginationHeader
-                }
-
-                ForEach(timeline.messages) { message in
-                    messageRow(message)
-                }
-
-                ForEach(timeline.pendingApprovals) { req in
-                    ApprovalCardView(request: req, theme: theme) { choice in
-                        Haptic.light()
-                        Task { await store.respondApproval(req, choice: choice) }
-                    }
-                }
-
-                ForEach(timeline.pendingClarifies) { req in
-                    ClarifyCardView(request: req, theme: theme) { answers in
-                        Haptic.light()
-                        Task { await store.respondClarify(req, answers: answers) }
-                    }
-                }
-
-                if timeline.isStreaming && !lastHasProcess {
-                    HStack(spacing: 8) {
-                        ProgressView().scaleEffect(0.7)
-                        if timeline.statusLine == "正在中断..." {
-                            Text("正在中断…")
-                                .font(.system(size: 13.5))
-                                .foregroundColor(theme.textSecondary)
-                        } else {
-                            RunningStatusLabelView(
-                                startedAt: timeline.activeTurnStartedAt ?? Date(),
-                                fontSize: 13.5,
-                                color: theme.textSecondary
-                            )
-                        }
-                    }
-                    .padding(.top, 2)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
+        )
         .background(theme.background)
         .onChange(of: sessionList.selectedSessionId) { newId in
             if newId != nil {
@@ -576,6 +540,327 @@ private struct ChatMessageListSection: View {
                 isPinnedToBottom = true
             }
         }
+    }
+
+    private func wrapCell<V: View>(_ content: V) -> AnyView {
+        AnyView(
+            content
+                .environment(\.colorScheme, colorScheme)
+                .environment(\.openURL, OpenURLAction { url in
+                    store.openLink(url)
+                    return .handled
+                })
+        )
+    }
+
+    private func computeThemeSignature() -> Int {
+        var h = Hasher()
+        h.combine(theme.isDark)
+        h.combine(theme.typography.scaleLevel.rawValue)
+        h.combine(theme.typography.fontStyle.rawValue)
+        h.combine(theme.typography.oledDarkWeightStepDown)
+        h.combine(Int(listContentWidth.rounded()))
+        return h.finalize()
+    }
+
+    private var shouldShowHistoryHeader: Bool {
+        timeline.isLoadingOlderMessages
+            || timeline.olderHistoryError != nil
+            || timeline.hasMoreHistory
+            || (timeline.hasSyncedCurrentSession && timeline.messages.count >= 10)
+    }
+
+    private func buildRowDescriptors(lastHasProcess: Bool) -> [ChatListRowDescriptor] {
+        let themeSig = computeThemeSignature()
+        let linkCtx = store.currentLinkContext
+        var rows: [ChatListRowDescriptor] = []
+        rows.reserveCapacity(timeline.messages.count * 2 + 4)
+
+        if timeline.messages.isEmpty {
+            if timeline.isLoadingMessages {
+                rows.append(ChatListRowDescriptor(
+                    id: "__loading__",
+                    contentSignature: themeSig ^ 0x1101,
+                    estimatedHeight: 160,
+                    topSpacing: 0,
+                    makeView: {
+                        wrapCell(
+                            VStack(spacing: 10) {
+                                ProgressView()
+                                Text("加载会话中...")
+                                    .font(.system(size: 13))
+                                    .foregroundColor(theme.textTertiary)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 96)
+                        )
+                    }
+                ))
+            } else {
+                rows.append(ChatListRowDescriptor(
+                    id: "__empty__",
+                    contentSignature: themeSig ^ 0x1102,
+                    estimatedHeight: 170,
+                    topSpacing: 0,
+                    makeView: {
+                        wrapCell(
+                            VStack(spacing: 8) {
+                                Image(systemName: "bubble.left.and.bubble.right")
+                                    .font(.system(size: 24))
+                                    .foregroundColor(theme.textTertiary.opacity(0.75))
+                                Text("暂无消息，在下方输入开始对话")
+                                    .font(.system(size: 13.5))
+                                    .foregroundColor(theme.textTertiary)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 110)
+                        )
+                    }
+                ))
+            }
+        } else if shouldShowHistoryHeader {
+            var h = Hasher()
+            h.combine(themeSig)
+            h.combine(timeline.isLoadingOlderMessages)
+            h.combine(timeline.olderHistoryError)
+            h.combine(timeline.hasMoreHistory)
+            h.combine(timeline.hasSyncedCurrentSession)
+            h.combine(timeline.messages.count >= 10)
+            rows.append(ChatListRowDescriptor(
+                id: "__history_header__",
+                contentSignature: h.finalize(),
+                estimatedHeight: 36,
+                topSpacing: 0,
+                makeView: {
+                    wrapCell(historyPaginationHeader)
+                }
+            ))
+        }
+
+        for message in timeline.messages {
+            let isBookmarked = timeline.isBookmarked(messageId: message.id)
+            if message.role == .user {
+                var h = Hasher()
+                h.combine(themeSig)
+                h.combine(linkCtx.baseURL?.absoluteString)
+                h.combine(linkCtx.profileName)
+                h.combine(linkCtx.sessionId)
+                h.combine(message.text)
+                h.combine(message.images.count)
+                for img in message.images {
+                    h.combine(img.id)
+                    h.combine(img.remoteURL)
+                    h.combine(img.diskCacheKey)
+                }
+                h.combine(message.sendStatus?.rawValue)
+                h.combine(message.sendStatusDetail)
+                h.combine(isBookmarked)
+
+                let estimatedLines = max(1, (message.text.count + 19) / 20)
+                let estH = max(
+                    46,
+                    CGFloat(estimatedLines) * 23 + 24
+                        + (message.images.isEmpty ? 0 : 104)
+                        + (message.sendStatus != nil ? 48 : 0)
+                )
+
+                rows.append(ChatListRowDescriptor(
+                    id: "msg-\(message.id)",
+                    contentSignature: h.finalize(),
+                    estimatedHeight: estH,
+                    topSpacing: 22,
+                    makeView: {
+                        wrapCell(userMessageRow(message, isBookmarked: isBookmarked, linkContext: linkCtx))
+                    }
+                ))
+            } else {
+                let hasProcess = message.hasProcess
+                if hasProcess {
+                    let isExpanded = expandedProcessIds.contains(message.id)
+                    var ph = Hasher()
+                    ph.combine(themeSig)
+                    ph.combine(message.reasoning)
+                    ph.combine(message.isStreaming)
+                    ph.combine(message.durationSeconds)
+                    ph.combine(isExpanded)
+                    ph.combine(message.toolCalls.count)
+                    for tc in message.toolCalls {
+                        ph.combine(tc.id)
+                        ph.combine(tc.status.rawValue)
+                        ph.combine(tc.durationSeconds)
+                        ph.combine(tc.progressPercent)
+                        ph.combine(tc.progressMessage)
+                        ph.combine(tc.summary)
+                        ph.combine(tc.inlineDiff?.count)
+                        ph.combine(tc.resultText?.count)
+                    }
+                    let entryCount = (message.reasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0 : 1) + message.toolCalls.count
+                    let estH: CGFloat = isExpanded ? min(CGFloat(entryCount) * 34 + 48, 290) : 38
+
+                    rows.append(ChatListRowDescriptor(
+                        id: "proc-\(message.id)",
+                        contentSignature: ph.finalize(),
+                        estimatedHeight: estH,
+                        topSpacing: 22,
+                        makeView: {
+                            wrapCell(
+                                ProcessGroupView(
+                                    reasoning: message.reasoning,
+                                    toolCalls: message.toolCalls,
+                                    isStreaming: message.isStreaming,
+                                    startedAt: message.startedAt ?? timeline.activeTurnStartedAt,
+                                    durationSeconds: message.durationSeconds,
+                                    isExpanded: isExpanded,
+                                    theme: theme,
+                                    onToggleExpand: {
+                                        scrollHandle.preserveAnchorOnNextResize()
+                                        if expandedProcessIds.contains(message.id) {
+                                            expandedProcessIds.remove(message.id)
+                                        } else {
+                                            expandedProcessIds.insert(message.id)
+                                        }
+                                    },
+                                    onInspectEntry: onInspectProcessEntry
+                                )
+                            )
+                        }
+                    ))
+                }
+
+                let hasBodyContent = !message.text.isEmpty
+                    || !message.images.isEmpty
+                    || !(message.errorMessage ?? "").isEmpty
+                if hasBodyContent {
+                    let isCopied = (copiedMessageId == message.id)
+                    var bh = Hasher()
+                    bh.combine(themeSig)
+                    bh.combine(linkCtx.baseURL?.absoluteString)
+                    bh.combine(linkCtx.profileName)
+                    bh.combine(linkCtx.sessionId)
+                    bh.combine(message.text)
+                    bh.combine(message.images.count)
+                    for img in message.images {
+                        bh.combine(img.id)
+                        bh.combine(img.remoteURL)
+                        bh.combine(img.diskCacheKey)
+                    }
+                    bh.combine(message.errorMessage)
+                    bh.combine(message.isStreaming)
+                    bh.combine(message.tokenCount)
+                    bh.combine(isBookmarked)
+                    bh.combine(isCopied)
+
+                    let newlineCount = message.text.filter { $0 == "\n" }.count
+                    let estLines = max(1, (message.text.count + 23) / 24)
+                    let estH = max(
+                        44,
+                        CGFloat(estLines) * 23 + CGFloat(newlineCount) * 12
+                            + (message.images.isEmpty ? 0 : 108)
+                            + ((message.errorMessage ?? "").isEmpty ? 0 : 54)
+                            + (!message.isStreaming && !message.text.isEmpty ? 28 : 0)
+                    )
+
+                    rows.append(ChatListRowDescriptor(
+                        id: "body-\(message.id)",
+                        contentSignature: bh.finalize(),
+                        estimatedHeight: estH,
+                        topSpacing: hasProcess ? 10 : 22,
+                        makeView: {
+                            wrapCell(
+                                assistantBodyRow(
+                                    message,
+                                    isBookmarked: isBookmarked,
+                                    isCopied: isCopied,
+                                    linkContext: linkCtx
+                                )
+                            )
+                        }
+                    ))
+                }
+            }
+        }
+
+        for req in timeline.pendingApprovals {
+            var ah = Hasher()
+            ah.combine(themeSig)
+            ah.combine(req.id)
+            ah.combine(req.command)
+            ah.combine(req.description)
+            ah.combine(req.choices)
+            rows.append(ChatListRowDescriptor(
+                id: "approval-\(req.id)",
+                contentSignature: ah.finalize(),
+                estimatedHeight: 170,
+                topSpacing: 22,
+                makeView: {
+                    wrapCell(
+                        ApprovalCardView(request: req, theme: theme) { choice in
+                            Haptic.light()
+                            Task { await store.respondApproval(req, choice: choice) }
+                        }
+                    )
+                }
+            ))
+        }
+
+        for req in timeline.pendingClarifies {
+            var ch = Hasher()
+            ch.combine(themeSig)
+            ch.combine(req.id)
+            ch.combine(req.questions.count)
+            let estH = CGFloat(116 + req.questions.reduce(0) { $0 + 38 + max(1, $1.choices.count) * 42 })
+            rows.append(ChatListRowDescriptor(
+                id: "clarify-\(req.id)",
+                contentSignature: ch.finalize(),
+                estimatedHeight: estH,
+                topSpacing: 22,
+                makeView: {
+                    wrapCell(
+                        ClarifyCardView(request: req, theme: theme) { answers in
+                            Haptic.light()
+                            Task { await store.respondClarify(req, answers: answers) }
+                        }
+                    )
+                }
+            ))
+        }
+
+        if timeline.isStreaming && !lastHasProcess {
+            var sh = Hasher()
+            sh.combine(themeSig)
+            sh.combine(timeline.statusLine)
+            sh.combine(timeline.activeTurnStartedAt?.timeIntervalSince1970 ?? 0)
+            let statusLine = timeline.statusLine
+            let startedAt = timeline.activeTurnStartedAt ?? Date()
+            rows.append(ChatListRowDescriptor(
+                id: "__streaming_fallback__",
+                contentSignature: sh.finalize(),
+                estimatedHeight: 32,
+                topSpacing: 16,
+                makeView: {
+                    wrapCell(
+                        HStack(spacing: 8) {
+                            ProgressView().scaleEffect(0.7)
+                            if statusLine == "正在中断..." {
+                                Text("正在中断…")
+                                    .font(.system(size: 13.5))
+                                    .foregroundColor(theme.textSecondary)
+                            } else {
+                                RunningStatusLabelView(
+                                    startedAt: startedAt,
+                                    fontSize: 13.5,
+                                    color: theme.textSecondary
+                                )
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.top, 2)
+                    )
+                }
+            ))
+        }
+
+        return rows
     }
 
     @ViewBuilder
@@ -658,108 +943,33 @@ private struct ChatMessageListSection: View {
     }
 
     @ViewBuilder
-    private func messageRow(_ message: ChatMessage) -> some View {
-        let isBookmarked = timeline.isBookmarked(messageId: message.id)
-        if message.role == .user {
-            HStack {
-                Spacer(minLength: 44)
-                VStack(alignment: .trailing, spacing: 6) {
-                    if !message.images.isEmpty {
-                        HStack(spacing: 8) {
-                            ForEach(message.images) { imgItem in
-                                messageImageThumbnail(imgItem)
-                            }
-                        }
-                    }
-                    if !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        MarkdownRendererView.renderPlainLinkedText(
-                            message.text,
-                            theme: theme,
-                            linkContext: store.currentLinkContext
-                        )
-                        .font(theme.font(16))
-                        .foregroundColor(theme.textPrimary)
-                        .lineSpacing(theme.lineSpacing(5))
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 11)
-                        .background(
-                            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                .fill(theme.userBubble)
-                        )
-                        .contextMenu {
-                            Button {
-                                onFreeSelect(FreeTextSelectionPayload(text: message.text, title: "自由选择文字"))
-                            } label: {
-                                Label("自由选择文字", systemImage: "text.cursor")
-                            }
-                            Button {
-                                UIPasteboard.general.string = message.text
-                                store.showToast("已复制消息")
-                            } label: {
-                                Label("复制消息", systemImage: "doc.on.doc")
-                            }
-                            Button {
-                                store.toggleBookmark(for: message)
-                            } label: {
-                                Label(isBookmarked ? "取消收藏" : "收藏消息", systemImage: isBookmarked ? "bookmark.slash" : "bookmark")
-                            }
-                        }
-                    }
-                    if let status = message.sendStatus {
-                        userSendStatusLabel(for: message, status: status)
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .trailing)
-        } else {
-            VStack(alignment: .leading, spacing: 10) {
-                if message.hasProcess {
-                    ProcessGroupView(
-                        reasoning: message.reasoning,
-                        toolCalls: message.toolCalls,
-                        isStreaming: message.isStreaming,
-                        startedAt: message.startedAt ?? timeline.activeTurnStartedAt,
-                        durationSeconds: message.durationSeconds,
-                        isExpanded: expandedProcessIds.contains(message.id),
-                        theme: theme,
-                        onToggleExpand: {
-                            scrollHandle.preserveAnchorOnNextResize()
-                            if expandedProcessIds.contains(message.id) {
-                                expandedProcessIds.remove(message.id)
-                            } else {
-                                expandedProcessIds.insert(message.id)
-                            }
-                        }
-                    )
-                }
-
+    private func userMessageRow(_ message: ChatMessage, isBookmarked: Bool, linkContext: LinkContext) -> some View {
+        HStack {
+            Spacer(minLength: 44)
+            VStack(alignment: .trailing, spacing: 6) {
                 if !message.images.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(message.images) { imgItem in
-                                messageImageThumbnail(imgItem)
-                            }
+                    HStack(spacing: 8) {
+                        ForEach(message.images) { imgItem in
+                            messageImageThumbnail(imgItem)
                         }
                     }
-                    .fixedSize(horizontal: false, vertical: true)
                 }
-
-                if !message.text.isEmpty {
-                    MarkdownRendererView(
-                        markdown: message.text,
+                if !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    MarkdownRendererView.renderPlainLinkedText(
+                        message.text,
                         theme: theme,
-                        contentWidth: listContentWidth,
-                        isStreaming: message.isStreaming,
-                        linkContext: store.currentLinkContext,
-                        onLoadImageData: { urlStr in
-                            try await store.fetchAuthenticatedImageData(from: urlStr)
-                        },
-                        onPreviewImage: { img in
-                            onPreviewImage(PreviewImagePayload(image: img))
-                        }
+                        linkContext: linkContext
                     )
-                    .equatable()
+                    .font(theme.font(16))
+                    .foregroundColor(theme.textPrimary)
+                    .lineSpacing(theme.lineSpacing(5))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 11)
+                    .background(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .fill(theme.userBubble)
+                    )
                     .contextMenu {
                         Button {
                             onFreeSelect(FreeTextSelectionPayload(text: message.text, title: "自由选择文字"))
@@ -768,109 +978,170 @@ private struct ChatMessageListSection: View {
                         }
                         Button {
                             UIPasteboard.general.string = message.text
-                            store.showToast("已复制回复")
+                            store.showToast("已复制消息")
                         } label: {
-                            Label("复制全文", systemImage: "doc.on.doc")
+                            Label("复制消息", systemImage: "doc.on.doc")
                         }
                         Button {
                             store.toggleBookmark(for: message)
                         } label: {
-                            Label(isBookmarked ? "取消收藏" : "收藏回复", systemImage: isBookmarked ? "bookmark.slash" : "bookmark")
-                        }
-                        Button {
-                            onShare(SharePayload(text: message.text))
-                        } label: {
-                            Label("分享", systemImage: "square.and.arrow.up")
+                            Label(isBookmarked ? "取消收藏" : "收藏消息", systemImage: isBookmarked ? "bookmark.slash" : "bookmark")
                         }
                     }
                 }
-
-                if let err = message.errorMessage, !err.isEmpty {
-                    HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundColor(theme.dangerRed)
-                        Text(err)
-                            .font(.system(size: 13))
-                            .foregroundColor(theme.dangerRed)
-                    }
-                    .padding(10)
-                    .background(
-                        RoundedRectangle(cornerRadius: 10)
-                            .fill(theme.dangerRed.opacity(0.12))
-                    )
-                }
-
-                // Assistant footer bar: Copy, Free Select, Bookmark, Share, token usage, timestamp
-                if !message.isStreaming && !message.text.isEmpty {
-                    HStack(spacing: 15) {
-                        Spacer()
-                        Button {
-                            Haptic.light()
-                            UIPasteboard.general.string = message.text
-                            copiedMessageId = message.id
-                            store.showToast("已复制回复")
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                                if copiedMessageId == message.id { copiedMessageId = nil }
-                            }
-                        } label: {
-                            Image(systemName: copiedMessageId == message.id ? "checkmark" : "doc.on.doc")
-                                .font(.system(size: 13.5))
-                                .foregroundColor(copiedMessageId == message.id ? theme.onlineGreen : theme.textTertiary)
-                        }
-                        .buttonStyle(.plain)
-
-                        Button {
-                            Haptic.light()
-                            onFreeSelect(FreeTextSelectionPayload(text: message.text, title: "自由选择文字"))
-                        } label: {
-                            Image(systemName: "text.cursor")
-                                .font(.system(size: 13.5))
-                                .foregroundColor(theme.textTertiary)
-                        }
-                        .buttonStyle(PressScaleButtonStyle())
-                        .accessibilityLabel("自由选择文字")
-
-                        Button {
-                            Haptic.selection()
-                            store.toggleBookmark(for: message)
-                        } label: {
-                            Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
-                                .font(.system(size: 13))
-                                .foregroundColor(isBookmarked ? theme.warningAmber : theme.textTertiary)
-                        }
-                        .buttonStyle(PressScaleButtonStyle())
-                        .accessibilityIdentifier("message_bookmark_\(message.id)")
-                        .accessibilityLabel(isBookmarked ? "取消收藏" : "收藏")
-
-                        Button {
-                            Haptic.light()
-                            onShare(SharePayload(text: message.text))
-                        } label: {
-                            Image(systemName: "square.and.arrow.up")
-                                .font(.system(size: 13.5))
-                                .foregroundColor(theme.textTertiary)
-                        }
-                        .buttonStyle(PressScaleButtonStyle())
-
-                        if let tok = message.tokenCount, tok > 0 {
-                            HStack(spacing: 4) {
-                                Image(systemName: "cylinder")
-                                    .font(.system(size: 10.5))
-                                Text("用量 \(SessionUsage.formatTokenCount(tok)) tok")
-                                    .font(.system(size: 11.5))
-                            }
-                            .foregroundColor(theme.textTertiary)
-                        }
-
-                        Text(message.formattedTime)
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundColor(theme.textTertiary)
-                    }
-                    .padding(.top, 2)
+                if let status = message.sendStatus {
+                    userSendStatusLabel(for: message, status: status)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+
+    @ViewBuilder
+    private func assistantBodyRow(
+        _ message: ChatMessage,
+        isBookmarked: Bool,
+        isCopied: Bool,
+        linkContext: LinkContext
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if !message.images.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(message.images) { imgItem in
+                            messageImageThumbnail(imgItem)
+                        }
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if !message.text.isEmpty {
+                MarkdownRendererView(
+                    markdown: message.text,
+                    theme: theme,
+                    contentWidth: listContentWidth,
+                    isStreaming: message.isStreaming,
+                    linkContext: linkContext,
+                    onLoadImageData: { urlStr in
+                        try await store.fetchAuthenticatedImageData(from: urlStr)
+                    },
+                    onPreviewImage: { img in
+                        onPreviewImage(PreviewImagePayload(image: img))
+                    },
+                    onOpenFullscreenTable: onOpenFullscreenTable
+                )
+                .equatable()
+                .contextMenu {
+                    Button {
+                        onFreeSelect(FreeTextSelectionPayload(text: message.text, title: "自由选择文字"))
+                    } label: {
+                        Label("自由选择文字", systemImage: "text.cursor")
+                    }
+                    Button {
+                        UIPasteboard.general.string = message.text
+                        store.showToast("已复制回复")
+                    } label: {
+                        Label("复制全文", systemImage: "doc.on.doc")
+                    }
+                    Button {
+                        store.toggleBookmark(for: message)
+                    } label: {
+                        Label(isBookmarked ? "取消收藏" : "收藏回复", systemImage: isBookmarked ? "bookmark.slash" : "bookmark")
+                    }
+                    Button {
+                        onShare(SharePayload(text: message.text))
+                    } label: {
+                        Label("分享", systemImage: "square.and.arrow.up")
+                    }
+                }
+            }
+
+            if let err = message.errorMessage, !err.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundColor(theme.dangerRed)
+                    Text(err)
+                        .font(.system(size: 13))
+                        .foregroundColor(theme.dangerRed)
+                }
+                .padding(10)
+                .background(
+                    RoundedRectangle(cornerRadius: 10)
+                        .fill(theme.dangerRed.opacity(0.12))
+                )
+            }
+
+            // Assistant footer bar: Copy, Free Select, Bookmark, Share, token usage, timestamp
+            if !message.isStreaming && !message.text.isEmpty {
+                HStack(spacing: 15) {
+                    Spacer()
+                    Button {
+                        Haptic.light()
+                        UIPasteboard.general.string = message.text
+                        copiedMessageId = message.id
+                        store.showToast("已复制回复")
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                            if copiedMessageId == message.id { copiedMessageId = nil }
+                        }
+                    } label: {
+                        Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 13.5))
+                            .foregroundColor(isCopied ? theme.onlineGreen : theme.textTertiary)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        Haptic.light()
+                        onFreeSelect(FreeTextSelectionPayload(text: message.text, title: "自由选择文字"))
+                    } label: {
+                        Image(systemName: "text.cursor")
+                            .font(.system(size: 13.5))
+                            .foregroundColor(theme.textTertiary)
+                    }
+                    .buttonStyle(PressScaleButtonStyle())
+                    .accessibilityLabel("自由选择文字")
+
+                    Button {
+                        Haptic.selection()
+                        store.toggleBookmark(for: message)
+                    } label: {
+                        Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
+                            .font(.system(size: 13))
+                            .foregroundColor(isBookmarked ? theme.warningAmber : theme.textTertiary)
+                    }
+                    .buttonStyle(PressScaleButtonStyle())
+                    .accessibilityIdentifier("message_bookmark_\(message.id)")
+                    .accessibilityLabel(isBookmarked ? "取消收藏" : "收藏")
+
+                    Button {
+                        Haptic.light()
+                        onShare(SharePayload(text: message.text))
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.system(size: 13.5))
+                            .foregroundColor(theme.textTertiary)
+                    }
+                    .buttonStyle(PressScaleButtonStyle())
+
+                    if let tok = message.tokenCount, tok > 0 {
+                        HStack(spacing: 4) {
+                            Image(systemName: "cylinder")
+                                .font(.system(size: 10.5))
+                            Text("用量 \(SessionUsage.formatTokenCount(tok)) tok")
+                                .font(.system(size: 11.5))
+                        }
+                        .foregroundColor(theme.textTertiary)
+                    }
+
+                    Text(message.formattedTime)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundColor(theme.textTertiary)
+                }
+                .padding(.top, 2)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder

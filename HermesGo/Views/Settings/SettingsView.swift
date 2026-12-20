@@ -198,7 +198,21 @@ struct SettingsView: View {
                             )
                         }
 
-                        settingsGroup(title: "输入与屏幕") {
+                        settingsGroup(title: "通知、输入与屏幕") {
+                            toggleRow(
+                                icon: "bell.badge",
+                                title: "后台通知与审批回包",
+                                subtitle: "切出 App 约 30 秒内推送完成提醒与快捷审批",
+                                isOn: Binding(
+                                    get: { preferences.backgroundNotificationsEnabled },
+                                    set: { enabled in
+                                        Task { await store.setBackgroundNotificationsEnabled(enabled) }
+                                    }
+                                )
+                            )
+
+                            groupDivider
+
                             toggleRow(
                                 icon: "sun.max",
                                 title: "屏幕常亮",

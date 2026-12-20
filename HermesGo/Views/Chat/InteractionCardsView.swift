@@ -46,6 +46,7 @@ struct ProcessGroupView: View {
     let isExpanded: Bool
     let theme: AppTheme
     let onToggleExpand: () -> Void
+    var onInspectEntry: ((ProcessEntry) -> Void)? = nil
 
     @State private var inspectedEntry: ProcessEntry?
 
@@ -165,7 +166,11 @@ struct ProcessGroupView: View {
     private func processRow(_ entry: ProcessEntry) -> some View {
         Button {
             Haptic.selection()
-            inspectedEntry = entry
+            if let onInspectEntry = onInspectEntry {
+                onInspectEntry(entry)
+            } else {
+                inspectedEntry = entry
+            }
         } label: {
             HStack(spacing: 7) {
                 Image(systemName: entry.icon)

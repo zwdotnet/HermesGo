@@ -5,6 +5,7 @@ struct RootContainerView: View {
     @EnvironmentObject var navigation: AppNavigationStore
     @EnvironmentObject var preferences: AppPreferencesStore
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @StateObject private var drawerDrag = DrawerDragController()
 
     private var theme: AppTheme {
@@ -13,60 +14,94 @@ struct RootContainerView: View {
 
     var body: some View {
         GeometryReader { geo in
+            let isSplitLayout = (horizontalSizeClass == .regular && geo.size.width >= 768)
             let drawerWidth = min(geo.size.width * 0.82, 336)
+            let splitSidebarWidth = min(320, max(280, geo.size.width * 0.28))
 
-            DrawerOffsetContainer(
-                drawerWidth: drawerWidth,
-                isDrawerOpen: navigation.isDrawerOpen,
-                theme: theme,
-                drawerDrag: drawerDrag,
-                onTapBackdrop: {
-                    Haptic.light()
-                    withAnimation(MotionCurves.drawer) {
-                        navigation.isDrawerOpen = false
+            Group {
+                if isSplitLayout {
+                    HStack(spacing: 0) {
+                        if navigation.isSplitSidebarVisible {
+                            SidebarDrawerView(drawerWidth: splitSidebarWidth)
+                                .frame(width: splitSidebarWidth)
+                                .background(theme.sidebarBackground.ignoresSafeArea())
+                            Rectangle()
+                                .fill(theme.divider)
+                                .frame(width: 0.7)
+                                .ignoresSafeArea()
+                        }
+                        ChatScreenView()
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
-                },
-                sidebar: {
-                    SidebarDrawerView(drawerWidth: drawerWidth)
-                },
-                main: {
-                    ChatScreenView()
-                }
-            )
-            .background(
-                WindowDrawerPanInstaller(
-                    isOpen: navigation.isDrawerOpen,
-                    isEnabled: navigation.activeOverlay == .none,
-                    drawerWidth: drawerWidth,
-                    onPanBegan: {
-                        drawerDrag.isDragging = true
-                        if !navigation.isDrawerOpen && navigation.activeOverlay != .none {
-                            navigation.activeOverlay = .none
-                        }
-                    },
-                    onPanChanged: { dx in
-                        var t = Transaction()
-                        t.disablesAnimations = true
-                        withTransaction(t) {
-                            drawerDrag.dragTranslation = dx
-                        }
-                    },
-                    onPanEnded: { targetOpen in
-                        if targetOpen != navigation.isDrawerOpen {
+                    .animation(MotionCurves.drawer, value: navigation.isSplitSidebarVisible)
+                } else {
+                    DrawerOffsetContainer(
+                        drawerWidth: drawerWidth,
+                        isDrawerOpen: navigation.isDrawerOpen,
+                        theme: theme,
+                        drawerDrag: drawerDrag,
+                        onTapBackdrop: {
                             Haptic.light()
-                        }
-                        withAnimation(MotionCurves.drawer) {
-                            if targetOpen && !navigation.isDrawerOpen {
-                                navigation.activeOverlay = .none
+                            withAnimation(MotionCurves.drawer) {
+                                navigation.isDrawerOpen = false
                             }
-                            navigation.isDrawerOpen = targetOpen
-                            drawerDrag.dragTranslation = 0
-                            drawerDrag.isDragging = false
+                        },
+                        sidebar: {
+                            SidebarDrawerView(drawerWidth: drawerWidth)
+                        },
+                        main: {
+                            ChatScreenView()
                         }
-                    }
-                )
-                .frame(width: 0, height: 0)
-            )
+                    )
+                    .background(
+                        WindowDrawerPanInstaller(
+                            isOpen: navigation.isDrawerOpen,
+                            isEnabled: navigation.activeOverlay == .none,
+                            drawerWidth: drawerWidth,
+                            onPanBegan: {
+                                drawerDrag.isDragging = true
+                                if !navigation.isDrawerOpen && navigation.activeOverlay != .none {
+                                    navigation.activeOverlay = .none
+                                }
+                            },
+                            onPanChanged: { dx in
+                                var t = Transaction()
+                                t.disablesAnimations = true
+                                withTransaction(t) {
+                                    drawerDrag.dragTranslation = dx
+                                }
+                            },
+                            onPanEnded: { targetOpen in
+                                if targetOpen != navigation.isDrawerOpen {
+                                    Haptic.light()
+                                }
+                                withAnimation(MotionCurves.drawer) {
+                                    if targetOpen && !navigation.isDrawerOpen {
+                                        navigation.activeOverlay = .none
+                                    }
+                                    navigation.isDrawerOpen = targetOpen
+                                    drawerDrag.dragTranslation = 0
+                                    drawerDrag.isDragging = false
+                                }
+                            }
+                        )
+                        .frame(width: 0, height: 0)
+                    )
+                }
+            }
+            .onAppear {
+                if navigation.isSplitLayoutActive != isSplitLayout {
+                    navigation.isSplitLayoutActive = isSplitLayout
+                }
+            }
+            .onChange(of: isSplitLayout) { active in
+                navigation.isSplitLayoutActive = active
+                if active {
+                    navigation.isDrawerOpen = false
+                    drawerDrag.dragTranslation = 0
+                    drawerDrag.isDragging = false
+                }
+            }
             .overlay(toastOverlay)
         }
         .background(theme.sidebarBackground.ignoresSafeArea())

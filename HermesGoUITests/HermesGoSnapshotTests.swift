@@ -41,6 +41,7 @@ final class HermesGoSnapshotTests: XCTestCase {
             capture("03_chat_dark_process_expanded")
             let yAfter = toggleBtn.frame.minY
             print("PROCESS_TOGGLE_Y before=\(yBefore) after=\(yAfter) delta=\(yAfter - yBefore)")
+            XCTAssertLessThanOrEqual(abs(yAfter - yBefore), 1.0, "Process group toggle must expand upward without jumping body text")
         }
 
         // 4. Tap one-tap ↓ button and verify it scrolls back to bottom & hides the button
@@ -149,6 +150,39 @@ final class HermesGoSnapshotTests: XCTestCase {
         app.launch()
         XCTAssertTrue(app.buttons["composer_send_button"].waitForExistence(timeout: 12))
         capture("10_composer_long_draft_clamped")
+        app.terminate()
+
+        // 12. Verify 220-message virtualized chat list: instant bottom landing, PROCESS_TOGGLE_Y delta=0.0, smooth scroll & jump-to-bottom
+        app.launchArguments = ["--uitest-demo", "--uitest-chat", "--uitest-long-chat"]
+        app.launch()
+        XCTAssertTrue(app.buttons["composer_model_button"].waitForExistence(timeout: 15))
+        let lastBookmark = app.buttons["message_bookmark_m-long-220"]
+        XCTAssertTrue(lastBookmark.waitForExistence(timeout: 6), "220-message virtualized chat should land directly on message #220")
+        XCTAssertFalse(app.buttons["scroll_to_bottom_button"].exists, "220-message chat should start pinned to bottom")
+        capture("12_long_chat_220_virtualized")
+
+        let longToggle = app.buttons["process_group_toggle"]
+        if !longToggle.exists || !longToggle.isHittable {
+            let dragStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
+            let dragEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
+            dragStart.press(forDuration: 0.02, thenDragTo: dragEnd)
+        }
+        XCTAssertTrue(longToggle.waitForExistence(timeout: 4), "Process toggle on message #220 should be reachable")
+        let longYBefore = longToggle.frame.minY
+        longToggle.tap()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.6))
+        let longYAfter = longToggle.frame.minY
+        print("LONG_CHAT_PROCESS_TOGGLE_Y before=\(longYBefore) after=\(longYAfter) delta=\(longYAfter - longYBefore)")
+        XCTAssertLessThanOrEqual(abs(longYAfter - longYBefore), 1.0, "220-message virtualized list must preserve PROCESS_TOGGLE_Y delta=0.0")
+
+        app.swipeDown()
+        app.swipeDown()
+        let longScrollBtn = app.buttons["scroll_to_bottom_button"]
+        XCTAssertTrue(longScrollBtn.waitForExistence(timeout: 4), "Scroll-to-bottom pill should appear after scrolling up in 220-message chat")
+        longScrollBtn.tap()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.8))
+        XCTAssertFalse(longScrollBtn.exists, "Scroll-to-bottom pill should hide after jumping back to bottom of 220-message chat")
+        XCTAssertTrue(lastBookmark.waitForExistence(timeout: 4), "Message #220 should be visible again after jumping to bottom")
         app.terminate()
     }
 }

@@ -13,6 +13,7 @@ final class AppPreferencesStore: ObservableObject {
         static let fontScaleLevel = "hermesgo.fontScaleLevel.v1"
         static let fontStyle = "hermesgo.fontStyle.v1"
         static let oledWeightStepDown = "hermesgo.oledWeightStepDown.v1"
+        static let backgroundNotificationsEnabled = "hermesgo.bgNotifications.v1"
     }
 
     @Published var colorSchemePreference: AppColorSchemePreference = .dark {
@@ -58,6 +59,13 @@ final class AppPreferencesStore: ObservableObject {
         }
     }
 
+    @Published var backgroundNotificationsEnabled: Bool = false {
+        didSet {
+            guard !isHydrating else { return }
+            UserDefaults.standard.set(backgroundNotificationsEnabled, forKey: Keys.backgroundNotificationsEnabled)
+        }
+    }
+
     private var isHydrating = false
 
     var typography: TypographySettings {
@@ -91,6 +99,7 @@ final class AppPreferencesStore: ObservableObject {
         if defaults.object(forKey: Keys.oledWeightStepDown) != nil {
             oledWeightStepDown = defaults.bool(forKey: Keys.oledWeightStepDown)
         }
+        backgroundNotificationsEnabled = defaults.bool(forKey: Keys.backgroundNotificationsEnabled)
         keepScreenAwake = defaults.bool(forKey: Keys.keepScreenAwake)
         enterToSend = defaults.bool(forKey: Keys.enterToSend)
     }

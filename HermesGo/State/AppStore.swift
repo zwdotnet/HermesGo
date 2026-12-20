@@ -79,6 +79,15 @@ final class AppStore: ObservableObject {
         composer.isDemoMode = demoMode
         LocalDraftOutboxStore.shared.isDemoMode = demoMode
         LocalCacheDatabase.shared.isDemoMode = demoMode
+        NotificationActionManager.shared.configure(isDemoMode: demoMode)
+        NotificationActionManager.shared.onApprovalAction = { [weak self] approvalId, sessionId, choice in
+            guard let self = self else { return }
+            await self.handleBackgroundNotificationApproval(approvalId: approvalId, sessionId: sessionId, choice: choice)
+        }
+        NotificationActionManager.shared.onOpenSession = { [weak self] sessionId in
+            guard let self = self else { return }
+            await self.openSession(id: sessionId)
+        }
 
         timeline.onStreamingChanged = { [weak self] streaming in
             self?.composer.isTurnStreaming = streaming
@@ -174,6 +183,74 @@ final class AppStore: ObservableObject {
         try await backend.fetchImageData(from: urlString, sessionId: sessionList.selectedSessionId)
     }
 
+    // MARK: - Background Notifications & Quick Approval Reply
+
+    func setBackgroundNotificationsEnabled(_ enabled: Bool) async {
+        if !enabled {
+            preferences.backgroundNotificationsEnabled = false
+            return
+        }
+        if isDemoMode {
+            preferences.backgroundNotificationsEnabled = true
+            showToast("已开启后台通知与审批回包")
+            return
+        }
+        let granted = await NotificationActionManager.shared.requestAuthorizationIfNeeded()
+        if granted {
+            preferences.backgroundNotificationsEnabled = true
+            showToast("已开启后台通知与审批回包")
+        } else {
+            preferences.backgroundNotificationsEnabled = false
+            showToast("请在系统设置中允许 HermesGo 通知权限")
+        }
+    }
+
+    private func handleBackgroundNotificationApproval(approvalId: String, sessionId: String, choice: String) async {
+        NotificationActionManager.shared.beginBackgroundGraceTask(reason: "HermesApprovalReply")
+        defer {
+            if !timeline.isStreaming && sessionList.runningSessionIds.isEmpty {
+                NotificationActionManager.shared.endBackgroundGraceTask()
+            }
+        }
+        if !backend.isConnected, let server = connection.activeServer {
+            await connect(to: server, userInitiated: false, silentToast: true)
+        }
+        if let existing = timeline.pendingApprovals.first(where: { $0.id == approvalId || $0.promptId == approvalId }) {
+            await respondApproval(existing, choice: choice)
+            return
+        }
+        let synthetic = PendingApprovalRequest(
+            id: approvalId,
+            rpcId: nil,
+            promptId: approvalId,
+            executionGeneration: timeline.activeExecutionGeneration,
+            sessionId: sessionId.isEmpty ? (timeline.activeRuntimeSessionId ?? sessionList.selectedSessionId ?? "") : sessionId,
+            kind: "command",
+            command: "",
+            description: "",
+            path: nil,
+            host: nil,
+            risk: nil,
+            choices: ["once", "session", "deny"]
+        )
+        await respondApproval(synthetic, choice: choice)
+    }
+
+    private func postBackgroundApprovalIfNeeded(_ req: PendingApprovalRequest) {
+        guard isInBackground, preferences.backgroundNotificationsEnabled else { return }
+        NotificationActionManager.shared.beginBackgroundGraceTask(reason: "HermesApprovalWait")
+        let title = sessionList.sessions.first(where: { $0.id == req.sessionId })?.displayTitle
+            ?? sessionList.selectedSession?.displayTitle
+            ?? "HermesGo"
+        let detail = !req.command.isEmpty ? req.command : (req.path ?? req.host ?? req.description)
+        NotificationActionManager.shared.postApprovalNotification(
+            approvalId: req.promptId ?? req.id,
+            sessionId: req.sessionId,
+            sessionTitle: title,
+            commandSummary: detail
+        )
+    }
+
     // MARK: - App Lifecycle & Network Monitoring
 
     func handleScenePhase(_ phase: ScenePhase) {
@@ -181,6 +258,7 @@ final class AppStore: ObservableObject {
         switch phase {
         case .active:
             isInBackground = false
+            NotificationActionManager.shared.endBackgroundGraceTask()
             let backgroundDuration = enteredBackgroundAt.map { Date().timeIntervalSince($0) } ?? 0
             enteredBackgroundAt = nil
             backend.setPausedForBackground(false)
@@ -217,6 +295,9 @@ final class AppStore: ObservableObject {
             isInBackground = true
             enteredBackgroundAt = Date()
             composer.speechInput.stopRecording()
+            if preferences.backgroundNotificationsEnabled && (timeline.isStreaming || !sessionList.runningSessionIds.isEmpty) {
+                NotificationActionManager.shared.beginBackgroundGraceTask(reason: "HermesStreaming")
+            }
             backend.setPausedForBackground(true)
             stopStreamWatchdog()
             composer.flushCurrentDraftImmediately()
@@ -1905,6 +1986,7 @@ final class AppStore: ObservableObject {
 
     func respondApproval(_ request: PendingApprovalRequest, choice: String) async {
         timeline.pendingApprovals.removeAll(where: { $0.id == request.id })
+        NotificationActionManager.shared.clearPendingApprovalNotification(approvalId: request.promptId ?? request.id)
         if isDemoMode {
             showToast("审批已提交: \(choice)")
             return
@@ -2054,6 +2136,18 @@ final class AppStore: ObservableObject {
                     if type == "message.complete" {
                         sessionList.unreadSessionIds.insert(sid)
                         sessionList.locallyReadSessionAt.removeValue(forKey: sid)
+                        if isInBackground && preferences.backgroundNotificationsEnabled {
+                            let title = sessionList.sessions.first(where: { $0.id == sid })?.displayTitle ?? "后台会话"
+                            let preview = (payload["text"] as? String) ?? ""
+                            NotificationActionManager.shared.postCompletionNotification(
+                                sessionId: sid,
+                                sessionTitle: title,
+                                preview: preview
+                            )
+                            if sessionList.runningSessionIds.isEmpty && timeline.pendingApprovals.isEmpty {
+                                NotificationActionManager.shared.endBackgroundGraceTask()
+                            }
+                        }
                     }
                 }
             }
@@ -2226,6 +2320,18 @@ final class AppStore: ObservableObject {
                 timeline.persistMessages(timeline.messages, serverId: connection.activeServerKey, sessionId: sid)
                 persistSessionUIState(sessionId: sid, isPinnedToBottom: true)
             }
+            if isInBackground && preferences.backgroundNotificationsEnabled {
+                let targetSid = sessionList.selectedSessionId ?? sessionId ?? ""
+                let title = sessionList.selectedSession?.displayTitle ?? "HermesGo"
+                NotificationActionManager.shared.postCompletionNotification(
+                    sessionId: targetSid,
+                    sessionTitle: title,
+                    preview: timeline.messages[idx].text
+                )
+                if sessionList.runningSessionIds.isEmpty && timeline.pendingApprovals.isEmpty {
+                    NotificationActionManager.shared.endBackgroundGraceTask()
+                }
+            }
             scheduleRefreshSessions()
 
         case "session.usage":
@@ -2252,6 +2358,7 @@ final class AppStore: ObservableObject {
             if let pid = (payload["prompt_id"] as? String) ?? (payload["request_id"] as? String) {
                 timeline.pendingApprovals.removeAll(where: { $0.promptId == pid || $0.id == pid })
                 timeline.pendingClarifies.removeAll(where: { $0.promptId == pid || $0.id == pid })
+                NotificationActionManager.shared.clearPendingApprovalNotification(approvalId: pid)
             }
 
         case "status.update":
@@ -2353,6 +2460,7 @@ final class AppStore: ObservableObject {
             )
             if !timeline.pendingApprovals.contains(where: { $0.id == req.id }) {
                 timeline.pendingApprovals.append(req)
+                postBackgroundApprovalIfNeeded(req)
             }
         }
     }
@@ -2379,6 +2487,7 @@ final class AppStore: ObservableObject {
             )
             if !timeline.pendingApprovals.contains(where: { $0.id == req.id }) {
                 timeline.pendingApprovals.append(req)
+                postBackgroundApprovalIfNeeded(req)
             }
 
         case "clarify":

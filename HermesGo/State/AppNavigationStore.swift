@@ -18,6 +18,9 @@ enum SidebarTab: String, CaseIterable {
 @MainActor
 final class AppNavigationStore: ObservableObject {
     @Published var isDrawerOpen: Bool = false
+    /// iPad landscape permanent split-column sidebar toggle (regular width >= 768pt).
+    @Published var isSplitSidebarVisible: Bool = true
+    @Published var isSplitLayoutActive: Bool = false
     @Published var sidebarTab: SidebarTab = .active
     @Published var isSettingsPresented: Bool = false
     @Published var isServerSetupPresented: Bool = false

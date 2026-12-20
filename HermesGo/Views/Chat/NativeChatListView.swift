@@ -5,8 +5,8 @@ import UIKit
 /// Holds zero `@Published` fields so attaching it as a `@StateObject` never causes SwiftUI redraws.
 @MainActor
 final class ChatScrollHandle: ObservableObject {
-    fileprivate var onScrollToBottom: ((Bool) -> Void)?
-    fileprivate var onPreserveAnchorOnNextResize: (() -> Void)?
+    var onScrollToBottom: ((Bool) -> Void)?
+    var onPreserveAnchorOnNextResize: (() -> Void)?
 
     func scrollToBottom(animated: Bool) {
         onScrollToBottom?(animated)
