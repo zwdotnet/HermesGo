@@ -164,18 +164,15 @@ private struct DrawerOffsetContainer<Sidebar: View, Main: View>: View {
             theme.sidebarBackground
                 .ignoresSafeArea()
 
-            // Fixed-position sidebar (zero transform/offset shift -> 100% pixel-accurate hit-testing on iOS 15)
+            // Fixed-position sidebar (zero transform/offset shift -> 100% pixel-accurate hit-testing on iOS 15-18;
+            // avoid toggling .accessibilityHidden / .allowsHitTesting on open/close to prevent iOS 18 SwiftUI stale AX hit-test cache)
             sidebar()
                 .frame(width: drawerWidth)
                 .opacity(0.35 + 0.65 * progress)
-                .allowsHitTesting(isDrawerOpen && !drawerDrag.isDragging)
-                .accessibilityHidden(!isDrawerOpen)
 
             // Main chat canvas sliding cleanly over sidebar
             main()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .allowsHitTesting(!isDrawerOpen)
-                .accessibilityHidden(isDrawerOpen)
                 .background(theme.background.ignoresSafeArea())
                 .overlay(
                     Color.black
