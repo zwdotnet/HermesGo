@@ -63,6 +63,7 @@ final class AppStore: ObservableObject {
     @Published var isServerSetupPresented: Bool = false
     @Published var isCronSheetPresented: Bool = false
     @Published var isNetworkReportPresented: Bool = false
+    @Published var activeBrowserRequest: BrowserLaunchRequest? = nil
     @Published var activeOverlay: ComposerOverlay = .none
     @Published var toastMessage: String?
 
@@ -454,6 +455,34 @@ final class AppStore: ObservableObject {
 
     func toggleThemeQuick() {
         colorSchemePreference = (colorSchemePreference == .dark) ? .light : .dark
+    }
+
+    var browserAuthCookies: [HTTPCookie] {
+        http.session.configuration.httpCookieStorage?.cookies ?? []
+    }
+
+    var browserAuthBearerToken: String? {
+        http.bearerToken.isEmpty ? nil : http.bearerToken
+    }
+
+    /// Routes all chat/markdown URLs (external HTTPS, intranet HTTP/LAN IPs, relative NAS paths) into
+    /// the built-in WebKit browser so intranet links work reliably without triggering iOS background Jetsam.
+    func openLink(_ rawURL: URL) {
+        openLinkString(rawURL.absoluteString)
+    }
+
+    func openLinkString(_ raw: String) {
+        let baseURL = activeServer?.baseURL
+        guard let resolved = LinkResolver.resolve(raw, baseURL: baseURL) else {
+            showToast("无法识别链接地址")
+            return
+        }
+        if LinkResolver.isWebURL(resolved) {
+            activeOverlay = .none
+            activeBrowserRequest = BrowserLaunchRequest(url: resolved)
+        } else {
+            UIApplication.shared.open(resolved)
+        }
     }
 
     func isPinned(_ session: SessionSummary) -> Bool {
@@ -3173,7 +3202,14 @@ final class AppStore: ObservableObject {
             stagedImages = [StagedImageAttachment(image: img, serverPath: "/tmp/demo.jpg", isUploading: false)]
         }
         if ProcessInfo.processInfo.arguments.contains("--uitest-long-draft") {
-            composerText = "这是一段用于验证 iOS 15 输入框自动换行与高度自适应的较长中文测试文本，请确认文字会在右边界正常折行而不会横向溢出。"
+            composerText = """
+            第一行：这是一段用于验证 iOS 15 输入框最大高度严格限制在 132pt 且不溢出上下边界的超长多行测试文本。
+            第二行：当内容超过五六行后，输入框必须自动锁定在最大高度并在内部顺滑滚动。
+            第三行：检查顶部圆角与底部工具栏按钮之间是否保留清晰间距，绝不能让文字画到输入框外侧。
+            第四行：继续追加测试内容以模拟粘贴整段错误堆栈或长 Prompt 的真实场景。
+            第五行：确认右侧自动折行且不会出现横向越界。
+            第六行：最后一行验证滚动条与边界裁剪表现。
+            """
         }
         if ProcessInfo.processInfo.arguments.contains("--uitest-failed-send") {
             messages.append(ChatMessage(
@@ -3287,6 +3323,8 @@ final class AppStore: ObservableObject {
 
                 - [x] 已放行 `wg0` 入站 UDP `51820` 端口并验证握手
                 - [ ] 后续可在 NAS 侧追加定时健康检查脚本
+
+                > 链路验证：4G 抖动 → 路由变化 → 应用重连，完整快照见 [wg-rules.conf](http://192.168.1.10:8080/files/wg-rules.conf)
 
                 ```bash
                 # 验证 WireGuard 隧道与路由表

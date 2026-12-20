@@ -6,7 +6,7 @@ enum AppVersion {
     }
 
     static var buildNumber: String {
-        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "7"
+        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "8"
     }
 
     static var displayString: String {

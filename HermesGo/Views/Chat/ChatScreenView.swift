@@ -23,6 +23,7 @@ struct ChatScreenView: View {
     @State private var showPhotoLibraryPicker: Bool = false
     @State private var compressUpload: Bool = true
     @State private var sharePayload: SharePayload?
+    @State private var freeSelectPayload: FreeTextSelectionPayload?
     @State private var previewImage: PreviewImagePayload?
     @State private var copiedMessageId: String?
     @State private var sessionPendingDelete: SessionSummary?
@@ -83,7 +84,7 @@ struct ChatScreenView: View {
 
             composerSection
         }
-        .background(theme.background)
+        .background(theme.background.ignoresSafeArea())
         .onAppear {
             recentPhotoMonitor.refresh()
         }
@@ -114,6 +115,10 @@ struct ChatScreenView: View {
         .sheet(item: $sharePayload) { payload in
             ShareSheet(items: [payload.text])
         }
+        .sheet(item: $freeSelectPayload) { payload in
+            SelectableTextSheet(payload: payload, theme: theme)
+                .preferredColorScheme(store.colorSchemePreference.colorScheme)
+        }
         .fullScreenCover(item: $previewImage) { payload in
             FullscreenImageViewer(image: payload.image)
         }
@@ -142,9 +147,7 @@ struct ChatScreenView: View {
                 Haptic.light()
                 hideKeyboard()
                 store.activeOverlay = .none
-                withAnimation(MotionCurves.drawer) {
-                    store.isDrawerOpen.toggle()
-                }
+                store.isDrawerOpen.toggle()
             } label: {
                 Image(systemName: "line.3.horizontal")
                     .font(.system(size: 18, weight: .medium))
@@ -465,18 +468,27 @@ struct ChatScreenView: View {
                         }
                     }
                     if !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Text(message.text)
-                            .font(theme.font(16))
-                            .foregroundColor(theme.textPrimary)
-                            .lineSpacing(theme.lineSpacing(5))
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 11)
-                            .background(
-                                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                    .fill(theme.userBubble)
-                            )
+                        let bubbleMaxW = max(160, listContentWidth - 44 - 32)
+                        SelectableAttributedText(
+                            attributedText: MarkdownRendererView.renderPlainSelectableText(
+                                message.text,
+                                theme: theme,
+                                baseSize: 16,
+                                lineSpacingBase: 5,
+                                baseURL: store.activeServer?.baseURL
+                            ),
+                            maxWidth: bubbleMaxW,
+                            shrinkToFitWidth: true,
+                            linkTintColor: UIColor(theme.accent),
+                            onOpenURL: { url in store.openLink(url) }
+                        )
+                        .fixedSize(horizontal: true, vertical: true)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 11)
+                        .background(
+                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                .fill(theme.userBubble)
+                        )
                     }
                     if let status = message.sendStatus {
                         userSendStatusLabel(for: message, status: status)
@@ -522,7 +534,9 @@ struct ChatScreenView: View {
                         markdown: message.text,
                         theme: theme,
                         contentWidth: listContentWidth,
-                        isStreaming: message.isStreaming
+                        isStreaming: message.isStreaming,
+                        baseURL: store.activeServer?.baseURL,
+                        onOpenURL: { url in store.openLink(url) }
                     )
                     .equatable()
                 }
@@ -563,13 +577,24 @@ struct ChatScreenView: View {
 
                         Button {
                             Haptic.light()
+                            freeSelectPayload = FreeTextSelectionPayload(text: message.text, title: "自由选择文字")
+                        } label: {
+                            Image(systemName: "text.cursor")
+                                .font(.system(size: 13.5))
+                                .foregroundColor(theme.textTertiary)
+                        }
+                        .buttonStyle(PressScaleButtonStyle())
+                        .accessibilityLabel("自由选择文字")
+
+                        Button {
+                            Haptic.light()
                             sharePayload = SharePayload(text: message.text)
                         } label: {
                             Image(systemName: "square.and.arrow.up")
                                 .font(.system(size: 13.5))
                                 .foregroundColor(theme.textTertiary)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(PressScaleButtonStyle())
 
                         if let tok = message.tokenCount, tok > 0 {
                             HStack(spacing: 4) {
@@ -716,11 +741,13 @@ struct ChatScreenView: View {
                     enterToSend: store.enterToSend,
                     onSend: {
                         Task { await store.sendCurrentMessage() }
-                    }
+                    },
+                    minHeight: 36,
+                    maxHeight: 132
                 )
                 .frame(maxWidth: .infinity)
-                .frame(height: inputHeight)
-                .animation(MotionCurves.grow, value: inputHeight)
+                .frame(height: min(132, max(36, inputHeight)))
+                .clipped()
                 .padding(.horizontal, 4)
 
                 HStack(spacing: 12) {

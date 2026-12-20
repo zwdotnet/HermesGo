@@ -52,12 +52,17 @@ private final class CachedInlineAttr: NSObject {
 }
 
 /// AI-HUB calibrated mobile-first Markdown renderer with budgeted syntax highlighting,
-/// OLED weight compensation, task lists, and cached block/inline parsing for silky 120Hz scrolling.
+/// OLED weight compensation, native partial text selection, intranet/external link detection,
+/// task lists, and cached block/inline parsing for silky 120Hz scrolling.
 struct MarkdownRendererView: View, Equatable {
     let markdown: String
     let theme: AppTheme
     var contentWidth: CGFloat = max(280, UIScreen.main.bounds.width - 36)
     var isStreaming: Bool = false
+    var baseURL: URL? = nil
+    var onOpenURL: ((URL) -> Void)? = nil
+
+    @Environment(\.openURL) private var environmentOpenURL
     @State private var fullscreenTable: FullscreenTablePayload?
     @State private var copiedBlockId: Int?
 
@@ -66,6 +71,7 @@ struct MarkdownRendererView: View, Equatable {
             && lhs.theme == rhs.theme
             && abs(lhs.contentWidth - rhs.contentWidth) < 0.5
             && lhs.isStreaming == rhs.isStreaming
+            && lhs.baseURL == rhs.baseURL
     }
 
     private static let blockCache: NSCache<NSString, CachedMarkdownBlocks> = {
@@ -80,8 +86,16 @@ struct MarkdownRendererView: View, Equatable {
         return c
     }()
 
+    private static let nsAttrCache: NSCache<NSString, NSAttributedString> = {
+        let c = NSCache<NSString, NSAttributedString>()
+        c.countLimit = 800
+        return c
+    }()
+
     private static let cjkBoldRegex = try? NSRegularExpression(pattern: #"\*\*([^\*\n]+?)\*\*"#)
     private static let brRegex = try? NSRegularExpression(pattern: #"(?i)<br\s*/?>"#)
+    private static let mdLinkRegex = try? NSRegularExpression(pattern: #"\[([^\]\n]+)\]\(([^)\n]+)\)"#)
+    private static let bareURLRegex = try? NSRegularExpression(pattern: #"https?://[^\s<>()\[\]'"，。！？；：、]+"#)
 
     private var cachedBlocks: [MarkdownBlock] {
         // Bypass block cache while streaming so transient deltas never evict settled history messages.
@@ -111,7 +125,15 @@ struct MarkdownRendererView: View, Equatable {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .sheet(item: $fullscreenTable) { payload in
-            FullscreenTableSheet(payload: payload, theme: theme)
+            FullscreenTableSheet(payload: payload, theme: theme, baseURL: baseURL)
+        }
+    }
+
+    private func handleOpenURL(_ url: URL) {
+        if let handler = onOpenURL {
+            handler(url)
+        } else {
+            environmentOpenURL(url)
         }
     }
 
@@ -156,30 +178,76 @@ struct MarkdownRendererView: View, Equatable {
     }
 
     @ViewBuilder
+    private func renderedRichText(
+        _ raw: String,
+        baseSize: CGFloat,
+        weight: Font.Weight = .regular,
+        uiWeight: UIFont.Weight = .regular,
+        lineSpacingBase: CGFloat,
+        textColor: Color,
+        isBoldContext: Bool = false,
+        maxWidth: CGFloat
+    ) -> some View {
+        let scaledSize = theme.scaled(baseSize)
+        if isStreaming {
+            inlineText(raw, baseFontSize: scaledSize, isBoldContext: isBoldContext)
+                .font(theme.font(baseSize, weight: weight))
+                .foregroundColor(textColor)
+                .lineSpacing(theme.lineSpacing(lineSpacingBase))
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            let nsAttr = Self.renderNSAttributedText(
+                raw,
+                theme: theme,
+                baseSize: baseSize,
+                uiWeight: uiWeight,
+                lineSpacingBase: lineSpacingBase,
+                textColor: textColor,
+                isBoldContext: isBoldContext,
+                baseURL: baseURL
+            )
+            SelectableAttributedText(
+                attributedText: nsAttr,
+                maxWidth: max(100, maxWidth),
+                linkTintColor: UIColor(theme.accent),
+                onOpenURL: handleOpenURL
+            )
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder
     private func blockView(_ block: MarkdownBlock) -> some View {
         switch block {
         case .heading(_, let level, let text):
             let baseSize: CGFloat = level == 1 ? 22 : (level == 2 ? 19.5 : (level == 3 ? 17 : 16))
-            let scaledSize = theme.scaled(baseSize)
             let weight: Font.Weight = level <= 2 ? .bold : .semibold
-            inlineText(text, baseFontSize: scaledSize, isBoldContext: true)
-                .font(theme.font(baseSize, weight: weight))
-                .foregroundColor(theme.textPrimary)
-                .lineSpacing(theme.lineSpacing(level <= 2 ? 5 : 4))
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
+            let uiWeight: UIFont.Weight = level <= 2 ? .bold : .semibold
+            renderedRichText(
+                text,
+                baseSize: baseSize,
+                weight: weight,
+                uiWeight: uiWeight,
+                lineSpacingBase: level <= 2 ? 5 : 4,
+                textColor: theme.textPrimary,
+                isBoldContext: true,
+                maxWidth: contentWidth
+            )
 
         case .paragraph(_, let text):
-            let scaledSize = theme.scaled(16)
-            inlineText(text, baseFontSize: scaledSize, isBoldContext: false)
-                .font(theme.font(16))
-                .foregroundColor(theme.textPrimary)
-                .lineSpacing(theme.lineSpacing(6.5))
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
+            renderedRichText(
+                text,
+                baseSize: 16,
+                lineSpacingBase: 6.5,
+                textColor: theme.textPrimary,
+                isBoldContext: false,
+                maxWidth: contentWidth
+            )
 
         case .bulletItem(_, let indent, let text):
             let scaledSize = theme.scaled(16)
+            let leadPad = CGFloat(min(indent, 3)) * 18 + 2
             HStack(alignment: .top, spacing: 10) {
                 if indent > 0 {
                     Circle()
@@ -192,62 +260,75 @@ struct MarkdownRendererView: View, Equatable {
                         .frame(width: 5.5, height: 5.5)
                         .padding(.top, scaledSize * 0.52)
                 }
-                inlineText(text, baseFontSize: scaledSize, isBoldContext: false)
-                    .font(theme.font(16))
-                    .foregroundColor(theme.textPrimary)
-                    .lineSpacing(theme.lineSpacing(6.5))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
+                renderedRichText(
+                    text,
+                    baseSize: 16,
+                    lineSpacingBase: 6.5,
+                    textColor: theme.textPrimary,
+                    isBoldContext: false,
+                    maxWidth: contentWidth - leadPad - 16
+                )
             }
-            .padding(.leading, CGFloat(min(indent, 3)) * 18 + 2)
+            .padding(.leading, leadPad)
 
         case .taskItem(_, let indent, let checked, let text):
             let scaledSize = theme.scaled(16)
+            let leadPad = CGFloat(min(indent, 3)) * 18
+            let iconSize = max(13, scaledSize - 1)
             HStack(alignment: .top, spacing: 9) {
                 Image(systemName: checked ? "checkmark.square.fill" : "square")
-                    .font(.system(size: max(13, scaledSize - 1), weight: .medium))
+                    .font(.system(size: iconSize, weight: .medium))
                     .foregroundColor(checked ? theme.accent : theme.textTertiary)
                     .padding(.top, 2.5)
-                inlineText(text, baseFontSize: scaledSize, isBoldContext: false)
-                    .font(theme.font(16))
-                    .foregroundColor(checked ? theme.textSecondary : theme.textPrimary)
-                    .lineSpacing(theme.lineSpacing(6.5))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
+                renderedRichText(
+                    text,
+                    baseSize: 16,
+                    lineSpacingBase: 6.5,
+                    textColor: checked ? theme.textSecondary : theme.textPrimary,
+                    isBoldContext: false,
+                    maxWidth: contentWidth - leadPad - iconSize - 12
+                )
             }
-            .padding(.leading, CGFloat(min(indent, 3)) * 18)
+            .padding(.leading, leadPad)
 
         case .numberedItem(_, let indent, let index, let text):
-            let scaledSize = theme.scaled(16)
+            let leadPad = CGFloat(min(indent, 3)) * 18
             HStack(alignment: .top, spacing: 6) {
                 Text(index)
                     .font(theme.font(15.5, weight: .medium))
                     .monospacedDigit()
                     .foregroundColor(theme.textSecondary)
                     .frame(minWidth: 18, alignment: .leading)
-                inlineText(text, baseFontSize: scaledSize, isBoldContext: false)
-                    .font(theme.font(16))
-                    .foregroundColor(theme.textPrimary)
-                    .lineSpacing(theme.lineSpacing(6.5))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
+                renderedRichText(
+                    text,
+                    baseSize: 16,
+                    lineSpacingBase: 6.5,
+                    textColor: theme.textPrimary,
+                    isBoldContext: false,
+                    maxWidth: contentWidth - leadPad - 26
+                )
             }
-            .padding(.leading, CGFloat(min(indent, 3)) * 18)
+            .padding(.leading, leadPad)
 
         case .blockquote(_, let text):
-            let scaledSize = theme.scaled(15)
-            HStack(alignment: .top, spacing: 12) {
-                RoundedRectangle(cornerRadius: 1.5)
-                    .fill(theme.accent.opacity(0.45))
-                    .frame(width: 3)
-                inlineText(text, baseFontSize: scaledSize, isBoldContext: false)
-                    .font(theme.font(15))
-                    .foregroundColor(theme.textSecondary)
-                    .lineSpacing(theme.lineSpacing(5.5))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
-            }
+            renderedRichText(
+                text,
+                baseSize: 15,
+                lineSpacingBase: 5.5,
+                textColor: theme.textSecondary,
+                isBoldContext: false,
+                maxWidth: contentWidth - 14
+            )
+            .padding(.leading, 14)
             .padding(.vertical, 2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .overlay(
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(theme.accent.opacity(0.5))
+                    .frame(width: 3),
+                alignment: .leading
+            )
+            .fixedSize(horizontal: false, vertical: true)
 
         case .codeBlock(let id, let language, let code):
             VStack(alignment: .leading, spacing: 0) {
@@ -416,7 +497,7 @@ struct MarkdownRendererView: View, Equatable {
         .frame(width: totalWidth, alignment: .leading)
     }
 
-    // MARK: - Inline Markdown (Shared Static Helper for Main Chat + Fullscreen Tables)
+    // MARK: - Inline Markdown (SwiftUI Streaming Path + UIKit Selectable NSAttributedString Path)
 
     private func inlineText(_ raw: String, baseFontSize: CGFloat, isBoldContext: Bool) -> Text {
         Self.renderInlineText(
@@ -424,7 +505,8 @@ struct MarkdownRendererView: View, Equatable {
             theme: theme,
             baseFontSize: baseFontSize,
             isBoldContext: isBoldContext,
-            isStreaming: isStreaming
+            isStreaming: isStreaming,
+            baseURL: baseURL
         )
     }
 
@@ -433,26 +515,18 @@ struct MarkdownRendererView: View, Equatable {
         theme: AppTheme,
         baseFontSize: CGFloat,
         isBoldContext: Bool,
-        isStreaming: Bool = false
+        isStreaming: Bool = false,
+        baseURL: URL? = nil
     ) -> Text {
         let cleaned = replaceLineBreaks(raw)
         let typoKey = "\(theme.typography.scaleLevel.rawValue)-\(theme.typography.fontStyle.rawValue)-\(theme.typography.oledDarkWeightStepDown ? 1 : 0)"
-        let cacheKey = "\(theme.isDark ? "D" : "L")|\(typoKey)|\(Int(baseFontSize * 10))|\(isBoldContext ? "B" : "R")|\(cleaned)" as NSString
+        let hostKey = baseURL?.host ?? ""
+        let cacheKey = "\(theme.isDark ? "D" : "L")|\(typoKey)|\(hostKey)|\(Int(baseFontSize * 10))|\(isBoldContext ? "B" : "R")|\(cleaned)" as NSString
         if !isStreaming, let hit = inlineCache.object(forKey: cacheKey) {
             return Text(hit.attr)
         }
 
-        // Pad single-backtick inline code spans with thin spaces while preserving escaped & multi-backtick spans
-        let prepared = prepareInlineMarkdown(cleaned)
-        if var attr = try? AttributedString(
-            markdown: prepared,
-            options: AttributedString.MarkdownParsingOptions(
-                interpretedSyntax: .inlineOnlyPreservingWhitespace
-            )
-        ) {
-            // Fix leftover literal **「...」** / **（...）** that CommonMark flanking rules skipped BEFORE applying run fonts
-            applyFallbackCJKInlineEmphasis(&attr)
-
+        if var attr = parseInlineAttributed(cleaned, baseURL: baseURL) {
             let codeSize = max(12.0, baseFontSize - 2.0)
             let codeWeight = theme.typography.resolvedWeight(isBoldContext ? .semibold : .regular, isDark: theme.isDark, size: codeSize)
             let boldFont = theme.font(baseFontSize, weight: .bold, scalable: false)
@@ -482,7 +556,210 @@ struct MarkdownRendererView: View, Equatable {
         return Text(cleaned)
     }
 
-    /// Wraps single-backtick inline code spans with thin spaces for clean pill breathing room,
+    /// Builds a cached UIKit `NSAttributedString` for `SelectableAttributedText` preserving OLED weights,
+    /// CJK bold fallback, non-breaking inline code pills, line spacing, and auto-detected intranet/external links.
+    static func renderNSAttributedText(
+        _ raw: String,
+        theme: AppTheme,
+        baseSize: CGFloat,
+        uiWeight: UIFont.Weight,
+        lineSpacingBase: CGFloat,
+        textColor: Color,
+        isBoldContext: Bool,
+        baseURL: URL?
+    ) -> NSAttributedString {
+        let cleaned = replaceLineBreaks(raw)
+        let typoKey = "\(theme.typography.scaleLevel.rawValue)-\(theme.typography.fontStyle.rawValue)-\(theme.typography.oledDarkWeightStepDown ? 1 : 0)"
+        let hostKey = baseURL?.host ?? ""
+        let colorKey = textColor == theme.textSecondary ? "S" : "P"
+        let cacheKey = "NS|\(theme.isDark ? "D" : "L")|\(typoKey)|\(hostKey)|\(colorKey)|\(Int(baseSize * 10))|\(Int(lineSpacingBase * 10))|\(isBoldContext ? "B" : "R")|\(cleaned)" as NSString
+        if let hit = nsAttrCache.object(forKey: cacheKey) {
+            return hit
+        }
+
+        let scaledSize = theme.scaled(baseSize)
+        let baseFont = theme.uiFont(baseSize, weight: uiWeight)
+        let boldFont = theme.uiFont(baseSize, weight: .bold)
+        let italicFont: UIFont = {
+            if let desc = baseFont.fontDescriptor.withSymbolicTraits(.traitItalic) {
+                return UIFont(descriptor: desc, size: scaledSize)
+            }
+            return baseFont
+        }()
+        let codeSize = max(12.0, scaledSize - 2.0)
+        let codeFont = theme.uiFont(codeSize, weight: isBoldContext ? .semibold : .regular, monospaced: true, scalable: false)
+
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = theme.lineSpacing(lineSpacingBase)
+        paragraph.lineBreakMode = .byWordWrapping
+
+        let baseColor = UIColor(textColor)
+        let codeBg = UIColor(theme.inlineCodeBackground)
+        let accentColor = UIColor(theme.accent)
+
+        let result = NSMutableAttributedString()
+        if let parsed = parseInlineAttributed(cleaned, baseURL: baseURL) {
+            for run in parsed.runs {
+                let text = String(parsed[run.range].characters)
+                guard !text.isEmpty else { continue }
+                let intent = run.inlinePresentationIntent ?? []
+                var attrs: [NSAttributedString.Key: Any] = [
+                    .paragraphStyle: paragraph,
+                    .foregroundColor: baseColor,
+                    .font: baseFont
+                ]
+                if intent.contains(.code) {
+                    attrs[.font] = codeFont
+                    attrs[.backgroundColor] = codeBg
+                } else if intent.contains(.stronglyEmphasized) {
+                    attrs[.font] = boldFont
+                } else if intent.contains(.emphasized) {
+                    attrs[.font] = italicFont
+                }
+                if let link = run.link {
+                    attrs[.link] = link
+                    attrs[.foregroundColor] = accentColor
+                    attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+                }
+                result.append(NSAttributedString(string: text, attributes: attrs))
+            }
+        } else {
+            result.append(NSAttributedString(string: cleaned, attributes: [
+                .font: baseFont,
+                .foregroundColor: baseColor,
+                .paragraphStyle: paragraph
+            ]))
+        }
+
+        if cleaned.count >= 2 && cleaned.count < 3000 {
+            nsAttrCache.setObject(result, forKey: cacheKey)
+        }
+        return result
+    }
+
+    /// Plain-text selectable `NSAttributedString` builder for user bubbles (with bare LAN/HTTPS URL auto-linking).
+    static func renderPlainSelectableText(
+        _ raw: String,
+        theme: AppTheme,
+        baseSize: CGFloat = 16,
+        lineSpacingBase: CGFloat = 5,
+        baseURL: URL? = nil
+    ) -> NSAttributedString {
+        let baseFont = theme.uiFont(baseSize)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = theme.lineSpacing(lineSpacingBase)
+        paragraph.lineBreakMode = .byWordWrapping
+
+        let mutable = NSMutableAttributedString(string: raw, attributes: [
+            .font: baseFont,
+            .foregroundColor: UIColor(theme.textPrimary),
+            .paragraphStyle: paragraph
+        ])
+
+        if let regex = bareURLRegex {
+            let ns = raw as NSString
+            let matches = regex.matches(in: raw, range: NSRange(location: 0, length: ns.length))
+            for m in matches {
+                let candidate = ns.substring(with: m.range)
+                if let resolved = LinkResolver.resolve(candidate, baseURL: baseURL) {
+                    mutable.addAttributes([
+                        .link: resolved,
+                        .foregroundColor: UIColor(theme.accent),
+                        .underlineStyle: NSUnderlineStyle.single.rawValue
+                    ], range: m.range)
+                }
+            }
+        }
+        return mutable
+    }
+
+    private static func parseInlineAttributed(_ cleaned: String, baseURL: URL?) -> AttributedString? {
+        let normalizedLinks = normalizeMarkdownLinks(cleaned, baseURL: baseURL)
+        let prepared = prepareInlineMarkdown(normalizedLinks)
+        guard var attr = try? AttributedString(
+            markdown: prepared,
+            options: AttributedString.MarkdownParsingOptions(
+                interpretedSyntax: .inlineOnlyPreservingWhitespace
+            )
+        ) else {
+            return nil
+        }
+        // Normalize any relative/unencoded link that survived CommonMark parsing
+        let existingLinks = attr.runs.compactMap { run -> (Range<AttributedString.Index>, URL)? in
+            guard let url = run.link else { return nil }
+            return (run.range, url)
+        }
+        for (range, url) in existingLinks {
+            if let resolved = LinkResolver.resolve(url.absoluteString, baseURL: baseURL) {
+                attr[range].link = resolved
+            }
+        }
+        applyFallbackCJKInlineEmphasis(&attr)
+        applyBareURLDetection(&attr, baseURL: baseURL)
+        return attr
+    }
+
+    /// Normalizes `[label](rawTarget)` links (relative `/api/...`, bare `192.168.x.x:...`, spaces/CJK filenames)
+    /// before CommonMark parsing so intranet download links always become tappable `.link` runs.
+    private static func normalizeMarkdownLinks(_ input: String, baseURL: URL?) -> String {
+        guard input.contains("]("), let regex = mdLinkRegex else { return input }
+        let ns = input as NSString
+        let matches = regex.matches(in: input, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return input }
+        let mutable = NSMutableString(string: input)
+        for match in matches.reversed() {
+            guard match.numberOfRanges == 3 else { continue }
+            let urlRange = match.range(at: 2)
+            let rawTarget = ns.substring(with: urlRange)
+            if let resolved = LinkResolver.resolve(rawTarget, baseURL: baseURL) {
+                let replacement = resolved.absoluteString
+                if replacement != rawTarget {
+                    mutable.replaceCharacters(in: urlRange, with: replacement)
+                }
+            }
+        }
+        return mutable as String
+    }
+
+    /// Auto-linkifies bare `http://` / `https://` URLs (including LAN IPs & custom ports) outside code spans.
+    private static func applyBareURLDetection(_ attr: inout AttributedString, baseURL: URL?) {
+        let plain = String(attr.characters)
+        guard plain.contains("://"), let regex = bareURLRegex else { return }
+        let ns = plain as NSString
+        let matches = regex.matches(in: plain, range: NSRange(location: 0, length: ns.length))
+        for match in matches {
+            guard let strRange = Range(match.range, in: plain) else { continue }
+            let rawCandidate = String(plain[strRange])
+            guard let resolved = LinkResolver.resolve(rawCandidate, baseURL: baseURL) else { continue }
+            // Trim trailing punctuation from highlighted range to match resolved URL cleanly
+            var trimmedLen = rawCandidate.count
+            while trimmedLen > 0 {
+                let sub = String(rawCandidate.prefix(trimmedLen))
+                if LinkResolver.resolve(sub, baseURL: baseURL)?.absoluteString == resolved.absoluteString {
+                    let prev = trimmedLen - 1
+                    if prev > 0, let prevResolved = LinkResolver.resolve(String(rawCandidate.prefix(prev)), baseURL: baseURL),
+                       prevResolved.absoluteString == resolved.absoluteString {
+                        trimmedLen = prev
+                        continue
+                    }
+                    break
+                }
+                break
+            }
+            let startOff = plain.distance(from: plain.startIndex, to: strRange.lowerBound)
+            let endOff = startOff + trimmedLen
+            let attrStart = attr.index(attr.startIndex, offsetByCharacters: startOff)
+            let attrEnd = attr.index(attr.startIndex, offsetByCharacters: endOff)
+            let alreadyCodeOrLink = attr[attrStart..<attrEnd].runs.contains {
+                $0.inlinePresentationIntent?.contains(.code) == true || $0.link != nil
+            }
+            if !alreadyCodeOrLink {
+                attr[attrStart..<attrEnd].link = resolved
+            }
+        }
+    }
+
+    /// Wraps single-backtick inline code spans with Narrow No-Break Space (`U+202F`) for clean pill breathing room,
     /// while properly skipping backslash-escaped backticks (`\``) and multi-backtick spans (`` ``...`` ``).
     private static func prepareInlineMarkdown(_ input: String) -> String {
         guard input.contains("`") else { return input }
@@ -772,6 +1049,7 @@ struct MarkdownRendererView: View, Equatable {
 struct FullscreenTableSheet: View {
     let payload: FullscreenTablePayload
     let theme: AppTheme
+    var baseURL: URL? = nil
     @Environment(\.presentationMode) private var presentationMode
 
     var body: some View {
@@ -788,7 +1066,8 @@ struct FullscreenTableSheet: View {
                                 text,
                                 theme: theme,
                                 baseFontSize: headerSize,
-                                isBoldContext: true
+                                isBoldContext: true,
+                                baseURL: baseURL
                             )
                             .font(theme.font(14, weight: .semibold))
                             .foregroundColor(theme.textPrimary)
@@ -807,7 +1086,8 @@ struct FullscreenTableSheet: View {
                                     cell,
                                     theme: theme,
                                     baseFontSize: cellSize,
-                                    isBoldContext: false
+                                    isBoldContext: false,
+                                    baseURL: baseURL
                                 )
                                 .font(theme.font(14.5))
                                 .foregroundColor(theme.textPrimary)

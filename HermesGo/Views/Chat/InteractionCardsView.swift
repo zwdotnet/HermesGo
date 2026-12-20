@@ -676,12 +676,15 @@ struct ClarifyCardView: View {
 
 final class WrappingUITextView: UITextView {
     var onLayoutWidthChanged: ((CGFloat) -> Void)?
+    var minHeight: CGFloat = 36
+    var maxHeight: CGFloat = 132
     private var lastReportedWidth: CGFloat = 0
 
     override var intrinsicContentSize: CGSize {
         let width = bounds.width > 1 ? bounds.width : max(120, UIScreen.main.bounds.width - 64)
         let fit = sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
-        return CGSize(width: UIView.noIntrinsicMetric, height: fit.height)
+        let clamped = min(maxHeight, max(minHeight, ceil(fit.height)))
+        return CGSize(width: UIView.noIntrinsicMetric, height: clamped)
     }
 
     override func layoutSubviews() {
@@ -689,7 +692,7 @@ final class WrappingUITextView: UITextView {
         let w = bounds.width
         if w > 1 && abs(w - lastReportedWidth) > 0.5 {
             lastReportedWidth = w
-            textContainer.size = CGSize(width: w - textContainerInset.left - textContainerInset.right, height: .greatestFiniteMagnitude)
+            textContainer.size = CGSize(width: max(40, w - textContainerInset.left - textContainerInset.right), height: .greatestFiniteMagnitude)
             invalidateIntrinsicContentSize()
             onLayoutWidthChanged?(w)
         }
@@ -714,15 +717,21 @@ struct AutoGrowingTextView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WrappingUITextView {
         let tv = WrappingUITextView()
+        tv.minHeight = minHeight
+        tv.maxHeight = maxHeight
         tv.delegate = context.coordinator
         tv.backgroundColor = .clear
+        tv.clipsToBounds = true
         tv.font = font
         tv.textColor = textColor
         tv.tintColor = UIColor(red: 0.404, green: 0.620, blue: 0.996, alpha: 1.0)
-        tv.isScrollEnabled = false
+        // Always keep scrolling enabled & strictly clip to [minHeight, maxHeight] so long input never overflows bounds
+        tv.isScrollEnabled = true
+        tv.bounces = false
         tv.showsHorizontalScrollIndicator = false
-        tv.showsVerticalScrollIndicator = true
+        tv.showsVerticalScrollIndicator = false
         tv.alwaysBounceHorizontal = false
+        tv.alwaysBounceVertical = false
         tv.textContainerInset = UIEdgeInsets(top: 7, left: 0, bottom: 7, right: 0)
         tv.textContainer.lineFragmentPadding = 0
         tv.textContainer.lineBreakMode = .byWordWrapping
@@ -754,6 +763,9 @@ struct AutoGrowingTextView: UIViewRepresentable {
 
     func updateUIView(_ uiView: WrappingUITextView, context: Context) {
         context.coordinator.parent = self
+        uiView.minHeight = minHeight
+        uiView.maxHeight = maxHeight
+        uiView.clipsToBounds = true
         if uiView.text != text && uiView.markedTextRange == nil {
             uiView.text = text
         }
@@ -780,11 +792,18 @@ struct AutoGrowingTextView: UIViewRepresentable {
         }
         let fitting = view.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
         let clamped = min(maxHeight, max(minHeight, ceil(fitting.height)))
-        let shouldScroll = fitting.height > maxHeight + 1
-        if view.isScrollEnabled != shouldScroll {
-            view.isScrollEnabled = shouldScroll
+        let overflows = fitting.height > maxHeight + 1
+        if view.bounces != overflows {
+            view.bounces = overflows
+        }
+        if view.showsVerticalScrollIndicator != overflows {
+            view.showsVerticalScrollIndicator = overflows
+        }
+        if !overflows && abs(view.contentOffset.y) > 0.5 {
+            view.setContentOffset(.zero, animated: false)
         }
         if abs(calculatedHeight - clamped) > 0.5 {
+            view.invalidateIntrinsicContentSize()
             DispatchQueue.main.async {
                 self.calculatedHeight = clamped
             }
@@ -803,8 +822,10 @@ struct AutoGrowingTextView: UIViewRepresentable {
             parent.text = textView.text ?? ""
             placeholderLabel?.isHidden = !(textView.text ?? "").isEmpty
             parent.recalculateHeight(view: textView)
-            if textView.isScrollEnabled {
-                textView.scrollRangeToVisible(textView.selectedRange)
+            if textView.showsVerticalScrollIndicator {
+                DispatchQueue.main.async {
+                    textView.scrollRangeToVisible(textView.selectedRange)
+                }
             }
         }
 

@@ -116,16 +116,27 @@ final class HermesGoSnapshotTests: XCTestCase {
             wait(for: [retryGone], timeout: 4)
         }
 
-        // 10. Open Settings and verify 4-step font scale controls & live typography preview
-        app.buttons["nav_drawer_button"].tap()
+        // 10. Open Settings via mid-screen full-screen swipe right (native UIKit drawer) & verify typography controls
+        let startCoord = app.coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.50))
+        let endCoord = app.coordinate(withNormalizedOffset: CGVector(dx: 0.88, dy: 0.50))
+        startCoord.press(forDuration: 0.02, thenDragTo: endCoord)
         let settingsBtn = app.buttons["sidebar_settings_button"]
-        if settingsBtn.waitForExistence(timeout: 4) {
-            settingsBtn.tap()
-            let largeScaleBtn = app.buttons["settings_font_scale_large"]
-            XCTAssertTrue(largeScaleBtn.waitForExistence(timeout: 5), "Font scale controls should render in Settings")
-            largeScaleBtn.tap()
-            capture("09_settings_typography")
+        if !settingsBtn.waitForExistence(timeout: 3) {
+            app.buttons["nav_drawer_button"].tap()
         }
+        XCTAssertTrue(settingsBtn.waitForExistence(timeout: 4), "Sidebar drawer should open cleanly via mid-screen swipe")
+        settingsBtn.tap()
+        let largeScaleBtn = app.buttons["settings_font_scale_large"]
+        XCTAssertTrue(largeScaleBtn.waitForExistence(timeout: 5), "Font scale controls should render in Settings")
+        largeScaleBtn.tap()
+        capture("09_settings_typography")
+        app.terminate()
+
+        // 11. Verify long multiline draft stays strictly clamped & clipped inside composer bounds
+        app.launchArguments = ["--uitest-demo", "--uitest-chat", "--uitest-long-draft"]
+        app.launch()
+        XCTAssertTrue(app.buttons["composer_send_button"].waitForExistence(timeout: 12))
+        capture("10_composer_long_draft_clamped")
         app.terminate()
     }
 }

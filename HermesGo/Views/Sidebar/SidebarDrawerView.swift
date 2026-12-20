@@ -188,7 +188,7 @@ struct SidebarDrawerView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
         }
-        .background(theme.sidebarBackground)
+        .background(theme.sidebarBackground.ignoresSafeArea())
         .sheet(isPresented: $showRenameSheet) {
             renameSheetView
         }
