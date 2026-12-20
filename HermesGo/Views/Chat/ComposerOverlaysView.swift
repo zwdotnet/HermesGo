@@ -43,13 +43,14 @@ struct ProviderBadgeIcon: View {
 
 struct ModelSettingsPopover: View {
     @EnvironmentObject var store: AppStore
+    @EnvironmentObject var modelConfig: ModelConfigStore
     let theme: AppTheme
     let onOpenModelPicker: () -> Void
     @State private var previewEffort: ReasoningEffortLevel? = nil
 
     var body: some View {
-        let effort = previewEffort ?? store.reasoningEffort
-        let levels = store.supportedEffortsForCurrentModel
+        let effort = previewEffort ?? modelConfig.reasoningEffort
+        let levels = modelConfig.supportedEffortsForCurrentModel
         let cardBg = theme.floatSurface
 
         VStack(alignment: .leading, spacing: 10) {
@@ -63,8 +64,8 @@ struct ModelSettingsPopover: View {
                         .font(.system(size: 15.5, weight: .medium))
                         .foregroundColor(theme.textPrimary)
                     Spacer(minLength: 8)
-                    ProviderBadgeIcon(slug: store.currentProvider, theme: theme)
-                    Text(store.currentModelShortName)
+                    ProviderBadgeIcon(slug: modelConfig.currentProvider, theme: theme)
+                    Text(modelConfig.currentModelShortName)
                         .font(.system(size: 14.5))
                         .foregroundColor(theme.textSecondary)
                         .lineLimit(1)
@@ -74,14 +75,14 @@ struct ModelSettingsPopover: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.top, 12)
-                .padding(.bottom, store.currentModelSupportsReasoning && levels.count > 1 ? 4 : 12)
+                .padding(.bottom, modelConfig.currentModelSupportsReasoning && levels.count > 1 ? 4 : 12)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("model_settings_open_picker")
 
             // Reasoning effort slider block with animated gradient + starfield particles
-            if store.currentModelSupportsReasoning && levels.count > 1 {
+            if modelConfig.currentModelSupportsReasoning && levels.count > 1 {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
                         Text("推理等级")
@@ -284,12 +285,14 @@ private struct StarfieldParticleLayer: View {
 
 struct ModelPickerPopover: View {
     @EnvironmentObject var store: AppStore
+    @EnvironmentObject var modelConfig: ModelConfigStore
+    @EnvironmentObject var navigation: AppNavigationStore
     let theme: AppTheme
     let onBack: () -> Void
 
     private var filteredGroups: [(provider: ModelProviderGroup, models: [String])] {
-        let q = store.modelSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let base = q.isEmpty ? store.displayModelProviders : store.modelProviders
+        let q = modelConfig.modelSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let base = q.isEmpty ? modelConfig.displayModelProviders : modelConfig.modelProviders
         return base.compactMap { group in
             let matches: [String]
             if q.isEmpty {
@@ -318,7 +321,7 @@ struct ModelPickerPopover: View {
                 }
                 .buttonStyle(.plain)
 
-                TextField("搜索模型", text: $store.modelSearchText)
+                TextField("搜索模型", text: $modelConfig.modelSearchText)
                     .font(.system(size: 14.5))
                     .foregroundColor(theme.textPrimary)
                     .autocapitalization(.none)
@@ -327,19 +330,19 @@ struct ModelPickerPopover: View {
                 Button {
                     Haptic.selection()
                     withAnimation(.easeInOut(duration: 0.16)) {
-                        store.showAllModels.toggle()
+                        modelConfig.showAllModels.toggle()
                     }
-                    store.showToast(store.showAllModels ? "已显示全部模型" : "仅显示已启用模型", duration: 1.6)
+                    store.showToast(modelConfig.showAllModels ? "已显示全部模型" : "仅显示已启用模型", duration: 1.6)
                 } label: {
-                    Image(systemName: store.showAllModels ? "eye" : "eye.slash")
+                    Image(systemName: modelConfig.showAllModels ? "eye" : "eye.slash")
                         .font(.system(size: 14))
-                        .foregroundColor(store.showAllModels ? theme.accent : theme.textSecondary)
+                        .foregroundColor(modelConfig.showAllModels ? theme.accent : theme.textSecondary)
                         .frame(width: 24, height: 24)
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("model_picker_toggle_all")
 
-                if store.isLoadingModels {
+                if modelConfig.isLoadingModels {
                     ProgressView().scaleEffect(0.68).frame(width: 24, height: 24)
                 } else {
                     Button {
@@ -363,12 +366,12 @@ struct ModelPickerPopover: View {
                 LazyVStack(alignment: .leading, spacing: 14) {
                     if filteredGroups.isEmpty {
                         VStack(spacing: 8) {
-                            Text(store.isLoadingModels ? "正在加载模型列表..." : "未找到已启用模型")
+                            Text(modelConfig.isLoadingModels ? "正在加载模型列表..." : "未找到已启用模型")
                                 .font(.system(size: 13.5))
                                 .foregroundColor(theme.textTertiary)
-                            if !store.showAllModels && !store.modelProviders.isEmpty {
+                            if !modelConfig.showAllModels && !modelConfig.modelProviders.isEmpty {
                                 Button("显示全部模型") {
-                                    store.showAllModels = true
+                                    modelConfig.showAllModels = true
                                 }
                                 .font(.system(size: 13, weight: .medium))
                                 .foregroundColor(theme.accent)
@@ -385,19 +388,19 @@ struct ModelPickerPopover: View {
                                     .padding(.horizontal, 16)
 
                                 ForEach(item.models, id: \.self) { model in
-                                    let isSelected = store.isModelSelected(provider: item.provider.slug, model: model)
+                                    let isSelected = modelConfig.isModelSelected(provider: item.provider.slug, model: model)
                                     Button {
                                         Haptic.selection()
                                         Task {
                                             await store.selectModel(provider: item.provider.slug, model: model)
                                         }
                                         withAnimation(MotionCurves.panel) {
-                                            store.activeOverlay = .modelSettings
+                                            navigation.activeOverlay = .modelSettings
                                         }
                                     } label: {
                                         HStack(spacing: 11) {
                                             ProviderBadgeIcon(slug: item.provider.slug, theme: theme)
-                                            Text(AppStore.shortModelName(model))
+                                            Text(ModelConfigStore.shortModelName(model))
                                                 .font(.system(size: 14.5, weight: isSelected ? .semibold : .regular))
                                                 .foregroundColor(isSelected ? theme.accent : theme.textPrimary)
                                                 .lineLimit(1)

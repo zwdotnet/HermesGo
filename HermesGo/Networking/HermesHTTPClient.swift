@@ -304,30 +304,93 @@ final class HermesHTTPClient {
         return decoded.sessions
     }
 
-    func fetchSessionMessages(sessionId: String, limit: Int = 100) async throws -> [ChatMessage] {
+    func fetchSessionMessagesPage(
+        sessionId: String,
+        limit: Int = 60,
+        beforeCursor: String? = nil,
+        offset: Int = 0
+    ) async throws -> MessagePageResult {
         let encodedId = sessionId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionId
+        var queryItems: [URLQueryItem] = [
+            URLQueryItem(name: "limit", value: "\(limit)"),
+            URLQueryItem(name: "order", value: "latest"),
+            URLQueryItem(name: "inline_images", value: "true")
+        ]
+        if let cursor = beforeCursor, !cursor.isEmpty {
+            // Hermes `_parse_before_cursor` rejects combining `before_cursor` with non-zero `offset`
+            queryItems.append(URLQueryItem(name: "before_cursor", value: cursor))
+        } else if offset > 0 {
+            queryItems.append(URLQueryItem(name: "offset", value: "\(offset)"))
+        }
+
         let req = try makeRequest(
             path: "/api/sessions/\(encodedId)/messages",
-            queryItems: [
-                URLQueryItem(name: "limit", value: "\(limit)"),
-                URLQueryItem(name: "order", value: "latest"),
-                URLQueryItem(name: "inline_images", value: "true")
-            ],
+            queryItems: queryItems,
             timeout: 30
         )
         let (data, _) = try await perform(req)
         let capturedBase = baseURL
         let capturedProfile = profileName.isEmpty ? "default" : profileName
         let capturedSessionId = sessionId
-        // Decode JSON + inline base64 images off the main actor so switching sessions never stalls UI
+        let requestedLimit = limit
+        // Decode JSON + offload inline base64 images to DiskImageCache off the main actor
         return await Task.detached(priority: .userInitiated) {
             guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let rawMessages = root["messages"] as? [[String: Any]] else {
-                return []
+                return MessagePageResult(messages: [], hasMore: false, nextBeforeCursor: nil, rawRowCount: 0)
             }
             let ctx = LinkContext(baseURL: capturedBase, profileName: capturedProfile, sessionId: capturedSessionId)
-            return Self.parseTranscriptRows(rawMessages, linkContext: ctx)
+            let parsed = Self.parseTranscriptRows(rawMessages, linkContext: ctx)
+
+            let rawNextCursor = (root["next_cursor"] as? String)
+                ?? (root["next_before_cursor"] as? String)
+                ?? (root["before_cursor"] as? String)
+            let nextCursor = (rawNextCursor?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                ? rawNextCursor?.trimmingCharacters(in: .whitespacesAndNewlines)
+                : nil
+            let explicitHasMore = (root["has_more"] as? Bool) ?? (root["hasMore"] as? Bool)
+            let hasMore = explicitHasMore ?? (nextCursor != nil || (requestedLimit > 0 && rawMessages.count >= requestedLimit))
+
+            return MessagePageResult(
+                messages: parsed,
+                hasMore: hasMore,
+                nextBeforeCursor: nextCursor,
+                rawRowCount: rawMessages.count
+            )
         }.value
+    }
+
+    func fetchSessionMessages(sessionId: String, limit: Int = 60) async throws -> [ChatMessage] {
+        try await fetchSessionMessagesPage(sessionId: sessionId, limit: limit).messages
+    }
+
+    func forkSession(sessionId: String, title: String? = nil) async throws -> SessionForkResult {
+        let encodedId = sessionId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionId
+        var body: [String: Any] = [:]
+        if let title = title, !title.isEmpty {
+            body["title"] = title
+        }
+        let req = try makeRequest(
+            path: "/api/sessions/\(encodedId)/fork",
+            method: "POST",
+            jsonBody: body,
+            timeout: 20
+        )
+        let (data, _) = try await perform(req)
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw HermesHTTPError.decodingError("分支会话响应格式无效")
+        }
+        let sessionObj = root["session"] as? [String: Any]
+        let newId = (root["session_id"] as? String)
+            ?? (root["id"] as? String)
+            ?? (sessionObj?["id"] as? String)
+            ?? (sessionObj?["session_id"] as? String)
+        guard let newId = newId, !newId.isEmpty else {
+            throw HermesHTTPError.decodingError("未返回新分支会话 ID")
+        }
+        let newTitle = (root["title"] as? String) ?? (sessionObj?["title"] as? String)
+        let newCwd = (root["cwd"] as? String) ?? (sessionObj?["cwd"] as? String)
+        return SessionForkResult(sessionId: newId, title: newTitle, cwd: newCwd)
     }
 
     func renameSession(sessionId: String, title: String) async throws {
@@ -568,7 +631,14 @@ final class HermesHTTPClient {
                 let callId = (row["tool_call_id"] as? String) ?? ""
                 if let loc = toolIndexById[callId], loc.msgIdx < result.count, loc.toolIdx < result[loc.msgIdx].toolCalls.count {
                     result[loc.msgIdx].toolCalls[loc.toolIdx].status = .completed
-                    result[loc.msgIdx].toolCalls[loc.toolIdx].resultText = contentText
+                    if let explicitDiff = row["inline_diff"] as? String, !explicitDiff.isEmpty {
+                        result[loc.msgIdx].toolCalls[loc.toolIdx].inlineDiff = explicitDiff
+                        result[loc.msgIdx].toolCalls[loc.toolIdx].resultText = contentText
+                    } else if Self.looksLikeUnifiedDiff(contentText) {
+                        result[loc.msgIdx].toolCalls[loc.toolIdx].inlineDiff = contentText
+                    } else {
+                        result[loc.msgIdx].toolCalls[loc.toolIdx].resultText = contentText
+                    }
                 }
                 continue
             }
@@ -704,7 +774,8 @@ final class HermesHTTPClient {
                        let commaIdx = urlStr.firstIndex(of: ",") {
                         let b64 = String(urlStr[urlStr.index(after: commaIdx)...])
                         if let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) {
-                            images.append(ChatImageItem(id: "\(rowId)-img-\(pIdx)", imageData: data))
+                            let diskKey = DiskImageCache.shared.storeDataSync(data)
+                            images.append(ChatImageItem(id: "\(rowId)-img-\(pIdx)", diskCacheKey: diskKey))
                         }
                     } else if let resolved = LinkResolver.resolve(urlStr, context: linkContext) {
                         images.append(ChatImageItem(id: "\(rowId)-img-\(pIdx)", remoteURL: resolved.absoluteString))
@@ -744,6 +815,13 @@ final class HermesHTTPClient {
             .filter { !$0.isEmpty }
             .joined(separator: "\n")
         return (cleaned, images)
+    }
+
+    static func looksLikeUnifiedDiff(_ text: String) -> Bool {
+        guard text.count >= 24 else { return false }
+        let hasHunk = text.contains("\n@@ ") || text.hasPrefix("@@ ")
+        let hasHeader = (text.contains("--- ") && text.contains("+++ ")) || text.contains("diff --git ")
+        return hasHunk && hasHeader
     }
 
     static func compactArgsSummary(_ raw: String) -> String {

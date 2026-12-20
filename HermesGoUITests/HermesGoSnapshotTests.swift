@@ -15,13 +15,15 @@ final class HermesGoSnapshotTests: XCTestCase {
         add(attachment)
     }
 
-    func testCaptureV020Screens() throws {
+    func testCaptureV030Screens() throws {
         let app = XCUIApplication()
 
-        // 1. Dark Chat bottom: verify exact left/right margins + full-width table + staged image (no ↓ pill at bottom)
+        // 1. Dark Chat bottom: verify exact left/right margins + full-width table + staged image + voice & bookmark controls
         app.launchArguments = ["--uitest-demo", "--uitest-chat", "--uitest-staged-image"]
         app.launch()
         XCTAssertTrue(app.buttons["composer_model_button"].waitForExistence(timeout: 12))
+        XCTAssertTrue(app.buttons["composer_voice_button"].exists, "On-device voice button should render in composer")
+        XCTAssertTrue(app.buttons["message_bookmark_m-2"].exists, "Message bookmark button should render in assistant footer")
         XCTAssertFalse(app.buttons["scroll_to_bottom_button"].exists)
         capture("01_chat_dark_typography")
 
@@ -38,7 +40,6 @@ final class HermesGoSnapshotTests: XCTestCase {
             toggleBtn.tap()
             capture("03_chat_dark_process_expanded")
             let yAfter = toggleBtn.frame.minY
-            // Allow modest tolerance for UIKit/XCUITest clamping if already near top edge
             print("PROCESS_TOGGLE_Y before=\(yBefore) after=\(yAfter) delta=\(yAfter - yBefore)")
         }
 
@@ -62,18 +63,30 @@ final class HermesGoSnapshotTests: XCTestCase {
         capture("04_chat_dark_after_switch")
         app.terminate()
 
-        // 6. Light Chat + live running timer ("正在处理，已用时1分5秒…") + inline queued status (no toast)
+        // 6. Light Chat + live running timer + inline queued status + v0.3.0 queued edit/cancel buttons
         app.launchArguments = ["--uitest-demo", "--uitest-light", "--uitest-chat", "--uitest-streaming"]
         app.launch()
         XCTAssertTrue(app.buttons["nav_drawer_button"].waitForExistence(timeout: 12))
+        XCTAssertTrue(app.buttons["edit_queued_message_button"].waitForExistence(timeout: 4), "Queued edit button should render")
+        XCTAssertTrue(app.buttons["cancel_queued_message_button"].exists, "Queued cancel button should render")
         capture("05_chat_light_streaming_queued")
 
-        // 7. Light Sidebar: verify spinner, green dot, full-width folder header tap (tap blank center of ops row)
+        // 7. Light Sidebar: verify spinner, green dot, full-width folder header tap + Bookmarks sheet
         app.buttons["nav_drawer_button"].tap()
         capture("06_sidebar_status")
+
+        let bookmarksBtn = app.buttons["sidebar_bookmarks_button"]
+        if bookmarksBtn.waitForExistence(timeout: 4) {
+            bookmarksBtn.tap()
+            let closeBookmarks = app.buttons["bookmarks_close_button"]
+            XCTAssertTrue(closeBookmarks.waitForExistence(timeout: 4), "Bookmarks sheet should open")
+            capture("11_bookmarks_sheet")
+            closeBookmarks.tap()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.35))
+        }
+
         let folderBtn = app.buttons["folder_header_ops"]
         if folderBtn.waitForExistence(timeout: 4) {
-            // Tap the empty horizontal space between "ops" and "+ 对话" (x = 70% of button width)
             folderBtn.coordinate(withNormalizedOffset: CGVector(dx: 0.72, dy: 0.5)).tap()
             RunLoop.current.run(until: Date().addingTimeInterval(0.35))
             XCTAssertFalse(app.buttons["session_row_demo-1"].exists, "Folder should collapse when tapping empty row area")
@@ -88,7 +101,7 @@ final class HermesGoSnapshotTests: XCTestCase {
         }
         app.terminate()
 
-        // 9. v0.2.0: Failed-message retry/remove controls + multi-select Clarify card
+        // 9. Failed-message retry/remove controls + multi-select Clarify card
         app.launchArguments = ["--uitest-demo", "--uitest-chat", "--uitest-failed-send"]
         app.launch()
         let retryBtn = app.buttons["retry_failed_message_button"]

@@ -1,31 +1,28 @@
 import SwiftUI
 import UIKit
 
-/// Shared in-memory cache for authenticated remote chat images.
+/// Shared in-memory + disk-backed cache wrapper for authenticated remote chat images.
+/// Keeps list thumbnails downsampled to bound RAM while retaining original bytes on disk for zoom preview.
 final class RemoteImageMemoryCache {
     static let shared = RemoteImageMemoryCache()
 
-    private let cache: NSCache<NSString, UIImage> = {
-        let c = NSCache<NSString, UIImage>()
-        c.countLimit = 80
-        return c
-    }()
-
-    func image(forKey key: String) -> UIImage? {
-        cache.object(forKey: key as NSString)
+    func image(forKey key: String, maxPixelSize: CGFloat? = nil) -> UIImage? {
+        let diskKey = DiskImageCache.cacheKey(for: key)
+        return DiskImageCache.shared.cachedImage(forKey: diskKey, maxPixelSize: maxPixelSize)
     }
 
-    func store(_ image: UIImage, forKey key: String) {
-        cache.setObject(image, forKey: key as NSString)
+    func store(_ image: UIImage, forKey key: String, maxPixelSize: CGFloat? = nil) {
+        let diskKey = DiskImageCache.cacheKey(for: key)
+        DiskImageCache.shared.storeInMemory(image, forKey: diskKey, maxPixelSize: maxPixelSize)
     }
 
     func clear() {
-        cache.removeAllObjects()
+        DiskImageCache.shared.clearMemory()
     }
 }
 
-/// Authenticated remote thumbnail loader that uses the app's configured URLSession (cookies / Bearer headers)
-/// instead of `AsyncImage`'s unauthenticated `URLSession.shared`, with one-tap fullscreen preview & failure retry.
+/// Authenticated remote thumbnail loader backed by `DiskImageCache` + downsampling.
+/// Uses the app's configured authenticated loader (cookies / Bearer headers) instead of `AsyncImage`.
 struct AuthenticatedRemoteImageView: View {
     let urlString: String
     let theme: AppTheme
@@ -38,12 +35,20 @@ struct AuthenticatedRemoteImageView: View {
     @State private var failed: Bool = false
     @State private var reloadToken: Int = 0
 
+    private var thumbnailMaxPixels: CGFloat {
+        isInlineCard ? 960 : 320
+    }
+
     var body: some View {
         Group {
             if let uiImg = image {
                 Button {
                     Haptic.light()
-                    onPreview(uiImg)
+                    let diskKey = DiskImageCache.cacheKey(for: urlString)
+                    Task {
+                        let full = await DiskImageCache.shared.loadImage(forKey: diskKey, maxPixelSize: nil)
+                        onPreview(full ?? uiImg)
+                    }
                 } label: {
                     if isInlineCard {
                         Image(uiImage: uiImg)
@@ -117,23 +122,36 @@ struct AuthenticatedRemoteImageView: View {
 
     @MainActor
     private func loadIfNeeded() async {
-        if let cached = RemoteImageMemoryCache.shared.image(forKey: urlString) {
-            image = cached
+        let diskKey = DiskImageCache.cacheKey(for: urlString)
+        let targetPx = thumbnailMaxPixels
+
+        if let memHit = DiskImageCache.shared.cachedImage(forKey: diskKey, maxPixelSize: targetPx) {
+            image = memHit
             failed = false
             isLoading = false
             return
         }
+
+        if let diskHit = await DiskImageCache.shared.loadImage(forKey: diskKey, maxPixelSize: targetPx) {
+            guard !Task.isCancelled else { return }
+            image = diskHit
+            failed = false
+            isLoading = false
+            return
+        }
+
         isLoading = true
         failed = false
         do {
             let data = try await loadData(urlString)
             guard !Task.isCancelled else { return }
+            DiskImageCache.shared.storeData(data, forKey: diskKey)
             let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
-                UIImage(data: data)
+                DiskImageCache.downsample(data: data, maxPixelSize: targetPx)
             }.value
             guard !Task.isCancelled else { return }
             if let decoded = decoded {
-                RemoteImageMemoryCache.shared.store(decoded, forKey: urlString)
+                DiskImageCache.shared.storeInMemory(decoded, forKey: diskKey, maxPixelSize: targetPx)
                 image = decoded
                 failed = false
             } else {

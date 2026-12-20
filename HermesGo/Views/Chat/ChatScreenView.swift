@@ -6,83 +6,63 @@ struct SharePayload: Identifiable {
     let text: String
 }
 
+/// Thin redraw-isolated chat screen shell.
+/// Typing in `ComposerBarView` NEVER redraws `ChatMessageListSection` (`NativeChatListView`),
+/// and 33ms streaming deltas NEVER redraw `ComposerBarView`.
 struct ChatScreenView: View {
     @EnvironmentObject var store: AppStore
+    @EnvironmentObject var navigation: AppNavigationStore
+    @EnvironmentObject var preferences: AppPreferencesStore
     @Environment(\.colorScheme) private var colorScheme
 
     @StateObject private var scrollHandle = ChatScrollHandle()
     @StateObject private var recentPhotoMonitor = RecentPhotoStripMonitor(
         isDemoMode: ProcessInfo.processInfo.arguments.contains("--uitest-demo")
     )
+
     @State private var inputHeight: CGFloat = 36
-    @State private var visibleLimit: Int = 50
-    @State private var expandedProcessIds: Set<String> = []
-    @State private var isPinnedToBottom: Bool = true
-    @State private var listContentWidth: CGFloat = max(240, UIScreen.main.bounds.width - 36)
     @State private var showCameraPicker: Bool = false
     @State private var showPhotoLibraryPicker: Bool = false
     @State private var compressUpload: Bool = true
     @State private var sharePayload: SharePayload?
     @State private var freeSelectPayload: FreeTextSelectionPayload?
     @State private var previewImage: PreviewImagePayload?
-    @State private var copiedMessageId: String?
     @State private var sessionPendingDelete: SessionSummary?
+    @State private var editingQueuedMessage: ChatMessage?
+    @State private var queuedEditDraft: String = ""
 
     private var theme: AppTheme {
-        AppTheme(isDark: colorScheme == .dark, typography: store.typography)
-    }
-
-    private var isEmptyHome: Bool {
-        store.selectedSessionId == nil && store.messages.isEmpty
-    }
-
-    private var isModelOverlayOpen: Bool {
-        store.activeOverlay == .modelSettings || store.activeOverlay == .modelPicker
+        AppTheme(isDark: colorScheme == .dark, typography: preferences.typography)
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            topNavigationBar
+            ChatTopBarView(
+                theme: theme,
+                onExportTranscript: exportCurrentTranscript,
+                onRequestDeleteSession: { sessionPendingDelete = $0 }
+            )
 
-            ZStack(alignment: .bottom) {
-                if isEmptyHome {
-                    emptyHomeView
-                } else {
-                    messageListView
+            ChatMainContentContainer(
+                theme: theme,
+                scrollHandle: scrollHandle,
+                onFreeSelect: { freeSelectPayload = $0 },
+                onShare: { sharePayload = $0 },
+                onPreviewImage: { previewImage = $0 },
+                onEditQueuedMessage: { msg in
+                    editingQueuedMessage = msg
+                    queuedEditDraft = msg.text
                 }
+            )
 
-                // Floating scroll-to-bottom pill (generous 44x44 hit target outside UIScrollView)
-                if !isEmptyHome && !isPinnedToBottom {
-                    HStack {
-                        Spacer()
-                        Button {
-                            Haptic.light()
-                            scrollHandle.scrollToBottom(animated: true)
-                        } label: {
-                            Image(systemName: "arrow.down")
-                                .font(.system(size: 13.5, weight: .bold))
-                                .foregroundColor(theme.textPrimary)
-                                .frame(width: 36, height: 36)
-                                .background(
-                                    Circle()
-                                        .fill(theme.surfaceElevated)
-                                        .overlay(Circle().stroke(theme.border, lineWidth: 0.9))
-                                )
-                                .shadow(color: .black.opacity(0.28), radius: 8, y: 3)
-                                .frame(width: 44, height: 44)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(PressScaleButtonStyle(pressedScale: 0.90))
-                        .accessibilityIdentifier("scroll_to_bottom_button")
-                        .padding(.trailing, 12)
-                        .padding(.bottom, 8)
-                    }
-                    .transition(.opacity.combined(with: .scale(scale: 0.85)))
-                }
-            }
-            .animation(MotionCurves.control, value: isPinnedToBottom)
-
-            composerSection
+            ComposerSectionContainer(
+                theme: theme,
+                speechInput: store.composer.speechInput,
+                recentPhotoMonitor: recentPhotoMonitor,
+                inputHeight: $inputHeight,
+                compressUpload: compressUpload,
+                onPreviewImage: { previewImage = $0 }
+            )
         }
         .background(theme.background.ignoresSafeArea())
         .onAppear {
@@ -90,18 +70,41 @@ struct ChatScreenView: View {
         }
         .overlay(
             Group {
-                if store.activeOverlay != .none {
+                if navigation.activeOverlay != .none {
                     Color.black.opacity(0.28)
                         .ignoresSafeArea()
                         .onTapGesture {
                             withAnimation(MotionCurves.swift) {
-                                store.activeOverlay = .none
+                                navigation.activeOverlay = .none
                             }
                         }
                 }
             }
         )
-        .overlay(overlayPopovers, alignment: .bottom)
+        .overlay(
+            Group {
+                if navigation.activeOverlay != .none {
+                    ChatOverlayHostView(
+                        theme: theme,
+                        inputHeight: inputHeight,
+                        compressUpload: $compressUpload,
+                        onCamera: {
+                            navigation.activeOverlay = .none
+                            showCameraPicker = true
+                        },
+                        onPhotoLibrary: {
+                            navigation.activeOverlay = .none
+                            showPhotoLibraryPicker = true
+                        },
+                        onExportChat: {
+                            navigation.activeOverlay = .none
+                            exportCurrentTranscript()
+                        }
+                    )
+                }
+            },
+            alignment: .bottom
+        )
         .sheet(isPresented: $showCameraPicker) {
             LegacyImagePicker(sourceType: .camera) { image in
                 Task { await store.uploadImage(image, compress: compressUpload) }
@@ -117,7 +120,19 @@ struct ChatScreenView: View {
         }
         .sheet(item: $freeSelectPayload) { payload in
             SelectableTextSheet(payload: payload, theme: theme)
-                .preferredColorScheme(store.colorSchemePreference.colorScheme)
+                .preferredColorScheme(preferences.colorSchemePreference.colorScheme)
+        }
+        .sheet(item: $editingQueuedMessage) { queuedMsg in
+            QueuedMessageEditSheet(
+                draft: $queuedEditDraft,
+                theme: theme,
+                onCancel: { editingQueuedMessage = nil },
+                onSave: { updated in
+                    editingQueuedMessage = nil
+                    Task { await store.editQueuedMessage(queuedMsg, newText: updated) }
+                }
+            )
+            .preferredColorScheme(preferences.colorSchemePreference.colorScheme)
         }
         .fullScreenCover(item: $previewImage) { payload in
             FullscreenImageViewer(image: payload.image)
@@ -139,16 +154,44 @@ struct ChatScreenView: View {
         }
     }
 
-    // MARK: - Top Navigation Bar
+    private func exportCurrentTranscript() {
+        var lines: [String] = ["# \(store.sessionList.selectedSession?.displayTitle ?? "HermesGo 对话")", ""]
+        for m in store.timeline.messages {
+            lines.append(m.role == .user ? "## 用户" : "## Hermes")
+            lines.append(m.text)
+            lines.append("")
+        }
+        sharePayload = SharePayload(text: lines.joined(separator: "\n"))
+    }
+}
 
-    private var topNavigationBar: some View {
+// MARK: - Top Navigation Bar (Observes SessionList only; Spinner Isolated)
+
+private struct ChatTopBarView: View {
+    @EnvironmentObject var store: AppStore
+    @EnvironmentObject var sessionList: SessionListStore
+    @EnvironmentObject var navigation: AppNavigationStore
+    let theme: AppTheme
+    let onExportTranscript: () -> Void
+    let onRequestDeleteSession: (SessionSummary) -> Void
+
+    private var isEmptyHome: Bool {
+        sessionList.selectedSessionId == nil && store.timeline.messages.isEmpty
+    }
+
+    private var isCurrentSessionRunning: Bool {
+        guard let sid = sessionList.selectedSessionId else { return false }
+        return sessionList.runningSessionIds.contains(sid)
+    }
+
+    var body: some View {
         HStack(spacing: 12) {
             Button {
                 Haptic.light()
-                hideKeyboard()
-                store.activeOverlay = .none
+                hideKeyboardGlobal()
+                navigation.activeOverlay = .none
                 withAnimation(MotionCurves.drawer) {
-                    store.isDrawerOpen.toggle()
+                    navigation.isDrawerOpen.toggle()
                 }
             } label: {
                 Image(systemName: "line.3.horizontal")
@@ -165,12 +208,12 @@ struct ChatScreenView: View {
             } else {
                 Spacer(minLength: 4)
                 HStack(spacing: 6) {
-                    if store.isStreaming {
+                    if isCurrentSessionRunning {
                         ProgressView()
                             .scaleEffect(0.58)
                             .frame(width: 13, height: 13)
                     }
-                    Text(store.selectedSession?.displayTitle ?? "新对话")
+                    Text(sessionList.selectedSession?.displayTitle ?? "新对话")
                         .font(theme.font(15.5, weight: .medium, scalable: false))
                         .foregroundColor(theme.textPrimary)
                         .lineLimit(1)
@@ -179,9 +222,16 @@ struct ChatScreenView: View {
 
                 Menu {
                     Button {
-                        store.startNewSession(cwd: store.selectedWorkspaceCwd)
+                        store.startNewSession(cwd: store.composer.selectedWorkspaceCwd)
                     } label: {
                         Label("新建对话", systemImage: "square.and.pencil")
+                    }
+                    if let session = sessionList.selectedSession {
+                        Button {
+                            Task { await store.forkSession(session) }
+                        } label: {
+                            Label("创建分支会话", systemImage: "arrow.triangle.branch")
+                        }
                     }
                     Button {
                         Task { await store.executeSlashCommand("/compact") }
@@ -189,14 +239,14 @@ struct ChatScreenView: View {
                         Label("压缩上下文", systemImage: "arrow.triangle.2.circlepath.circle")
                     }
                     Button {
-                        exportCurrentTranscript()
+                        onExportTranscript()
                     } label: {
                         Label("导出 Markdown", systemImage: "square.and.arrow.up")
                     }
-                    if let session = store.selectedSession {
+                    if let session = sessionList.selectedSession {
                         Divider()
                         Button(role: .destructive) {
-                            sessionPendingDelete = session
+                            onRequestDeleteSession(session)
                         } label: {
                             Label("删除当前会话", systemImage: "trash")
                         }
@@ -214,10 +264,86 @@ struct ChatScreenView: View {
         .padding(.vertical, 6)
         .background(theme.background)
     }
+}
 
-    // MARK: - Empty Home View
+// MARK: - Main Content Container (Switches Between Empty Home & Message Timeline)
 
-    private var emptyHomeView: some View {
+private struct ChatMainContentContainer: View {
+    @EnvironmentObject var sessionList: SessionListStore
+    @EnvironmentObject var timeline: ChatTimelineStore
+    let theme: AppTheme
+    let scrollHandle: ChatScrollHandle
+    let onFreeSelect: (FreeTextSelectionPayload) -> Void
+    let onShare: (SharePayload) -> Void
+    let onPreviewImage: (PreviewImagePayload) -> Void
+    let onEditQueuedMessage: (ChatMessage) -> Void
+
+    @State private var isPinnedToBottom: Bool = true
+
+    private var isEmptyHome: Bool {
+        sessionList.selectedSessionId == nil && timeline.messages.isEmpty
+    }
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            if isEmptyHome {
+                ChatEmptyHomeView(theme: theme)
+            } else {
+                ChatMessageListSection(
+                    theme: theme,
+                    scrollHandle: scrollHandle,
+                    isPinnedToBottom: $isPinnedToBottom,
+                    onFreeSelect: onFreeSelect,
+                    onShare: onShare,
+                    onPreviewImage: onPreviewImage,
+                    onEditQueuedMessage: onEditQueuedMessage
+                )
+            }
+
+            // Floating scroll-to-bottom pill (generous 44x44 hit target outside UIScrollView)
+            if !isEmptyHome && !isPinnedToBottom {
+                HStack {
+                    Spacer()
+                    Button {
+                        Haptic.light()
+                        scrollHandle.scrollToBottom(animated: true)
+                    } label: {
+                        Image(systemName: "arrow.down")
+                            .font(.system(size: 13.5, weight: .bold))
+                            .foregroundColor(theme.textPrimary)
+                            .frame(width: 36, height: 36)
+                            .background(
+                                Circle()
+                                    .fill(theme.surfaceElevated)
+                                    .overlay(Circle().stroke(theme.border, lineWidth: 0.9))
+                            )
+                            .shadow(color: .black.opacity(0.28), radius: 8, y: 3)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(PressScaleButtonStyle(pressedScale: 0.90))
+                    .accessibilityIdentifier("scroll_to_bottom_button")
+                    .padding(.trailing, 12)
+                    .padding(.bottom, 8)
+                }
+                .transition(.opacity.combined(with: .scale(scale: 0.85)))
+            }
+        }
+        .animation(MotionCurves.control, value: isPinnedToBottom)
+    }
+}
+
+// MARK: - Empty Home View
+
+private struct ChatEmptyHomeView: View {
+    @EnvironmentObject var store: AppStore
+    @EnvironmentObject var connection: ConnectionStore
+    @EnvironmentObject var sessionList: SessionListStore
+    @EnvironmentObject var composer: ComposerStore
+    @EnvironmentObject var navigation: AppNavigationStore
+    let theme: AppTheme
+
+    var body: some View {
         VStack {
             Spacer()
             VStack(spacing: 14) {
@@ -238,23 +364,23 @@ struct ChatScreenView: View {
                     }
                 }
 
-                if !store.connectionState.isConnected {
+                if !connection.connectionState.isConnected {
                     Button {
-                        if let server = store.activeServer {
+                        if let server = connection.activeServer {
                             Task { await store.connect(to: server, userInitiated: true) }
                         } else {
-                            store.isServerSetupPresented = true
+                            navigation.isServerSetupPresented = true
                         }
                     } label: {
                         HStack(spacing: 6) {
-                            if store.connectionState.isConnectingOrReconnecting {
+                            if connection.connectionState.isConnectingOrReconnecting {
                                 ProgressView().scaleEffect(0.65)
                             } else {
                                 Circle()
                                     .fill(theme.warningAmber)
                                     .frame(width: 7, height: 7)
                             }
-                            Text(store.activeServer == nil ? "点击配置 NAS 连接" : "\(store.connectionState.statusText) · 点击重连")
+                            Text(connection.activeServer == nil ? "点击配置 NAS 连接" : "\(connection.connectionState.statusText) · 点击重连")
                                 .font(.system(size: 13))
                                 .foregroundColor(theme.textSecondary)
                                 .lineLimit(1)
@@ -268,16 +394,15 @@ struct ChatScreenView: View {
             }
             Spacer()
 
-            // Quick host + interactive workspace picker right above composer
             HStack(spacing: 16) {
                 Button {
                     Haptic.light()
-                    store.isSettingsPresented = true
+                    navigation.isSettingsPresented = true
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "server.rack")
                             .font(.system(size: 12))
-                        Text(store.activeServer?.name ?? "未连接")
+                        Text(connection.activeServer?.name ?? "未连接")
                             .font(.system(size: 13))
                         Image(systemName: "chevron.down")
                             .font(.system(size: 9.5))
@@ -287,14 +412,14 @@ struct ChatScreenView: View {
                 .buttonStyle(.plain)
 
                 Menu {
-                    if store.workspaces.isEmpty {
+                    if sessionList.workspaces.isEmpty {
                         Text("暂无可选项目目录")
                     } else {
-                        ForEach(store.workspaces) { ws in
+                        ForEach(sessionList.workspaces) { ws in
                             Button {
-                                store.selectedWorkspaceCwd = ws.path
+                                composer.selectedWorkspaceCwd = ws.path
                             } label: {
-                                if ws.path == store.selectedWorkspaceCwd {
+                                if ws.path == composer.selectedWorkspaceCwd {
                                     Label(ws.name, systemImage: "checkmark")
                                 } else {
                                     Label(ws.name, systemImage: "folder")
@@ -312,7 +437,7 @@ struct ChatScreenView: View {
                     HStack(spacing: 5) {
                         Image(systemName: "folder")
                             .font(.system(size: 12))
-                        Text(store.currentWorkspaceDisplayName)
+                        Text(sessionList.currentWorkspaceDisplayName(for: composer.selectedWorkspaceCwd))
                             .font(.system(size: 13))
                             .lineLimit(1)
                         Image(systemName: "chevron.down")
@@ -330,24 +455,38 @@ struct ChatScreenView: View {
             .padding(.bottom, 10)
         }
         .contentShape(Rectangle())
-        .onTapGesture { hideKeyboard() }
+        .onTapGesture { hideKeyboardGlobal() }
     }
+}
 
-    // MARK: - Message List (Native UIKit UIScrollView Container)
+// MARK: - Message List Section (ZERO ComposerStore Observation!)
 
-    private var messageListView: some View {
-        let totalCount = store.messages.count
-        let hiddenCount = max(0, totalCount - visibleLimit)
-        let displayedMessages = hiddenCount > 0 ? Array(store.messages.suffix(visibleLimit)) : store.messages
-        let sessionKey = store.selectedSessionId ?? "new_session"
-        let lastHasProcess = store.messages.last(where: { $0.role == .assistant })?.isStreaming == true
-            && store.messages.last(where: { $0.role == .assistant })?.hasProcess == true
+private struct ChatMessageListSection: View {
+    @EnvironmentObject var store: AppStore
+    @EnvironmentObject var timeline: ChatTimelineStore
+    @EnvironmentObject var sessionList: SessionListStore
+    let theme: AppTheme
+    let scrollHandle: ChatScrollHandle
+    @Binding var isPinnedToBottom: Bool
+    let onFreeSelect: (FreeTextSelectionPayload) -> Void
+    let onShare: (SharePayload) -> Void
+    let onPreviewImage: (PreviewImagePayload) -> Void
+    let onEditQueuedMessage: (ChatMessage) -> Void
+
+    @State private var expandedProcessIds: Set<String> = []
+    @State private var listContentWidth: CGFloat = max(240, UIScreen.main.bounds.width - 36)
+    @State private var copiedMessageId: String?
+
+    var body: some View {
+        let sessionKey = sessionList.selectedSessionId ?? "new_session"
+        let lastHasProcess = timeline.messages.last(where: { $0.role == .assistant })?.isStreaming == true
+            && timeline.messages.last(where: { $0.role == .assistant })?.hasProcess == true
 
         return NativeChatListView(
             sessionKey: sessionKey,
-            scrollRequestId: store.scrollToBottomToken,
-            scrollRequestAnimated: store.scrollToBottomAnimated,
-            scrollRequestOnlyIfPinned: store.scrollToBottomOnlyIfPinned,
+            scrollRequestId: timeline.scrollToBottomToken,
+            scrollRequestAnimated: timeline.scrollToBottomAnimated,
+            scrollRequestOnlyIfPinned: timeline.scrollToBottomOnlyIfPinned,
             backgroundColor: UIColor(theme.background),
             horizontalInset: 18,
             handle: scrollHandle,
@@ -355,17 +494,20 @@ struct ChatScreenView: View {
                 isPinnedToBottom = pinned
             },
             onReadingScrollChanged: { active in
-                store.setReadingScrollActive(active)
+                timeline.setReadingScrollActive(active)
             },
             onContentWidthChanged: { width in
                 listContentWidth = width
             },
             onBackgroundTap: {
-                hideKeyboard()
+                hideKeyboardGlobal()
+            },
+            onNearTop: {
+                triggerLoadOlderIfNeeded()
             }
         ) {
             VStack(alignment: .leading, spacing: 22) {
-                if store.isLoadingMessages && store.messages.isEmpty {
+                if timeline.isLoadingMessages && timeline.messages.isEmpty {
                     VStack(spacing: 10) {
                         ProgressView()
                         Text("加载会话中...")
@@ -374,7 +516,7 @@ struct ChatScreenView: View {
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.top, 96)
-                } else if !store.isLoadingMessages && store.messages.isEmpty {
+                } else if !timeline.isLoadingMessages && timeline.messages.isEmpty {
                     VStack(spacing: 8) {
                         Image(systemName: "bubble.left.and.bubble.right")
                             .font(.system(size: 24))
@@ -385,57 +527,38 @@ struct ChatScreenView: View {
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.top, 110)
+                } else {
+                    historyPaginationHeader
                 }
 
-                if hiddenCount > 0 {
-                    HStack {
-                        Spacer()
-                        Button {
-                            Haptic.light()
-                            scrollHandle.preserveAnchorOnNextResize()
-                            visibleLimit += 40
-                        } label: {
-                            Text("显示更早的 \(hiddenCount) 条消息")
-                                .font(.system(size: 12.5, weight: .medium))
-                                .foregroundColor(theme.accent)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 6)
-                                .background(Capsule().fill(theme.accentSoft))
-                        }
-                        .buttonStyle(.plain)
-                        Spacer()
-                    }
-                    .padding(.bottom, 4)
-                }
-
-                ForEach(displayedMessages) { message in
+                ForEach(timeline.messages) { message in
                     messageRow(message)
                 }
 
-                ForEach(store.pendingApprovals) { req in
+                ForEach(timeline.pendingApprovals) { req in
                     ApprovalCardView(request: req, theme: theme) { choice in
                         Haptic.light()
                         Task { await store.respondApproval(req, choice: choice) }
                     }
                 }
 
-                ForEach(store.pendingClarifies) { req in
+                ForEach(timeline.pendingClarifies) { req in
                     ClarifyCardView(request: req, theme: theme) { answers in
                         Haptic.light()
                         Task { await store.respondClarify(req, answers: answers) }
                     }
                 }
 
-                if store.isStreaming && !lastHasProcess {
+                if timeline.isStreaming && !lastHasProcess {
                     HStack(spacing: 8) {
                         ProgressView().scaleEffect(0.7)
-                        if store.statusLine == "正在中断..." {
+                        if timeline.statusLine == "正在中断..." {
                             Text("正在中断…")
                                 .font(.system(size: 13.5))
                                 .foregroundColor(theme.textSecondary)
                         } else {
                             RunningStatusLabelView(
-                                startedAt: store.activeTurnStartedAt ?? Date(),
+                                startedAt: timeline.activeTurnStartedAt ?? Date(),
                                 fontSize: 13.5,
                                 color: theme.textSecondary
                             )
@@ -447,9 +570,8 @@ struct ChatScreenView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(theme.background)
-        .onChange(of: store.selectedSessionId) { newId in
+        .onChange(of: sessionList.selectedSessionId) { newId in
             if newId != nil {
-                visibleLimit = 50
                 expandedProcessIds.removeAll()
                 isPinnedToBottom = true
             }
@@ -457,7 +579,87 @@ struct ChatScreenView: View {
     }
 
     @ViewBuilder
+    private var historyPaginationHeader: some View {
+        if timeline.isLoadingOlderMessages {
+            HStack(spacing: 8) {
+                Spacer()
+                ProgressView().scaleEffect(0.72)
+                Text("正在加载更早消息...")
+                    .font(.system(size: 12))
+                    .foregroundColor(theme.textTertiary)
+                Spacer()
+            }
+            .padding(.bottom, 4)
+        } else if let err = timeline.olderHistoryError {
+            HStack {
+                Spacer()
+                Button {
+                    Haptic.light()
+                    triggerLoadOlderIfNeeded()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("加载失败（\(err)）· 点击重试")
+                            .font(.system(size: 12))
+                            .lineLimit(1)
+                    }
+                    .foregroundColor(theme.dangerRed)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(theme.dangerRed.opacity(0.12)))
+                }
+                .buttonStyle(.plain)
+                Spacer()
+            }
+            .padding(.bottom, 4)
+        } else if timeline.hasMoreHistory {
+            HStack {
+                Spacer()
+                Button {
+                    Haptic.light()
+                    triggerLoadOlderIfNeeded()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.up.circle")
+                            .font(.system(size: 11.5))
+                        Text("加载更早消息")
+                            .font(.system(size: 12.5, weight: .medium))
+                    }
+                    .foregroundColor(theme.accent)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(theme.accentSoft))
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("load_older_messages_button")
+                Spacer()
+            }
+            .padding(.bottom, 4)
+        } else if timeline.hasSyncedCurrentSession && timeline.messages.count >= 10 {
+            HStack {
+                Spacer()
+                Text("已显示全部历史消息")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(theme.textTertiary.opacity(0.75))
+                Spacer()
+            }
+            .padding(.bottom, 2)
+        }
+    }
+
+    private func triggerLoadOlderIfNeeded() {
+        guard timeline.hasMoreHistory, !timeline.isLoadingOlderMessages else { return }
+        Task {
+            await store.loadOlderMessages {
+                scrollHandle.preserveAnchorOnNextResize()
+            }
+        }
+    }
+
+    @ViewBuilder
     private func messageRow(_ message: ChatMessage) -> some View {
+        let isBookmarked = timeline.isBookmarked(messageId: message.id)
         if message.role == .user {
             HStack {
                 Spacer(minLength: 44)
@@ -487,7 +689,7 @@ struct ChatScreenView: View {
                         )
                         .contextMenu {
                             Button {
-                                freeSelectPayload = FreeTextSelectionPayload(text: message.text, title: "自由选择文字")
+                                onFreeSelect(FreeTextSelectionPayload(text: message.text, title: "自由选择文字"))
                             } label: {
                                 Label("自由选择文字", systemImage: "text.cursor")
                             }
@@ -496,6 +698,11 @@ struct ChatScreenView: View {
                                 store.showToast("已复制消息")
                             } label: {
                                 Label("复制消息", systemImage: "doc.on.doc")
+                            }
+                            Button {
+                                store.toggleBookmark(for: message)
+                            } label: {
+                                Label(isBookmarked ? "取消收藏" : "收藏消息", systemImage: isBookmarked ? "bookmark.slash" : "bookmark")
                             }
                         }
                     }
@@ -512,7 +719,7 @@ struct ChatScreenView: View {
                         reasoning: message.reasoning,
                         toolCalls: message.toolCalls,
                         isStreaming: message.isStreaming,
-                        startedAt: message.startedAt ?? store.activeTurnStartedAt,
+                        startedAt: message.startedAt ?? timeline.activeTurnStartedAt,
                         durationSeconds: message.durationSeconds,
                         isExpanded: expandedProcessIds.contains(message.id),
                         theme: theme,
@@ -546,16 +753,16 @@ struct ChatScreenView: View {
                         isStreaming: message.isStreaming,
                         linkContext: store.currentLinkContext,
                         onLoadImageData: { urlStr in
-                            try await store.http.fetchImageData(from: urlStr, sessionId: store.selectedSessionId)
+                            try await store.fetchAuthenticatedImageData(from: urlStr)
                         },
                         onPreviewImage: { img in
-                            previewImage = PreviewImagePayload(image: img)
+                            onPreviewImage(PreviewImagePayload(image: img))
                         }
                     )
                     .equatable()
                     .contextMenu {
                         Button {
-                            freeSelectPayload = FreeTextSelectionPayload(text: message.text, title: "自由选择文字")
+                            onFreeSelect(FreeTextSelectionPayload(text: message.text, title: "自由选择文字"))
                         } label: {
                             Label("自由选择文字", systemImage: "text.cursor")
                         }
@@ -566,7 +773,12 @@ struct ChatScreenView: View {
                             Label("复制全文", systemImage: "doc.on.doc")
                         }
                         Button {
-                            sharePayload = SharePayload(text: message.text)
+                            store.toggleBookmark(for: message)
+                        } label: {
+                            Label(isBookmarked ? "取消收藏" : "收藏回复", systemImage: isBookmarked ? "bookmark.slash" : "bookmark")
+                        }
+                        Button {
+                            onShare(SharePayload(text: message.text))
                         } label: {
                             Label("分享", systemImage: "square.and.arrow.up")
                         }
@@ -588,9 +800,9 @@ struct ChatScreenView: View {
                     )
                 }
 
-                // Assistant footer bar: Copy, Share, real token usage (if present), timestamp
+                // Assistant footer bar: Copy, Free Select, Bookmark, Share, token usage, timestamp
                 if !message.isStreaming && !message.text.isEmpty {
-                    HStack(spacing: 16) {
+                    HStack(spacing: 15) {
                         Spacer()
                         Button {
                             Haptic.light()
@@ -609,7 +821,7 @@ struct ChatScreenView: View {
 
                         Button {
                             Haptic.light()
-                            freeSelectPayload = FreeTextSelectionPayload(text: message.text, title: "自由选择文字")
+                            onFreeSelect(FreeTextSelectionPayload(text: message.text, title: "自由选择文字"))
                         } label: {
                             Image(systemName: "text.cursor")
                                 .font(.system(size: 13.5))
@@ -619,8 +831,20 @@ struct ChatScreenView: View {
                         .accessibilityLabel("自由选择文字")
 
                         Button {
+                            Haptic.selection()
+                            store.toggleBookmark(for: message)
+                        } label: {
+                            Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
+                                .font(.system(size: 13))
+                                .foregroundColor(isBookmarked ? theme.warningAmber : theme.textTertiary)
+                        }
+                        .buttonStyle(PressScaleButtonStyle())
+                        .accessibilityIdentifier("message_bookmark_\(message.id)")
+                        .accessibilityLabel(isBookmarked ? "取消收藏" : "收藏")
+
+                        Button {
                             Haptic.light()
-                            sharePayload = SharePayload(text: message.text)
+                            onShare(SharePayload(text: message.text))
                         } label: {
                             Image(systemName: "square.and.arrow.up")
                                 .font(.system(size: 13.5))
@@ -654,7 +878,10 @@ struct ChatScreenView: View {
         if let uiImg = item.uiImage {
             Button {
                 Haptic.light()
-                previewImage = PreviewImagePayload(image: uiImg)
+                Task {
+                    let full = await item.loadFullResolutionImage()
+                    onPreviewImage(PreviewImagePayload(image: full ?? uiImg))
+                }
             } label: {
                 Image(uiImage: uiImg)
                     .resizable()
@@ -669,94 +896,164 @@ struct ChatScreenView: View {
                 urlString: urlStr,
                 theme: theme,
                 loadData: { targetURL in
-                    try await store.http.fetchImageData(from: targetURL, sessionId: store.selectedSessionId)
+                    try await store.fetchAuthenticatedImageData(from: targetURL)
                 },
                 onPreview: { uiImg in
-                    previewImage = PreviewImagePayload(image: uiImg)
+                    onPreviewImage(PreviewImagePayload(image: uiImg))
                 }
             )
         }
     }
 
-    // MARK: - Composer Bar + Inside Staged Image Thumbnails + Real Telemetry
+    @ViewBuilder
+    private func userSendStatusLabel(for message: ChatMessage, status: MessageSendStatus) -> some View {
+        VStack(alignment: .trailing, spacing: 5) {
+            HStack(spacing: 4) {
+                switch status {
+                case .sending:
+                    ProgressView()
+                        .scaleEffect(0.52)
+                        .frame(width: 11, height: 11)
+                    Text("发送中…")
+                        .foregroundColor(theme.textTertiary)
+                case .queued:
+                    Image(systemName: "clock")
+                        .font(.system(size: 10))
+                        .foregroundColor(theme.warningAmber)
+                    Text("排队中，等待当前步骤完成")
+                        .foregroundColor(theme.textTertiary)
+                case .failed:
+                    Image(systemName: "exclamationmark.circle")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(theme.dangerRed)
+                    let suffix = (message.sendStatusDetail ?? "").isEmpty ? "" : "：\(message.sendStatusDetail!)"
+                    Text("发送失败\(suffix)")
+                        .foregroundColor(theme.dangerRed)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.trailing)
+                }
+            }
+            .font(.system(size: 11.5))
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("message_send_status_\(status.rawValue)")
 
-    private var composerSection: some View {
+            if status == .queued {
+                HStack(spacing: 8) {
+                    Button {
+                        Haptic.light()
+                        onEditQueuedMessage(message)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "pencil")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("编辑")
+                                .font(.system(size: 12, weight: .medium))
+                        }
+                        .foregroundColor(theme.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(theme.accentSoft))
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("edit_queued_message_button")
+
+                    Button {
+                        Haptic.light()
+                        Task { await store.cancelQueuedMessage(message) }
+                    } label: {
+                        Text("撤回")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(theme.textSecondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(theme.surfaceElevated))
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("cancel_queued_message_button")
+                }
+            } else if status == .failed {
+                HStack(spacing: 8) {
+                    Button {
+                        Haptic.light()
+                        Task { await store.retryFailedMessage(message) }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text("重试")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundColor(theme.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(theme.accentSoft))
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("retry_failed_message_button")
+
+                    Button {
+                        Haptic.light()
+                        store.dismissFailedMessage(message)
+                    } label: {
+                        Text("移除")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(theme.textSecondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(theme.surfaceElevated))
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("dismiss_failed_message_button")
+                }
+            }
+        }
+        .padding(.trailing, 4)
+    }
+}
+
+// MARK: - Composer Bar (ZERO ChatTimelineStore Observation!)
+
+private struct ComposerSectionContainer: View {
+    @EnvironmentObject var store: AppStore
+    @EnvironmentObject var composer: ComposerStore
+    @EnvironmentObject var modelConfig: ModelConfigStore
+    @EnvironmentObject var navigation: AppNavigationStore
+    @EnvironmentObject var preferences: AppPreferencesStore
+    @EnvironmentObject var sessionList: SessionListStore
+
+    let theme: AppTheme
+    @ObservedObject var speechInput: SpeechInputManager
+    @ObservedObject var recentPhotoMonitor: RecentPhotoStripMonitor
+    @Binding var inputHeight: CGFloat
+    let compressUpload: Bool
+    let onPreviewImage: (PreviewImagePayload) -> Void
+
+    private var isEmptyHome: Bool {
+        sessionList.selectedSessionId == nil
+    }
+
+    var body: some View {
         VStack(spacing: 6) {
-            if let recent = recentPhotoMonitor.suggestion {
+            if speechInput.isRecording {
+                voiceRecordingBanner
+                    .padding(.horizontal, 14)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else if let recent = recentPhotoMonitor.suggestion {
                 recentPhotoStrip(recent)
                     .padding(.horizontal, 14)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                // Staged image thumbnails INSIDE composer top (matches Screenshot 4)
-                if !store.stagedImages.isEmpty {
+                if !composer.stagedImages.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 12) {
-                            ForEach(store.stagedImages) { item in
-                                ZStack(alignment: .topTrailing) {
-                                    Button {
-                                        Haptic.light()
-                                        if item.errorMessage != nil && !item.isUploading {
-                                            Task { await store.retryUploadStagedImage(item) }
-                                        } else {
-                                            previewImage = PreviewImagePayload(image: item.image)
-                                        }
-                                    } label: {
-                                        Image(uiImage: item.image)
-                                            .resizable()
-                                            .aspectRatio(contentMode: .fill)
-                                            .frame(width: 64, height: 64)
-                                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                    .stroke(item.errorMessage != nil ? theme.dangerRed.opacity(0.85) : theme.border, lineWidth: item.errorMessage != nil ? 1.2 : 0.7)
-                                            )
-                                            .overlay(
-                                                Group {
-                                                    if item.isUploading {
-                                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                            .fill(Color.black.opacity(0.45))
-                                                            .overlay(
-                                                                ProgressView()
-                                                                    .progressViewStyle(CircularProgressViewStyle(tint: .white))
-                                                                    .scaleEffect(0.8)
-                                                            )
-                                                    } else if item.errorMessage != nil {
-                                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                            .fill(Color.black.opacity(0.58))
-                                                            .overlay(
-                                                                VStack(spacing: 2) {
-                                                                    Image(systemName: "arrow.clockwise")
-                                                                        .font(.system(size: 13, weight: .semibold))
-                                                                        .foregroundColor(.white)
-                                                                    Text("重试")
-                                                                        .font(.system(size: 10, weight: .medium))
-                                                                        .foregroundColor(.white)
-                                                                }
-                                                            )
-                                                    }
-                                                }
-                                            )
-                                    }
-                                    .buttonStyle(.plain)
-
-                                    Button {
-                                        Haptic.light()
-                                        store.removeStagedImage(item)
-                                    } label: {
-                                        Image(systemName: "xmark")
-                                            .font(.system(size: 10, weight: .bold))
-                                            .foregroundColor(.white)
-                                            .frame(width: 22, height: 22)
-                                            .background(Circle().fill(Color.black.opacity(0.72)))
-                                            .overlay(Circle().stroke(Color.white.opacity(0.2), lineWidth: 0.6))
-                                    }
-                                    .buttonStyle(.plain)
-                                    .offset(x: 7, y: -7)
-                                }
-                                .padding(.top, 8)
-                                .padding(.trailing, 4)
+                            ForEach(composer.stagedImages) { item in
+                                stagedImageCard(item)
                             }
                         }
                         .padding(.horizontal, 2)
@@ -764,13 +1061,13 @@ struct ChatScreenView: View {
                 }
 
                 AutoGrowingTextView(
-                    text: $store.composerText,
+                    text: $composer.composerText,
                     calculatedHeight: $inputHeight,
                     placeholder: isEmptyHome ? "描述你想要构建的内容，/ 调用指令" : "发消息或创建任务，/ 调用指令",
                     font: theme.uiFont(16),
                     textColor: UIColor(theme.textPrimary),
                     placeholderColor: UIColor(theme.textTertiary),
-                    enterToSend: store.enterToSend,
+                    enterToSend: preferences.enterToSend,
                     onSend: {
                         Task { await store.sendCurrentMessage() }
                     },
@@ -782,16 +1079,15 @@ struct ChatScreenView: View {
                 .clipped()
                 .padding(.horizontal, 4)
 
-                HStack(spacing: 12) {
-                    // Plus / Close button
+                HStack(spacing: 10) {
                     Button {
                         Haptic.light()
-                        hideKeyboard()
+                        hideKeyboardGlobal()
                         withAnimation(MotionCurves.panel) {
-                            store.activeOverlay = (store.activeOverlay == .actions) ? .none : .actions
+                            navigation.activeOverlay = (navigation.activeOverlay == .actions) ? .none : .actions
                         }
                     } label: {
-                        Image(systemName: store.activeOverlay == .actions ? "xmark" : "plus")
+                        Image(systemName: navigation.activeOverlay == .actions ? "xmark" : "plus")
                             .font(.system(size: 15, weight: .medium))
                             .foregroundColor(theme.textPrimary)
                             .frame(width: 32, height: 32)
@@ -800,47 +1096,69 @@ struct ChatScreenView: View {
                     .buttonStyle(PressScaleButtonStyle(pressedScale: 0.92))
                     .accessibilityIdentifier("composer_plus_button")
 
-                    // Shield approval mode button
                     Button {
                         Haptic.light()
-                        hideKeyboard()
+                        hideKeyboardGlobal()
                         withAnimation(MotionCurves.panel) {
-                            store.activeOverlay = (store.activeOverlay == .permissions) ? .none : .permissions
+                            navigation.activeOverlay = (navigation.activeOverlay == .permissions) ? .none : .permissions
                         }
                     } label: {
-                        Image(systemName: store.approvalMode.iconName)
+                        Image(systemName: modelConfig.approvalMode.iconName)
                             .font(.system(size: 16, weight: .regular))
-                            .foregroundColor(store.activeOverlay == .permissions ? theme.accent : theme.textSecondary)
+                            .foregroundColor(navigation.activeOverlay == .permissions ? theme.accent : theme.textSecondary)
                             .frame(width: 30, height: 30)
                     }
                     .buttonStyle(PressScaleButtonStyle(pressedScale: 0.92))
                     .accessibilityIdentifier("composer_shield_button")
 
-                    Spacer(minLength: 4)
-
-                    // Model + colored reasoning effort trigger -> opens Stage 1 ModelSettingsPopover
+                    // Native iOS 15 on-device SFSpeechRecognizer voice dictation button
                     Button {
                         Haptic.light()
-                        hideKeyboard()
-                        withAnimation(MotionCurves.panel) {
-                            store.activeOverlay = isModelOverlayOpen ? .none : .modelSettings
+                        navigation.activeOverlay = .none
+                        speechInput.toggleRecording(
+                            currentText: composer.composerText,
+                            isDemoMode: store.isDemoMode
+                        ) { updatedText in
+                            composer.composerText = updatedText
                         }
-                        if store.modelProviders.isEmpty {
+                    } label: {
+                        Image(systemName: speechInput.isRecording ? "mic.fill" : "mic")
+                            .font(.system(size: 15.5, weight: speechInput.isRecording ? .semibold : .regular))
+                            .foregroundColor(speechInput.isRecording ? theme.dangerRed : theme.textSecondary)
+                            .frame(width: 30, height: 30)
+                            .background(
+                                Circle()
+                                    .fill(speechInput.isRecording ? theme.dangerRed.opacity(0.15) : Color.clear)
+                            )
+                    }
+                    .buttonStyle(PressScaleButtonStyle(pressedScale: 0.92))
+                    .accessibilityIdentifier("composer_voice_button")
+                    .accessibilityLabel(speechInput.isRecording ? "停止语音输入" : "语音输入")
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        Haptic.light()
+                        hideKeyboardGlobal()
+                        withAnimation(MotionCurves.panel) {
+                            navigation.activeOverlay = navigation.isModelOverlayOpen ? .none : .modelSettings
+                        }
+                        if modelConfig.modelProviders.isEmpty {
                             Task { await store.refreshModels() }
                         }
                     } label: {
                         HStack(spacing: 5) {
-                            Text(store.currentModelShortName)
+                            Text(modelConfig.currentModelShortName)
                                 .font(theme.font(13.5, weight: .medium, scalable: false))
                                 .foregroundColor(theme.textSecondary)
                                 .lineLimit(1)
-                            if store.currentModelSupportsReasoning && store.supportedEffortsForCurrentModel.count > 1 && !store.currentModel.isEmpty {
-                                Text(store.reasoningEffort.displayName)
+                            if modelConfig.currentModelSupportsReasoning && modelConfig.supportedEffortsForCurrentModel.count > 1 && !modelConfig.currentModel.isEmpty {
+                                Text(modelConfig.reasoningEffort.displayName)
                                     .font(theme.font(13, weight: .semibold, scalable: false))
-                                    .foregroundColor(store.reasoningEffort.accentColor)
+                                    .foregroundColor(modelConfig.reasoningEffort.accentColor)
                                     .fixedSize()
                             }
-                            Image(systemName: isModelOverlayOpen ? "chevron.up" : "chevron.down")
+                            Image(systemName: navigation.isModelOverlayOpen ? "chevron.up" : "chevron.down")
                                 .font(.system(size: 10, weight: .semibold))
                                 .foregroundColor(theme.textTertiary)
                         }
@@ -848,12 +1166,11 @@ struct ChatScreenView: View {
                     .buttonStyle(PressScaleButtonStyle())
                     .accessibilityIdentifier("composer_model_button")
 
-                    // Send / Stop circular button
-                    let hasText = !store.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    let canSend = (hasText || store.hasReadyStagedImages) && !store.isUploadingAnyImage
+                    let canSend = composer.canSendCurrentDraft
+                    let showStop = composer.isTurnStreaming && !canSend
                     Button {
                         Haptic.light()
-                        if store.isStreaming && !canSend {
+                        if showStop {
                             Task { await store.stopStreaming() }
                         } else {
                             Task { await store.sendCurrentMessage() }
@@ -861,13 +1178,13 @@ struct ChatScreenView: View {
                     } label: {
                         ZStack {
                             Circle()
-                                .fill(store.isStreaming && !canSend ? theme.dangerRed : (canSend ? theme.accent : theme.accent.opacity(0.32)))
+                                .fill(showStop ? theme.dangerRed : (canSend ? theme.accent : theme.accent.opacity(0.32)))
                                 .frame(width: 36, height: 36)
-                            if store.isUploadingAnyImage {
+                            if composer.isUploadingAnyImage {
                                 ProgressView()
                                     .progressViewStyle(CircularProgressViewStyle(tint: .white))
                                     .scaleEffect(0.7)
-                            } else if store.isStreaming && !canSend {
+                            } else if showStop {
                                 RoundedRectangle(cornerRadius: 3)
                                     .fill(Color.white)
                                     .frame(width: 12, height: 12)
@@ -879,90 +1196,164 @@ struct ChatScreenView: View {
                         }
                     }
                     .buttonStyle(PressScaleButtonStyle(pressedScale: 0.90))
-                    .disabled(!canSend && !store.isStreaming)
+                    .disabled(!canSend && !composer.isTurnStreaming)
                     .accessibilityIdentifier("composer_send_button")
                 }
             }
             .padding(.horizontal, 14)
-            .padding(.top, store.stagedImages.isEmpty ? 10 : 6)
+            .padding(.top, composer.stagedImages.isEmpty ? 10 : 6)
             .padding(.bottom, 10)
             .background(
                 RoundedRectangle(cornerRadius: 22, style: .continuous)
                     .fill(theme.composerBackground)
                     .overlay(
                         RoundedRectangle(cornerRadius: 22, style: .continuous)
-                            .stroke(theme.border, lineWidth: 0.9)
+                            .stroke(speechInput.isRecording ? theme.dangerRed.opacity(0.55) : theme.border, lineWidth: speechInput.isRecording ? 1.1 : 0.9)
                     )
             )
             .padding(.horizontal, 12)
 
-            // Micro telemetry bar — ONLY render real backend-reported metrics (zero fake 0%)
-            if !isEmptyHome && store.usage.hasAnyMetric {
-                telemetryBar
-                    .padding(.horizontal, 18)
-                    .padding(.bottom, 4)
-            } else {
-                Spacer().frame(height: 6)
-            }
+            ChatTelemetryBarView(theme: theme)
         }
         .padding(.top, 4)
         .background(theme.background)
+        .onChange(of: speechInput.errorMessage) { err in
+            if let err = err, !err.isEmpty {
+                store.showToast(err)
+                speechInput.errorMessage = nil
+            }
+        }
     }
 
-    private var telemetryBar: some View {
-        let leftParts: [String] = {
-            var parts: [String] = []
-            if store.usage.turns > 0 { parts.append("\(store.usage.turns) 轮") }
-            if let calls = store.usage.calls, calls > 0 { parts.append("\(calls) 步") }
-            if let tps = store.usage.avgTPS, tps > 0 { parts.append("\(Int(tps.rounded())) tok/s") }
-            return parts
-        }()
-
-        return HStack(spacing: 10) {
-            if !leftParts.isEmpty {
-                HStack(spacing: 4) {
-                    Image(systemName: "gauge")
-                        .font(.system(size: 10))
-                    Text(leftParts.joined(separator: " · "))
-                        .font(.system(size: 10.5))
-                        .monospacedDigit()
-                        .lineLimit(1)
+    private var voiceRecordingBanner: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 3) {
+                ForEach(0..<4, id: \.self) { idx in
+                    let factor = CGFloat(idx + 1) * 0.22
+                    let height = max(5, min(18, 5 + speechInput.audioLevel * 16 * (1.2 - abs(factor - 0.55))))
+                    Capsule()
+                        .fill(theme.dangerRed)
+                        .frame(width: 3, height: height)
+                        .animation(.easeOut(duration: 0.1), value: speechInput.audioLevel)
                 }
+            }
+            .frame(width: 24, height: 20)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(speechInput.isOnDevice ? "端侧语音识别中…" : "语音识别中…")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(theme.textPrimary)
+                Text(speechInput.liveTranscript.isEmpty ? "请开始说话，点击右侧完成" : speechInput.liveTranscript)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(theme.textSecondary)
+                    .lineLimit(1)
             }
 
             Spacer(minLength: 4)
 
-            if let total = store.usage.totalTokens, total > 0 {
-                HStack(spacing: 3) {
-                    Image(systemName: "cylinder")
-                        .font(.system(size: 9.5))
-                    let cachePart = store.usage.cacheHitPct.map { " · 缓存命中 \($0)%" } ?? ""
-                    Text("\(SessionUsage.formatTokenCount(total)) tok\(cachePart)")
-                        .font(.system(size: 10.5))
-                        .monospacedDigit()
-                        .lineLimit(1)
-                }
+            Button {
+                Haptic.light()
+                speechInput.cancelRecording()
+            } label: {
+                Text("取消")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(theme.textSecondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(theme.surfaceElevated))
             }
+            .buttonStyle(.plain)
 
-            if let rawPct = store.usage.contextPercent {
-                let pct = min(100, max(0, rawPct))
-                HStack(spacing: 4) {
-                    ZStack {
-                        Circle()
-                            .stroke(theme.textTertiary.opacity(0.3), lineWidth: 1.8)
-                        Circle()
-                            .trim(from: 0, to: CGFloat(pct) / 100.0)
-                            .stroke(pct > 80 ? theme.warningAmber : theme.textSecondary, style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
-                            .rotationEffect(.degrees(-90))
-                    }
-                    .frame(width: 11, height: 11)
-                    Text("\(pct)%")
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .monospacedDigit()
-                }
+            Button {
+                Haptic.light()
+                speechInput.stopRecording()
+            } label: {
+                Text("完成")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(theme.accent))
             }
+            .buttonStyle(.plain)
         }
-        .foregroundColor(theme.textTertiary)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(theme.floatSurface)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(theme.dangerRed.opacity(0.35), lineWidth: 0.8)
+                )
+        )
+        .shadow(color: .black.opacity(theme.isDark ? 0.28 : 0.08), radius: 10, y: 4)
+    }
+
+    private func stagedImageCard(_ item: StagedImageAttachment) -> some View {
+        ZStack(alignment: .topTrailing) {
+            Button {
+                Haptic.light()
+                if item.errorMessage != nil && !item.isUploading {
+                    Task { await store.retryUploadStagedImage(item) }
+                } else {
+                    onPreviewImage(PreviewImagePayload(image: item.image))
+                }
+            } label: {
+                Image(uiImage: item.image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: 64, height: 64)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(item.errorMessage != nil ? theme.dangerRed.opacity(0.85) : theme.border, lineWidth: item.errorMessage != nil ? 1.2 : 0.7)
+                    )
+                    .overlay(
+                        Group {
+                            if item.isUploading {
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(Color.black.opacity(0.45))
+                                    .overlay(
+                                        ProgressView()
+                                            .progressViewStyle(CircularProgressViewStyle(tint: .white))
+                                            .scaleEffect(0.8)
+                                    )
+                            } else if item.errorMessage != nil {
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(Color.black.opacity(0.58))
+                                    .overlay(
+                                        VStack(spacing: 2) {
+                                            Image(systemName: "arrow.clockwise")
+                                                .font(.system(size: 13, weight: .semibold))
+                                                .foregroundColor(.white)
+                                            Text("重试")
+                                                .font(.system(size: 10, weight: .medium))
+                                                .foregroundColor(.white)
+                                        }
+                                    )
+                            }
+                        }
+                    )
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                Haptic.light()
+                composer.removeStagedImage(item)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(.white)
+                    .frame(width: 22, height: 22)
+                    .background(Circle().fill(Color.black.opacity(0.72)))
+                    .overlay(Circle().stroke(Color.white.opacity(0.2), lineWidth: 0.6))
+            }
+            .buttonStyle(.plain)
+            .offset(x: 7, y: -7)
+        }
+        .padding(.top, 8)
+        .padding(.trailing, 4)
     }
 
     private func recentPhotoStrip(_ item: RecentPhotoSuggestion) -> some View {
@@ -1027,17 +1418,106 @@ struct ChatScreenView: View {
         )
         .shadow(color: .black.opacity(theme.isDark ? 0.28 : 0.08), radius: 10, y: 4)
     }
+}
 
-    // MARK: - Floating Overlays Anchored Above Composer
+// MARK: - Isolated Micro Telemetry Bar
 
-    @ViewBuilder
-    private var overlayPopovers: some View {
-        let imgExtra: CGFloat = store.stagedImages.isEmpty ? 0 : 78
-        let hasTelemetry = !isEmptyHome && store.usage.hasAnyMetric
+private struct ChatTelemetryBarView: View {
+    @EnvironmentObject var timeline: ChatTimelineStore
+    @EnvironmentObject var sessionList: SessionListStore
+    let theme: AppTheme
+
+    private var isEmptyHome: Bool {
+        sessionList.selectedSessionId == nil && timeline.messages.isEmpty
+    }
+
+    var body: some View {
+        if !isEmptyHome && timeline.usage.hasAnyMetric {
+            let leftParts: [String] = {
+                var parts: [String] = []
+                if timeline.usage.turns > 0 { parts.append("\(timeline.usage.turns) 轮") }
+                if let calls = timeline.usage.calls, calls > 0 { parts.append("\(calls) 步") }
+                if let tps = timeline.usage.avgTPS, tps > 0 { parts.append("\(Int(tps.rounded())) tok/s") }
+                return parts
+            }()
+
+            HStack(spacing: 10) {
+                if !leftParts.isEmpty {
+                    HStack(spacing: 4) {
+                        Image(systemName: "gauge")
+                            .font(.system(size: 10))
+                        Text(leftParts.joined(separator: " · "))
+                            .font(.system(size: 10.5))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                if let total = timeline.usage.totalTokens, total > 0 {
+                    HStack(spacing: 3) {
+                        Image(systemName: "cylinder")
+                            .font(.system(size: 9.5))
+                        let cachePart = timeline.usage.cacheHitPct.map { " · 缓存命中 \($0)%" } ?? ""
+                        Text("\(SessionUsage.formatTokenCount(total)) tok\(cachePart)")
+                            .font(.system(size: 10.5))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                    }
+                }
+
+                if let rawPct = timeline.usage.contextPercent {
+                    let pct = min(100, max(0, rawPct))
+                    HStack(spacing: 4) {
+                        ZStack {
+                            Circle()
+                                .stroke(theme.textTertiary.opacity(0.3), lineWidth: 1.8)
+                            Circle()
+                                .trim(from: 0, to: CGFloat(pct) / 100.0)
+                                .stroke(pct > 80 ? theme.warningAmber : theme.textSecondary, style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+                                .rotationEffect(.degrees(-90))
+                        }
+                        .frame(width: 11, height: 11)
+                        Text("\(pct)%")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .monospacedDigit()
+                    }
+                }
+            }
+            .foregroundColor(theme.textTertiary)
+            .padding(.horizontal, 18)
+            .padding(.bottom, 4)
+        } else {
+            Spacer().frame(height: 6)
+        }
+    }
+}
+
+// MARK: - Floating Overlays Host (Isolated)
+
+private struct ChatOverlayHostView: View {
+    @EnvironmentObject var store: AppStore
+    @EnvironmentObject var navigation: AppNavigationStore
+    @EnvironmentObject var composer: ComposerStore
+    @EnvironmentObject var modelConfig: ModelConfigStore
+    @EnvironmentObject var sessionList: SessionListStore
+
+    let theme: AppTheme
+    let inputHeight: CGFloat
+    @Binding var compressUpload: Bool
+    let onCamera: () -> Void
+    let onPhotoLibrary: () -> Void
+    let onExportChat: () -> Void
+
+    var body: some View {
+        let imgExtra: CGFloat = composer.stagedImages.isEmpty ? 0 : 78
+        let hasTelemetry = sessionList.selectedSessionId != nil && store.timeline.usage.hasAnyMetric
         let aboveComposerOffset: CGFloat = (hasTelemetry ? 124 : 106) + imgExtra + max(0, inputHeight - 36)
         let aboveToolbarOffset: CGFloat = hasTelemetry ? 82 : 62
+
         Group {
-            switch store.activeOverlay {
+            switch navigation.activeOverlay {
             case .none:
                 EmptyView()
             case .modelSettings:
@@ -1045,7 +1525,7 @@ struct ChatScreenView: View {
                     Spacer()
                     ModelSettingsPopover(theme: theme) {
                         withAnimation(MotionCurves.panel) {
-                            store.activeOverlay = .modelPicker
+                            navigation.activeOverlay = .modelPicker
                         }
                     }
                     .padding(.trailing, 12)
@@ -1057,7 +1537,7 @@ struct ChatScreenView: View {
                     Spacer()
                     ModelPickerPopover(theme: theme) {
                         withAnimation(MotionCurves.panel) {
-                            store.activeOverlay = .modelSettings
+                            navigation.activeOverlay = .modelSettings
                         }
                     }
                     .padding(.trailing, 12)
@@ -1068,28 +1548,19 @@ struct ChatScreenView: View {
                 ActionsPopover(
                     theme: theme,
                     compressUpload: $compressUpload,
-                    onCamera: {
-                        store.activeOverlay = .none
-                        showCameraPicker = true
-                    },
-                    onPhotoLibrary: {
-                        store.activeOverlay = .none
-                        showPhotoLibraryPicker = true
-                    },
+                    onCamera: onCamera,
+                    onPhotoLibrary: onPhotoLibrary,
                     onSlashCommand: { cmd in
                         Task { await store.executeSlashCommand(cmd) }
                     },
-                    onExportChat: {
-                        store.activeOverlay = .none
-                        exportCurrentTranscript()
-                    }
+                    onExportChat: onExportChat
                 )
                 .padding(.horizontal, 12)
                 .padding(.bottom, aboveToolbarOffset)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             case .permissions:
                 HStack {
-                    PermissionPopover(selected: store.approvalMode, theme: theme) { mode in
+                    PermissionPopover(selected: modelConfig.approvalMode, theme: theme) { mode in
                         Task { await store.applyApprovalMode(mode) }
                     }
                     .padding(.leading, 46)
@@ -1100,91 +1571,62 @@ struct ChatScreenView: View {
             }
         }
     }
+}
 
-    private func exportCurrentTranscript() {
-        var lines: [String] = ["# \(store.selectedSession?.displayTitle ?? "HermesGo 对话")", ""]
-        for m in store.messages {
-            lines.append(m.role == .user ? "## 用户" : "## Hermes")
-            lines.append(m.text)
-            lines.append("")
-        }
-        sharePayload = SharePayload(text: lines.joined(separator: "\n"))
-    }
+// MARK: - Queued Prompt Inline Edit Sheet
 
-    @ViewBuilder
-    private func userSendStatusLabel(for message: ChatMessage, status: MessageSendStatus) -> some View {
-        VStack(alignment: .trailing, spacing: 5) {
-            HStack(spacing: 4) {
-                switch status {
-                case .sending:
-                    ProgressView()
-                        .scaleEffect(0.52)
-                        .frame(width: 11, height: 11)
-                    Text("发送中…")
-                        .foregroundColor(theme.textTertiary)
-                case .queued:
-                    Image(systemName: "clock")
-                        .font(.system(size: 10))
-                        .foregroundColor(theme.warningAmber)
-                    Text("排队中，等待当前步骤完成")
-                        .foregroundColor(theme.textTertiary)
-                case .failed:
-                    Image(systemName: "exclamationmark.circle")
-                        .font(.system(size: 10.5))
-                        .foregroundColor(theme.dangerRed)
-                    let suffix = (message.sendStatusDetail ?? "").isEmpty ? "" : "：\(message.sendStatusDetail!)"
-                    Text("发送失败\(suffix)")
-                        .foregroundColor(theme.dangerRed)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.trailing)
+private struct QueuedMessageEditSheet: View {
+    @Binding var draft: String
+    let theme: AppTheme
+    let onCancel: () -> Void
+    let onSave: (String) -> Void
+
+    var body: some View {
+        NavigationView {
+            ZStack {
+                theme.groupedBackground.ignoresSafeArea()
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("修改排队中的消息内容（将重新排入队列等待执行）")
+                        .font(.system(size: 13))
+                        .foregroundColor(theme.textSecondary)
+
+                    TextEditor(text: $draft)
+                        .font(theme.font(15.5))
+                        .foregroundColor(theme.textPrimary)
+                        .padding(10)
+                        .frame(minHeight: 140, maxHeight: 260)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(theme.surface)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .stroke(theme.border, lineWidth: 0.8)
+                                )
+                        )
+
+                    Spacer()
                 }
+                .padding(16)
             }
-            .font(.system(size: 11.5))
-            .accessibilityElement(children: .combine)
-            .accessibilityIdentifier("message_send_status_\(status.rawValue)")
-
-            if status == .failed {
-                HStack(spacing: 8) {
-                    Button {
-                        Haptic.light()
-                        Task { await store.retryFailedMessage(message) }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 10.5, weight: .semibold))
-                            Text("重试")
-                                .font(.system(size: 12, weight: .semibold))
-                        }
-                        .foregroundColor(theme.accent)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(Capsule().fill(theme.accentSoft))
-                        .contentShape(Capsule())
+            .navigationTitle("编辑排队消息")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消", action: onCancel)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        onSave(draft)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("retry_failed_message_button")
-
-                    Button {
-                        Haptic.light()
-                        store.dismissFailedMessage(message)
-                    } label: {
-                        Text("移除")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundColor(theme.textSecondary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(Capsule().fill(theme.surfaceElevated))
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("dismiss_failed_message_button")
+                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityIdentifier("queued_edit_save_button")
                 }
             }
         }
-        .padding(.trailing, 4)
+        .navigationViewStyle(.stack)
     }
+}
 
-    private func hideKeyboard() {
-        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-    }
+private func hideKeyboardGlobal() {
+    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
 }

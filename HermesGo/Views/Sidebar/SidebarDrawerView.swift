@@ -2,6 +2,10 @@ import SwiftUI
 
 struct SidebarDrawerView: View {
     @EnvironmentObject var store: AppStore
+    @EnvironmentObject var sessionList: SessionListStore
+    @EnvironmentObject var connection: ConnectionStore
+    @EnvironmentObject var navigation: AppNavigationStore
+    @EnvironmentObject var preferences: AppPreferencesStore
     @Environment(\.colorScheme) private var colorScheme
     let drawerWidth: CGFloat
 
@@ -15,26 +19,23 @@ struct SidebarDrawerView: View {
     private let maxVisibleSessionsPerFolder = 5
 
     private var theme: AppTheme {
-        AppTheme(isDark: colorScheme == .dark, typography: store.typography)
+        AppTheme(isDark: colorScheme == .dark, typography: preferences.typography)
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            // Tab switcher: 工作区 | 已归档 + search & cron
-            HStack(spacing: 14) {
+            // Tab switcher: 工作区 | 已归档 + search, bookmarks & cron
+            HStack(spacing: 12) {
                 ForEach(SidebarTab.allCases, id: \.self) { tab in
                     Button {
                         Haptic.selection()
                         withAnimation(MotionCurves.swift) {
-                            store.sidebarTab = tab
-                        }
-                        if tab == .archived {
-                            Task { await store.refreshSessions(includeArchived: true) }
+                            store.setSidebarTab(tab)
                         }
                     } label: {
                         Text(tab.rawValue)
-                            .font(theme.font(15.5, weight: store.sidebarTab == tab ? .semibold : .regular, scalable: false))
-                            .foregroundColor(store.sidebarTab == tab ? theme.accent : theme.textSecondary)
+                            .font(theme.font(15.5, weight: navigation.sidebarTab == tab ? .semibold : .regular, scalable: false))
+                            .foregroundColor(navigation.sidebarTab == tab ? theme.accent : theme.textSecondary)
                     }
                     .buttonStyle(PressScaleButtonStyle())
 
@@ -51,24 +52,37 @@ struct SidebarDrawerView: View {
                     Haptic.light()
                     withAnimation(isSearchVisible ? MotionCurves.foldClose : MotionCurves.foldOpen) {
                         isSearchVisible.toggle()
-                        if !isSearchVisible { store.sessionSearchText = "" }
+                        if !isSearchVisible { sessionList.sessionSearchText = "" }
                     }
                 } label: {
                     Image(systemName: "magnifyingglass")
-                        .font(.system(size: 16, weight: .regular))
+                        .font(.system(size: 15.5, weight: .regular))
                         .foregroundColor(isSearchVisible ? theme.accent : theme.textSecondary)
-                        .frame(width: 30, height: 30)
+                        .frame(width: 28, height: 28)
                 }
                 .buttonStyle(.plain)
 
                 Button {
                     Haptic.light()
-                    store.isCronSheetPresented = true
+                    navigation.isBookmarksPresented = true
+                } label: {
+                    Image(systemName: "bookmark")
+                        .font(.system(size: 14.5, weight: .regular))
+                        .foregroundColor(theme.textSecondary)
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("sidebar_bookmarks_button")
+                .accessibilityLabel("消息收藏")
+
+                Button {
+                    Haptic.light()
+                    navigation.isCronSheetPresented = true
                 } label: {
                     Image(systemName: "clock.arrow.2.circlepath")
                         .font(.system(size: 15, weight: .regular))
                         .foregroundColor(theme.textSecondary)
-                        .frame(width: 30, height: 30)
+                        .frame(width: 28, height: 28)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("定时任务")
@@ -82,14 +96,14 @@ struct SidebarDrawerView: View {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 13))
                         .foregroundColor(theme.textTertiary)
-                    TextField("搜索会话或工作区...", text: $store.sessionSearchText)
+                    TextField("搜索会话或工作区...", text: $sessionList.sessionSearchText)
                         .font(.system(size: 14))
                         .foregroundColor(theme.textPrimary)
                         .autocapitalization(.none)
                         .disableAutocorrection(true)
-                    if !store.sessionSearchText.isEmpty {
+                    if !sessionList.sessionSearchText.isEmpty {
                         Button {
-                            store.sessionSearchText = ""
+                            sessionList.sessionSearchText = ""
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.system(size: 14))
@@ -113,29 +127,29 @@ struct SidebarDrawerView: View {
             Divider()
                 .background(theme.divider)
 
-            // Scrollable workspace / session tree (max 5 sessions visible per folder by default)
+            // Scrollable workspace / session tree (memoized `groupedWorkspaces`)
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVStack(alignment: .leading, spacing: 4) {
-                    if store.isLoadingSessions && store.sessions.isEmpty {
+                    if sessionList.isLoadingSessions && sessionList.sessions.isEmpty {
                         HStack {
                             Spacer()
                             ProgressView()
                                 .padding(.vertical, 32)
                             Spacer()
                         }
-                    } else if store.groupedWorkspaces.isEmpty {
+                    } else if sessionList.groupedWorkspaces.isEmpty {
                         VStack(spacing: 8) {
                             Image(systemName: "tray")
                                 .font(.system(size: 26))
                                 .foregroundColor(theme.textTertiary)
-                            Text(store.sidebarTab == .active ? "暂无会话" : "暂无已归档会话")
+                            Text(navigation.sidebarTab == .active ? "暂无会话" : "暂无已归档会话")
                                 .font(.system(size: 13))
                                 .foregroundColor(theme.textTertiary)
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 48)
                     } else {
-                        ForEach(store.groupedWorkspaces, id: \.name) { group in
+                        ForEach(sessionList.groupedWorkspaces) { group in
                             workspaceSection(name: group.name, cwd: group.cwd, items: group.items)
                         }
                     }
@@ -159,7 +173,7 @@ struct SidebarDrawerView: View {
                 Button {
                     Haptic.selection()
                     ThemeRevealAnimator.shared.reveal(from: themeToggleCenter) {
-                        store.toggleThemeQuick()
+                        preferences.toggleThemeQuick()
                     }
                 } label: {
                     Image(systemName: colorScheme == .dark ? "moon.fill" : "sun.max.fill")
@@ -174,7 +188,7 @@ struct SidebarDrawerView: View {
 
                 Button {
                     Haptic.light()
-                    store.isSettingsPresented = true
+                    navigation.isSettingsPresented = true
                 } label: {
                     Image(systemName: "gearshape")
                         .font(.system(size: 14, weight: .medium))
@@ -207,8 +221,8 @@ struct SidebarDrawerView: View {
         } message: { session in
             Text("将永久删除「\(session.displayTitle)」，此操作无法撤销。")
         }
-        .onChange(of: store.isDrawerOpen) { isOpen in
-            if isOpen && store.connectionState.isConnected {
+        .onChange(of: navigation.isDrawerOpen) { isOpen in
+            if isOpen && connection.connectionState.isConnected {
                 Task { await store.refreshActiveSessionStatuses() }
             }
         }
@@ -218,17 +232,17 @@ struct SidebarDrawerView: View {
         HStack(spacing: 10) {
             Button {
                 Haptic.light()
-                if let server = store.activeServer, !store.isDemoMode {
+                if let server = connection.activeServer, !store.isDemoMode {
                     Task { await store.connect(to: server, userInitiated: true) }
                 } else {
-                    store.isServerSetupPresented = true
+                    navigation.isServerSetupPresented = true
                 }
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "server.rack")
                         .font(.system(size: 14, weight: .medium))
-                        .foregroundColor(store.connectionState.isConnected ? theme.textPrimary : theme.textTertiary)
-                    Text(store.activeServer?.name ?? "未配置主机")
+                        .foregroundColor(connection.connectionState.isConnected ? theme.textPrimary : theme.textTertiary)
+                    Text(connection.activeServer?.name ?? "未配置主机")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundColor(theme.textPrimary)
                         .lineLimit(1)
@@ -239,11 +253,11 @@ struct SidebarDrawerView: View {
             Spacer()
 
             SidebarLatencyBadge(
-                connectionState: store.connectionState,
+                connectionState: connection.connectionState,
                 theme: theme,
                 onTap: {
                     Haptic.light()
-                    store.isNetworkReportPresented = true
+                    navigation.isNetworkReportPresented = true
                 }
             )
 
@@ -262,9 +276,9 @@ struct SidebarDrawerView: View {
     }
 
     private func workspaceSection(name: String, cwd: String, items: [SessionSummary]) -> some View {
-        let isSearching = !store.sessionSearchText.isEmpty
-        let isExpanded = store.expandedWorkspaces.contains(name) || isSearching
-        let isShowingAll = store.fullyExpandedWorkspaceFolders.contains(name) || isSearching
+        let isSearching = !sessionList.sessionSearchText.isEmpty
+        let isExpanded = sessionList.expandedWorkspaces.contains(name) || isSearching
+        let isShowingAll = sessionList.fullyExpandedWorkspaceFolders.contains(name) || isSearching
         let hasOverflow = items.count > maxVisibleSessionsPerFolder
         let displayedItems = (hasOverflow && !isShowingAll) ? Array(items.prefix(maxVisibleSessionsPerFolder)) : items
         let hiddenCount = items.count - displayedItems.count
@@ -273,12 +287,12 @@ struct SidebarDrawerView: View {
             HStack(spacing: 8) {
                 Button {
                     Haptic.selection()
-                    let closing = store.expandedWorkspaces.contains(name)
+                    let closing = sessionList.expandedWorkspaces.contains(name)
                     withAnimation(closing ? MotionCurves.foldClose : MotionCurves.foldOpen) {
                         if closing {
-                            store.expandedWorkspaces.remove(name)
+                            sessionList.expandedWorkspaces.remove(name)
                         } else {
-                            store.expandedWorkspaces.insert(name)
+                            sessionList.expandedWorkspaces.insert(name)
                         }
                     }
                 } label: {
@@ -330,9 +344,9 @@ struct SidebarDrawerView: View {
                         Haptic.selection()
                         withAnimation(isShowingAll ? MotionCurves.foldClose : MotionCurves.foldOpen) {
                             if isShowingAll {
-                                store.fullyExpandedWorkspaceFolders.remove(name)
+                                sessionList.fullyExpandedWorkspaceFolders.remove(name)
                             } else {
-                                store.fullyExpandedWorkspaceFolders.insert(name)
+                                sessionList.fullyExpandedWorkspaceFolders.insert(name)
                             }
                         }
                     } label: {
@@ -356,10 +370,10 @@ struct SidebarDrawerView: View {
     }
 
     private func sessionRow(_ session: SessionSummary) -> some View {
-        let isSelected = store.selectedSessionId == session.id
-        let isPinned = store.isPinned(session)
-        let isRunning = store.isSessionRunning(session)
-        let isUnread = store.isSessionUnread(session)
+        let isSelected = sessionList.selectedSessionId == session.id
+        let isPinned = sessionList.isPinned(session)
+        let isRunning = sessionList.isSessionRunning(session, currentSessionStreaming: store.composer.isTurnStreaming)
+        let isUnread = sessionList.isSessionUnread(session, currentSessionStreaming: store.composer.isTurnStreaming)
 
         return HStack(spacing: 8) {
             if isRunning {
@@ -399,6 +413,11 @@ struct SidebarDrawerView: View {
                             renameDraft = session.displayTitle
                             showRenameSheet = true
                         }
+                        Button {
+                            Task { await store.forkSession(session) }
+                        } label: {
+                            Label("创建分支会话", systemImage: "arrow.triangle.branch")
+                        }
                         Button(session.archived == true ? "取消归档" : "归档") {
                             Task { await store.archiveSession(session, archived: session.archived != true) }
                         }
@@ -423,7 +442,7 @@ struct SidebarDrawerView: View {
 
                     Button {
                         Haptic.selection()
-                        store.togglePin(session)
+                        sessionList.togglePin(session)
                     } label: {
                         Image(systemName: isPinned ? "pin.fill" : "pin")
                             .font(.system(size: 12))

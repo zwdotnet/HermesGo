@@ -2,11 +2,13 @@ import SwiftUI
 
 struct RootContainerView: View {
     @EnvironmentObject var store: AppStore
+    @EnvironmentObject var navigation: AppNavigationStore
+    @EnvironmentObject var preferences: AppPreferencesStore
     @Environment(\.colorScheme) private var colorScheme
     @StateObject private var drawerDrag = DrawerDragController()
 
     private var theme: AppTheme {
-        AppTheme(isDark: colorScheme == .dark, typography: store.typography)
+        AppTheme(isDark: colorScheme == .dark, typography: preferences.typography)
     }
 
     var body: some View {
@@ -15,13 +17,13 @@ struct RootContainerView: View {
 
             DrawerOffsetContainer(
                 drawerWidth: drawerWidth,
-                isDrawerOpen: store.isDrawerOpen,
+                isDrawerOpen: navigation.isDrawerOpen,
                 theme: theme,
                 drawerDrag: drawerDrag,
                 onTapBackdrop: {
                     Haptic.light()
                     withAnimation(MotionCurves.drawer) {
-                        store.isDrawerOpen = false
+                        navigation.isDrawerOpen = false
                     }
                 },
                 sidebar: {
@@ -33,13 +35,13 @@ struct RootContainerView: View {
             )
             .background(
                 WindowDrawerPanInstaller(
-                    isOpen: store.isDrawerOpen,
-                    isEnabled: store.activeOverlay == .none,
+                    isOpen: navigation.isDrawerOpen,
+                    isEnabled: navigation.activeOverlay == .none,
                     drawerWidth: drawerWidth,
                     onPanBegan: {
                         drawerDrag.isDragging = true
-                        if !store.isDrawerOpen && store.activeOverlay != .none {
-                            store.activeOverlay = .none
+                        if !navigation.isDrawerOpen && navigation.activeOverlay != .none {
+                            navigation.activeOverlay = .none
                         }
                     },
                     onPanChanged: { dx in
@@ -50,14 +52,14 @@ struct RootContainerView: View {
                         }
                     },
                     onPanEnded: { targetOpen in
-                        if targetOpen != store.isDrawerOpen {
+                        if targetOpen != navigation.isDrawerOpen {
                             Haptic.light()
                         }
                         withAnimation(MotionCurves.drawer) {
-                            if targetOpen && !store.isDrawerOpen {
-                                store.activeOverlay = .none
+                            if targetOpen && !navigation.isDrawerOpen {
+                                navigation.activeOverlay = .none
                             }
-                            store.isDrawerOpen = targetOpen
+                            navigation.isDrawerOpen = targetOpen
                             drawerDrag.dragTranslation = 0
                             drawerDrag.isDragging = false
                         }
@@ -72,46 +74,51 @@ struct RootContainerView: View {
             store.openLink(url)
             return .handled
         })
-        .sheet(isPresented: $store.isSettingsPresented) {
-            SettingsView()
-                .environmentObject(store)
-                .environmentObject(store.telemetry)
-                .preferredColorScheme(store.colorSchemePreference.colorScheme)
+        .sheet(isPresented: $navigation.isSettingsPresented) {
+            injectEnvironment(SettingsView())
         }
-        .sheet(isPresented: $store.isServerSetupPresented) {
-            ServerSetupView(editingProfile: nil)
-                .environmentObject(store)
-                .environmentObject(store.telemetry)
-                .preferredColorScheme(store.colorSchemePreference.colorScheme)
+        .sheet(isPresented: $navigation.isServerSetupPresented) {
+            injectEnvironment(ServerSetupView(editingProfile: nil))
         }
-        .sheet(isPresented: $store.isCronSheetPresented) {
-            CronJobsView()
-                .environmentObject(store)
-                .environmentObject(store.telemetry)
-                .preferredColorScheme(store.colorSchemePreference.colorScheme)
+        .sheet(isPresented: $navigation.isCronSheetPresented) {
+            injectEnvironment(CronJobsView())
         }
-        .sheet(isPresented: $store.isNetworkReportPresented) {
-            NetworkReportView()
-                .environmentObject(store)
-                .environmentObject(store.telemetry)
-                .preferredColorScheme(store.colorSchemePreference.colorScheme)
+        .sheet(isPresented: $navigation.isNetworkReportPresented) {
+            injectEnvironment(NetworkReportView())
         }
-        .sheet(item: $store.activeBrowserRequest) { req in
+        .sheet(isPresented: $navigation.isBookmarksPresented) {
+            injectEnvironment(BookmarksSheetView())
+        }
+        .sheet(item: $navigation.activeBrowserRequest) { req in
             InAppBrowserSheet(
                 request: req,
                 theme: theme,
-                authServerBaseURL: store.activeServer?.normalizedBaseURL,
+                authServerBaseURL: store.connection.activeServer?.normalizedBaseURL,
                 authCookies: store.browserAuthCookies,
                 authBearerToken: store.browserAuthBearerToken
             )
-            .preferredColorScheme(store.colorSchemePreference.colorScheme)
+            .preferredColorScheme(preferences.colorSchemePreference.colorScheme)
         }
+    }
+
+    private func injectEnvironment<V: View>(_ view: V) -> some View {
+        view
+            .environmentObject(store)
+            .environmentObject(store.preferences)
+            .environmentObject(store.navigation)
+            .environmentObject(store.connection)
+            .environmentObject(store.sessionList)
+            .environmentObject(store.timeline)
+            .environmentObject(store.composer)
+            .environmentObject(store.modelConfig)
+            .environmentObject(store.telemetry)
+            .preferredColorScheme(preferences.colorSchemePreference.colorScheme)
     }
 
     @ViewBuilder
     private var toastOverlay: some View {
         Group {
-            if let toast = store.toastMessage {
+            if let toast = navigation.toastMessage {
                 VStack {
                     Text(toast)
                         .font(.system(size: 13, weight: .medium))
@@ -133,7 +140,7 @@ struct RootContainerView: View {
                 .allowsHitTesting(false)
             }
         }
-        .animation(MotionCurves.swift, value: store.toastMessage)
+        .animation(MotionCurves.swift, value: navigation.toastMessage)
     }
 }
 

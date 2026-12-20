@@ -136,6 +136,7 @@ struct SessionSummary: Identifiable, Codable, Equatable {
     var unread: Bool?
     var archived: Bool?
     var running: Bool? = nil
+    var parentSessionId: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, title, preview, source, model, cwd, pinned, unread, archived, running
@@ -147,6 +148,7 @@ struct SessionSummary: Identifiable, Codable, Equatable {
         case outputTokens = "output_tokens"
         case isActive = "is_active"
         case gitBranch = "git_branch"
+        case parentSessionId = "parent_session_id"
     }
 
     var displayTitle: String {
@@ -217,38 +219,85 @@ struct StagedImageAttachment: Identifiable, Equatable {
     }
 }
 
-struct ChatImageItem: Identifiable, Equatable {
-    private static let decodeCache: NSCache<NSString, UIImage> = {
-        let c = NSCache<NSString, UIImage>()
-        c.countLimit = 80
-        return c
-    }()
-
+struct ChatImageItem: Identifiable, Equatable, Codable {
     let id: String
+    let diskCacheKey: String?
     let imageData: Data?
     let remoteURL: String?
 
-    init(id: String = UUID().uuidString, imageData: Data? = nil, remoteURL: String? = nil) {
+    enum CodingKeys: String, CodingKey {
+        case id
+        case diskCacheKey
+        case remoteURL
+    }
+
+    init(
+        id: String = UUID().uuidString,
+        imageData: Data? = nil,
+        diskCacheKey: String? = nil,
+        remoteURL: String? = nil
+    ) {
         self.id = id
+        self.diskCacheKey = diskCacheKey
         self.imageData = imageData
         self.remoteURL = remoteURL
-        if let data = imageData, Self.decodeCache.object(forKey: id as NSString) == nil,
-           let img = UIImage(data: data) {
-            Self.decodeCache.setObject(img, forKey: id as NSString)
+        if let data = imageData {
+            let memKey = diskCacheKey ?? "mem-\(id)"
+            if DiskImageCache.shared.cachedImage(forKey: memKey, maxPixelSize: 320) == nil,
+               let thumb = DiskImageCache.downsample(data: data, maxPixelSize: 320) {
+                DiskImageCache.shared.storeInMemory(thumb, forKey: memKey, maxPixelSize: 320)
+            }
         }
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.diskCacheKey = try c.decodeIfPresent(String.self, forKey: .diskCacheKey)
+        self.remoteURL = try c.decodeIfPresent(String.self, forKey: .remoteURL)
+        self.imageData = nil
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encodeIfPresent(diskCacheKey, forKey: .diskCacheKey)
+        try c.encodeIfPresent(remoteURL, forKey: .remoteURL)
     }
 
     var uiImage: UIImage? {
-        if let cached = Self.decodeCache.object(forKey: id as NSString) {
+        if let key = diskCacheKey {
+            if let hit = DiskImageCache.shared.cachedImage(forKey: key, maxPixelSize: 320) {
+                return hit
+            }
+            if let disk = DiskImageCache.shared.loadImageSync(forKey: key, maxPixelSize: 320) {
+                return disk
+            }
+        }
+        let memKey = diskCacheKey ?? "mem-\(id)"
+        if let cached = DiskImageCache.shared.cachedImage(forKey: memKey, maxPixelSize: 320) {
             return cached
         }
-        guard let data = imageData, let img = UIImage(data: data) else { return nil }
-        Self.decodeCache.setObject(img, forKey: id as NSString)
+        guard let data = imageData, let img = DiskImageCache.downsample(data: data, maxPixelSize: 320) else { return nil }
+        DiskImageCache.shared.storeInMemory(img, forKey: memKey, maxPixelSize: 320)
         return img
     }
 
+    func loadFullResolutionImage() async -> UIImage? {
+        if let key = diskCacheKey,
+           let full = await DiskImageCache.shared.loadImage(forKey: key, maxPixelSize: nil) {
+            return full
+        }
+        if let data = imageData {
+            return await Task.detached(priority: .userInitiated) {
+                UIImage(data: data)
+            }.value
+        }
+        return uiImage
+    }
+
     static func == (lhs: ChatImageItem, rhs: ChatImageItem) -> Bool {
-        lhs.id == rhs.id
+        lhs.id == rhs.id && lhs.diskCacheKey == rhs.diskCacheKey && lhs.remoteURL == rhs.remoteURL
     }
 }
 
@@ -267,7 +316,7 @@ enum ToolCallStatus: String, Codable {
     case failed
 }
 
-struct ToolCallItem: Identifiable, Equatable {
+struct ToolCallItem: Identifiable, Equatable, Codable {
     let id: String
     var name: String
     var argsSummary: String
@@ -328,13 +377,13 @@ struct ToolCallItem: Identifiable, Equatable {
     }
 }
 
-enum MessageSendStatus: String, Equatable {
+enum MessageSendStatus: String, Equatable, Codable {
     case sending
     case queued
     case failed
 }
 
-struct ChatMessage: Identifiable, Equatable {
+struct ChatMessage: Identifiable, Equatable, Codable {
     let id: String
     var role: ChatRole
     var text: String
@@ -350,7 +399,14 @@ struct ChatMessage: Identifiable, Equatable {
     var sendStatus: MessageSendStatus?
     var sendStatusDetail: String?
     var submissionId: String?
+    var admissionId: String?
     var attachmentRefs: [OutboxAttachmentRef]
+
+    enum CodingKeys: String, CodingKey {
+        case id, role, text, reasoning, toolCalls, timestamp
+        case tokenCount, errorMessage, images, durationSeconds
+        case submissionId, admissionId, attachmentRefs
+    }
 
     init(
         id: String = UUID().uuidString,
@@ -368,6 +424,7 @@ struct ChatMessage: Identifiable, Equatable {
         sendStatus: MessageSendStatus? = nil,
         sendStatusDetail: String? = nil,
         submissionId: String? = nil,
+        admissionId: String? = nil,
         attachmentRefs: [OutboxAttachmentRef] = []
     ) {
         self.id = id
@@ -385,7 +442,46 @@ struct ChatMessage: Identifiable, Equatable {
         self.sendStatus = sendStatus
         self.sendStatusDetail = sendStatusDetail
         self.submissionId = submissionId
+        self.admissionId = admissionId
         self.attachmentRefs = attachmentRefs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.role = try c.decode(ChatRole.self, forKey: .role)
+        self.text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        self.reasoning = try c.decodeIfPresent(String.self, forKey: .reasoning) ?? ""
+        self.toolCalls = try c.decodeIfPresent([ToolCallItem].self, forKey: .toolCalls) ?? []
+        self.timestamp = try c.decodeIfPresent(Date.self, forKey: .timestamp) ?? Date()
+        self.isStreaming = false
+        self.tokenCount = try c.decodeIfPresent(Int.self, forKey: .tokenCount)
+        self.errorMessage = try c.decodeIfPresent(String.self, forKey: .errorMessage)
+        self.images = try c.decodeIfPresent([ChatImageItem].self, forKey: .images) ?? []
+        self.durationSeconds = try c.decodeIfPresent(Double.self, forKey: .durationSeconds)
+        self.startedAt = nil
+        self.sendStatus = nil
+        self.sendStatusDetail = nil
+        self.submissionId = try c.decodeIfPresent(String.self, forKey: .submissionId)
+        self.admissionId = try c.decodeIfPresent(String.self, forKey: .admissionId)
+        self.attachmentRefs = try c.decodeIfPresent([OutboxAttachmentRef].self, forKey: .attachmentRefs) ?? []
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(role, forKey: .role)
+        try c.encode(text, forKey: .text)
+        try c.encode(reasoning, forKey: .reasoning)
+        try c.encode(toolCalls, forKey: .toolCalls)
+        try c.encode(timestamp, forKey: .timestamp)
+        try c.encodeIfPresent(tokenCount, forKey: .tokenCount)
+        try c.encodeIfPresent(errorMessage, forKey: .errorMessage)
+        try c.encode(images, forKey: .images)
+        try c.encodeIfPresent(durationSeconds, forKey: .durationSeconds)
+        try c.encodeIfPresent(submissionId, forKey: .submissionId)
+        try c.encodeIfPresent(admissionId, forKey: .admissionId)
+        try c.encode(attachmentRefs, forKey: .attachmentRefs)
     }
 
     var hasProcess: Bool {
@@ -395,6 +491,37 @@ struct ChatMessage: Identifiable, Equatable {
     var formattedTime: String {
         SharedDateFormatters.hhmm(timestamp)
     }
+}
+
+// MARK: - Pagination & Session Action Results
+
+struct MessagePageResult {
+    let messages: [ChatMessage]
+    let hasMore: Bool
+    let nextBeforeCursor: String?
+    let rawRowCount: Int
+}
+
+struct SessionForkResult {
+    let sessionId: String
+    let title: String?
+    let cwd: String?
+}
+
+struct PromptSubmitResult {
+    let status: String
+    let admissionId: String?
+    let revision: Int?
+    let executionGeneration: Int?
+
+    var isQueued: Bool {
+        status.lowercased() == "queued"
+    }
+}
+
+struct QueuedPromptReplaceResult {
+    let newAdmissionId: String?
+    let text: String
 }
 
 // MARK: - Telemetry & Usage (Strictly Backend-Verified Values Only)

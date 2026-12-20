@@ -48,6 +48,7 @@ struct NativeChatListView<Content: View>: UIViewControllerRepresentable {
     let onReadingScrollChanged: (Bool) -> Void
     let onContentWidthChanged: (CGFloat) -> Void
     let onBackgroundTap: () -> Void
+    var onNearTop: (() -> Void)? = nil
     @ViewBuilder let content: () -> Content
 
     func makeUIViewController(context: Context) -> ChatScrollViewController<Content> {
@@ -60,6 +61,7 @@ struct NativeChatListView<Content: View>: UIViewControllerRepresentable {
         vc.onReadingScrollChanged = onReadingScrollChanged
         vc.onContentWidthChanged = onContentWidthChanged
         vc.onBackgroundTap = onBackgroundTap
+        vc.onNearTop = onNearTop
         vc.attach(to: handle)
         return vc
     }
@@ -69,6 +71,7 @@ struct NativeChatListView<Content: View>: UIViewControllerRepresentable {
         uiViewController.onReadingScrollChanged = onReadingScrollChanged
         uiViewController.onContentWidthChanged = onContentWidthChanged
         uiViewController.onBackgroundTap = onBackgroundTap
+        uiViewController.onNearTop = onNearTop
         uiViewController.attach(to: handle)
         uiViewController.update(
             rootView: content(),
@@ -114,12 +117,15 @@ final class ChatScrollViewController<Content: View>: UIViewController, UIScrollV
     private var lastBoundsSize: CGSize = .zero
     private var lastContentHeight: CGFloat = 0
     private var lastReportedContentWidth: CGFloat = 0
+    private var hasNotifiedNearTopForCurrentApproach: Bool = false
+    private let nearTopTriggerDistance: CGFloat = 140
     private let initialBackgroundColor: UIColor
 
     var onPinnedChanged: ((Bool) -> Void)?
     var onReadingScrollChanged: ((Bool) -> Void)?
     var onContentWidthChanged: ((CGFloat) -> Void)?
     var onBackgroundTap: (() -> Void)?
+    var onNearTop: (() -> Void)?
 
     init(rootView: Content, horizontalInset: CGFloat, backgroundColor: UIColor) {
         self.hostVC = ChatContentHostingController(rootView: rootView)
@@ -281,6 +287,7 @@ final class ChatScrollViewController<Content: View>: UIViewController, UIScrollV
         if sessionChanged {
             preserveAnchorOnNextResize = false
             isUserInteracting = false
+            hasNotifiedNearTopForCurrentApproach = false
             setReadingScrollActive(false)
             // Cancel any leftover momentum from the previous session without blinking on new_session -> created id
             let isFirstMessagePromotion = (previousSession == "new_session" && !previousSession.isEmpty)
@@ -526,6 +533,19 @@ final class ChatScrollViewController<Content: View>: UIViewController, UIScrollV
         }
         if !isProgrammaticAnimating && (isUserInteracting || scrollView.isDragging || scrollView.isDecelerating) {
             setPinnedToBottom(distanceFromBottom <= pinThreshold)
+            let distFromTop = scrollView.contentOffset.y - minOffsetY
+            if hasPerformedInitialScroll && !isPinnedToBottom && maxOffsetY > minOffsetY + 24 {
+                if distFromTop <= nearTopTriggerDistance {
+                    if !hasNotifiedNearTopForCurrentApproach {
+                        hasNotifiedNearTopForCurrentApproach = true
+                        DispatchQueue.main.async { [weak self] in
+                            self?.onNearTop?()
+                        }
+                    }
+                } else if distFromTop > nearTopTriggerDistance + 120 {
+                    hasNotifiedNearTopForCurrentApproach = false
+                }
+            }
         }
     }
 

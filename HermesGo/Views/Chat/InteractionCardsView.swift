@@ -257,10 +257,15 @@ struct ProcessStepDetailSheet: View {
                             if let summary = tool.summary, !summary.isEmpty {
                                 detailBlock(title: "摘要", content: summary)
                             }
-                            if let out = tool.resultText, !out.isEmpty {
+                            let effectiveDiff: String? = {
+                                if let d = tool.inlineDiff, !d.isEmpty { return d }
+                                if let out = tool.resultText, HermesHTTPClient.looksLikeUnifiedDiff(out) { return out }
+                                return nil
+                            }()
+                            if let out = tool.resultText, !out.isEmpty, out != effectiveDiff {
                                 detailBlock(title: "执行输出", content: String(out.prefix(12000)), mono: true)
                             }
-                            if let diff = tool.inlineDiff, !diff.isEmpty {
+                            if let diff = effectiveDiff, !diff.isEmpty {
                                 VStack(alignment: .leading, spacing: 6) {
                                     Text("变更 Diff")
                                         .font(.system(size: 12, weight: .semibold))
@@ -275,7 +280,7 @@ struct ProcessStepDetailSheet: View {
                                     .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(theme.border, lineWidth: 0.7))
                                 }
                             }
-                            if tool.rawArgs.isEmpty && (tool.resultText ?? "").isEmpty && (tool.summary ?? "").isEmpty {
+                            if tool.rawArgs.isEmpty && (tool.resultText ?? "").isEmpty && (tool.summary ?? "").isEmpty && effectiveDiff == nil {
                                 Text("暂无更多详情")
                                     .font(.system(size: 13.5))
                                     .foregroundColor(theme.textTertiary)

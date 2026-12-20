@@ -13,13 +13,30 @@ struct HermesGoApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RootContainerView()
+            AppRootThemeWrapper(store: store, preferences: store.preferences)
                 .environmentObject(store)
+                .environmentObject(store.preferences)
+                .environmentObject(store.navigation)
+                .environmentObject(store.connection)
+                .environmentObject(store.sessionList)
+                .environmentObject(store.timeline)
+                .environmentObject(store.composer)
+                .environmentObject(store.modelConfig)
                 .environmentObject(store.telemetry)
-                .preferredColorScheme(store.colorSchemePreference.colorScheme)
                 .onChange(of: scenePhase) { newPhase in
                     store.handleScenePhase(newPhase)
                 }
         }
+    }
+}
+
+/// Scoped root theme wrapper so `preferredColorScheme` tracks `AppPreferencesStore` cleanly.
+private struct AppRootThemeWrapper: View {
+    let store: AppStore
+    @ObservedObject var preferences: AppPreferencesStore
+
+    var body: some View {
+        RootContainerView()
+            .preferredColorScheme(preferences.colorSchemePreference.colorScheme)
     }
 }

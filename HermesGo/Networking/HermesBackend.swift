@@ -1,0 +1,615 @@
+import Foundation
+
+/// Official Hermes Gateway adapter implementing `AgentBackend` over HTTP + `/api/ws` JSON-RPC 2.0.
+/// Zero server plugins required; preserves 100% of Hermes protocol & auth behavior.
+final class HermesBackend: AgentBackend {
+    let http: HermesHTTPClient
+    let ws: HermesWebSocketClient
+
+    let capabilities: BackendCapabilities = .hermesDefault
+
+    init(http: HermesHTTPClient = HermesHTTPClient(), ws: HermesWebSocketClient = HermesWebSocketClient()) {
+        self.http = http
+        self.ws = ws
+    }
+
+    var isConnected: Bool { ws.isConnected }
+
+    var authCookies: [HTTPCookie] {
+        http.session.configuration.httpCookieStorage?.cookies ?? []
+    }
+
+    var authBearerToken: String? {
+        http.bearerToken.isEmpty ? nil : http.bearerToken
+    }
+
+    var onEvent: ((_ type: String, _ sessionId: String?, _ executionGeneration: Int?, _ payload: [String: Any]) -> Void)? {
+        get { ws.onEvent }
+        set { ws.onEvent = newValue }
+    }
+
+    var onServerRequest: ((_ rpcId: AnyCodableValue, _ method: String, _ params: [String: Any]) -> Void)? {
+        get { ws.onServerRequest }
+        set { ws.onServerRequest = newValue }
+    }
+
+    var onDisconnect: ((_ error: Error?, _ reason: String) -> Void)? {
+        get { ws.onDisconnect }
+        set { ws.onDisconnect = newValue }
+    }
+
+    var onLatencyMeasured: ((_ ms: Int) -> Void)? {
+        get { ws.onLatencyMeasured }
+        set { ws.onLatencyMeasured = newValue }
+    }
+
+    var onPingSample: ((_ ok: Bool, _ rttMs: Int?, _ isAppLayer: Bool) -> Void)? {
+        get { ws.onPingSample }
+        set { ws.onPingSample = newValue }
+    }
+
+    // MARK: - Connection & Diagnostics
+
+    func testConnection(profile: ServerProfile, secret: String) async throws -> (version: String, latencyMs: Int, authRequired: Bool) {
+        guard let url = profile.normalizedBaseURL else {
+            throw HermesHTTPError.invalidURL
+        }
+        let tempClient = HermesHTTPClient()
+        tempClient.configure(baseURL: url, authMode: profile.authMode, secret: secret, profileName: profile.profileName)
+        let (health, ms) = try await tempClient.checkHealth(overrideBaseURL: url)
+        let authRequired = health.authRequired ?? false
+        if authRequired {
+            switch profile.authMode {
+            case .password:
+                let providers = (try? await tempClient.fetchAuthProviders()) ?? []
+                let pwProvider = providers.first(where: { $0.supportsPassword == true })?.name ?? "basic"
+                try await tempClient.loginWithPassword(provider: pwProvider, username: profile.username, password: secret)
+                _ = try await tempClient.checkMe()
+            case .bearerToken:
+                _ = try await tempClient.checkMe()
+            case .none:
+                throw HermesHTTPError.unauthorized
+            }
+        }
+        return (health.displayVersion ?? health.version ?? "ok", ms, authRequired)
+    }
+
+    func connect(
+        profile: ServerProfile,
+        baseURL: URL,
+        secret: String,
+        reuseAuthCookie: Bool,
+        isInBackground: Bool
+    ) async throws -> BackendConnectionHandshake {
+        http.configure(baseURL: baseURL, authMode: profile.authMode, secret: secret, profileName: profile.profileName)
+        let (health, ms) = try await http.checkHealth(timeout: 6)
+        let version = health.displayVersion ?? health.version ?? ""
+        let commit = String((health.commit ?? "").prefix(7))
+        let authRequired = health.authRequired ?? false
+        var wsTicket: String? = nil
+        var userDisplay: String? = nil
+        var hasCookie = reuseAuthCookie
+
+        if authRequired {
+            if profile.authMode == .password {
+                if reuseAuthCookie {
+                    if let reused = try? await http.mintWSTicket() {
+                        wsTicket = reused
+                        AppLogger.shared.net("Conn", "reused existing session cookie for ws-ticket")
+                    }
+                }
+                if wsTicket == nil {
+                    let providers = (try? await http.fetchAuthProviders()) ?? []
+                    let pwProvider = providers.first(where: { $0.supportsPassword == true })?.name ?? "basic"
+                    try await http.loginWithPassword(provider: pwProvider, username: profile.username, password: secret)
+                    hasCookie = true
+                    if let me = try? await http.checkMe() {
+                        userDisplay = me.displayName ?? me.userId ?? profile.username
+                    }
+                    wsTicket = try await http.mintWSTicket()
+                }
+            } else if profile.authMode == .bearerToken {
+                if let me = try? await http.checkMe() {
+                    userDisplay = me.displayName ?? me.userId ?? "Token"
+                }
+                wsTicket = try await http.mintWSTicket()
+            }
+        }
+
+        try ws.connect(
+            baseURL: baseURL,
+            ticket: wsTicket,
+            bearerToken: (profile.authMode == .bearerToken) ? secret : nil
+        )
+        ws.setPausedForBackground(isInBackground)
+
+        return BackendConnectionHandshake(
+            version: version,
+            commit: commit,
+            latencyMs: ms,
+            userDisplay: userDisplay,
+            hasAuthCookie: hasCookie
+        )
+    }
+
+    func disconnect(notify: Bool, clearCookies: Bool) {
+        if clearCookies {
+            http.clearCookies()
+        }
+        ws.disconnect(notify: notify)
+    }
+
+    func setPausedForBackground(_ paused: Bool) {
+        ws.setPausedForBackground(paused)
+    }
+
+    func sendProtocolPing(timeoutSeconds: Double) async throws -> Int {
+        try await ws.sendProtocolPing(timeoutSeconds: timeoutSeconds)
+    }
+
+    func advertiseClientCapabilities(appVersion: String) async {
+        _ = try? await ws.request(method: "client.capabilities", params: [
+            "server_requests": true,
+            "client": [
+                "name": "hermesgo",
+                "version": appVersion,
+                "kind": "mobile"
+            ]
+        ], timeoutSeconds: 8)
+        _ = try? await ws.request(method: "runtime.describe", params: [:], timeoutSeconds: 8)
+    }
+
+    func measureDiagnostics(baseURL: URL?, channel: NetworkChannelKind, isVPNActive: Bool) async -> LiveDiagnosticResult {
+        AppLogger.shared.net("Diag", "starting 4-way live network probe (channel=\(channel.rawValue) vpn=\(isVPNActive))")
+
+        var wsSpaced: [Int] = []
+        var wsSpacedErr: String? = nil
+        var wsBurst: [Int] = []
+        var wsBurstErr: String? = nil
+        var rpcSpaced: [Int] = []
+        var rpcSpacedErr: String? = nil
+
+        if ws.isConnected {
+            do {
+                wsSpaced = try await ws.measureWSPing(samples: 5, spacingMs: 120, timeoutSeconds: 3.0)
+            } catch {
+                wsSpacedErr = error.localizedDescription
+            }
+
+            do {
+                wsBurst = try await ws.measureWSPing(samples: 5, spacingMs: 0, timeoutSeconds: 3.0)
+            } catch {
+                wsBurstErr = error.localizedDescription
+            }
+
+            do {
+                rpcSpaced = try await ws.measureRPCPing(samples: 5, spacingMs: 120, timeoutSeconds: 4.0)
+            } catch {
+                rpcSpacedErr = error.localizedDescription
+            }
+        } else {
+            wsSpacedErr = "未连接"
+            wsBurstErr = "未连接"
+            rpcSpacedErr = "未连接"
+        }
+
+        var tcpDirect: [Int] = []
+        var tcpDirectErr: String? = nil
+        if let url = baseURL, let host = url.host, !host.isEmpty {
+            let port = UInt16(url.port ?? (url.scheme?.lowercased() == "https" ? 443 : 80))
+            do {
+                tcpDirect = try await HermesWebSocketClient.measureDirectTCP(host: host, port: port, samples: 5, spacingMs: 120, timeoutSeconds: 3.0)
+            } catch {
+                tcpDirectErr = error.localizedDescription
+            }
+        } else {
+            tcpDirectErr = "地址无效"
+        }
+
+        let res = LiveDiagnosticResult(
+            measuredAt: Date(),
+            wsSpacedSamples: wsSpaced,
+            wsSpacedError: wsSpacedErr,
+            wsBurstSamples: wsBurst,
+            wsBurstError: wsBurstErr,
+            rpcSpacedSamples: rpcSpaced,
+            rpcSpacedError: rpcSpacedErr,
+            tcpDirectSamples: tcpDirect,
+            tcpDirectError: tcpDirectErr
+        )
+        AppLogger.shared.net("Diag", "done ws120=\(wsSpaced) ws0=\(wsBurst) rpc120=\(rpcSpaced) tcp120=\(tcpDirect)")
+        if let e = wsSpacedErr ?? wsBurstErr ?? rpcSpacedErr ?? tcpDirectErr {
+            AppLogger.shared.warn("Diag", "probe error: \(e)")
+        }
+        return res
+    }
+
+    // MARK: - Sessions & Workspaces
+
+    func fetchWorkspaces() async throws -> (options: [WorkspaceOption], defaultCwd: String) {
+        try await http.fetchWorkspaces()
+    }
+
+    func fetchSessions(archived: String, limit: Int, offset: Int) async throws -> [SessionSummary] {
+        try await http.fetchSessions(archived: archived, limit: limit, offset: offset)
+    }
+
+    func fetchMessagesPage(sessionId: String, limit: Int, beforeCursor: String?, offset: Int) async throws -> MessagePageResult {
+        try await http.fetchSessionMessagesPage(sessionId: sessionId, limit: limit, beforeCursor: beforeCursor, offset: offset)
+    }
+
+    func fetchActiveSessionStatuses(profileName: String?, currentSessionId: String?) async -> [[String: Any]]? {
+        guard ws.isConnected else { return nil }
+        var params: [String: Any] = [:]
+        if let profile = profileName, !profile.isEmpty { params["profile"] = profile }
+        if let sel = currentSessionId { params["current_session_id"] = sel }
+        guard let res = try? await ws.request(method: "session.active_list", params: params, timeoutSeconds: 8, quietLog: true) else {
+            return nil
+        }
+        return res["sessions"] as? [[String: Any]]
+    }
+
+    func createSession(
+        cwd: String?,
+        model: String?,
+        provider: String?,
+        reasoning: String?,
+        profileName: String?
+    ) async throws -> SessionCreateResult {
+        var params: [String: Any] = [
+            "request_id": UUID().uuidString.lowercased(),
+            "source": "gui"
+        ]
+        if let cwd = cwd, !cwd.isEmpty {
+            params["cwd"] = cwd
+            params["cwd_explicit"] = true
+        }
+        if let model = model, !model.isEmpty { params["model"] = model }
+        if let provider = provider, !provider.isEmpty { params["provider"] = provider }
+        if let reasoning = reasoning, !reasoning.isEmpty { params["reasoning"] = reasoning }
+        if let profile = profileName, !profile.isEmpty { params["profile"] = profile }
+
+        let res = try await ws.request(method: "session.create", params: params, timeoutSeconds: 30)
+        guard let runtimeId = res["session_id"] as? String else {
+            throw HermesHTTPError.decodingError("创建会话未返回 session_id")
+        }
+        let storedId = (res["stored_session_id"] as? String) ?? runtimeId
+        return SessionCreateResult(
+            runtimeSessionId: runtimeId,
+            storedSessionId: storedId,
+            revision: res["revision"] as? Int,
+            executionGeneration: res["execution_generation"] as? Int,
+            info: res["info"] as? [String: Any]
+        )
+    }
+
+    func resumeSession(sessionId: String, profileName: String?, timeoutSeconds: Double) async throws -> SessionResumeResult {
+        var params: [String: Any] = [
+            "session_id": sessionId,
+            "omit_messages": true
+        ]
+        if let profile = profileName, !profile.isEmpty { params["profile"] = profile }
+        let res = try await ws.request(method: "session.resume", params: params, timeoutSeconds: timeoutSeconds, quietLog: timeoutSeconds <= 12)
+        let runtimeId = (res["session_id"] as? String) ?? sessionId
+        return SessionResumeResult(
+            runtimeSessionId: runtimeId,
+            revision: res["revision"] as? Int,
+            executionGeneration: res["execution_generation"] as? Int,
+            running: res["running"] as? Bool,
+            info: res["info"] as? [String: Any],
+            prompts: (res["prompts"] as? [[String: Any]]) ?? []
+        )
+    }
+
+    func renameSession(sessionId: String, title: String) async throws {
+        try await http.renameSession(sessionId: sessionId, title: title)
+    }
+
+    func deleteSession(sessionId: String) async throws {
+        try await http.deleteSession(sessionId: sessionId)
+    }
+
+    func archiveSession(sessionId: String, archived: Bool) async throws {
+        guard ws.isConnected else { throw AgentBackendError.notConnected }
+        _ = try await ws.request(method: "session.archive", params: [
+            "session_id": sessionId,
+            "archived": archived
+        ])
+    }
+
+    func forkSession(sessionId: String, title: String?, profileName: String?) async throws -> SessionForkResult {
+        do {
+            return try await http.forkSession(sessionId: sessionId, title: title)
+        } catch let httpErr as HermesHTTPError {
+            if case .httpStatus(let code, _) = httpErr, code == 404 || code == 405 || code == 501 {
+                guard ws.isConnected else {
+                    throw AgentBackendError.unsupported("当前 Hermes 服务端版本暂不支持分支会话")
+                }
+                var params: [String: Any] = ["session_id": sessionId]
+                if let title = title, !title.isEmpty { params["title"] = title }
+                if let profile = profileName, !profile.isEmpty { params["profile"] = profile }
+                do {
+                    let res = try await ws.request(method: "session.fork", params: params, timeoutSeconds: 20)
+                    guard let newId = (res["session_id"] as? String) ?? (res["id"] as? String), !newId.isEmpty else {
+                        throw HermesHTTPError.decodingError("未返回新分支会话 ID")
+                    }
+                    return SessionForkResult(
+                        sessionId: newId,
+                        title: res["title"] as? String,
+                        cwd: res["cwd"] as? String
+                    )
+                } catch let wsErr as HermesWSError where wsErr.rpcCode == -32601 {
+                    throw AgentBackendError.unsupported("当前 Hermes 服务端版本暂不支持分支会话")
+                }
+            }
+            throw httpErr
+        }
+    }
+
+    // MARK: - Messaging & Queue Control
+
+    func submitPrompt(
+        runtimeSessionId: String,
+        submissionId: String,
+        text: String,
+        attachments: [OutboxAttachmentRef],
+        profileName: String?
+    ) async throws -> PromptSubmitResult {
+        var params: [String: Any] = [
+            "session_id": runtimeSessionId,
+            "submission_id": submissionId,
+            "text": text
+        ]
+        if !attachments.isEmpty {
+            params["attachments"] = attachments.map { ["path": $0.path, "mime": $0.mime] }
+        }
+        if let profile = profileName, !profile.isEmpty { params["profile"] = profile }
+
+        let res = try await ws.request(method: "prompt.submit", params: params, timeoutSeconds: 30)
+        let status = (res["status"] as? String) ?? "accepted"
+        let admissionId = (res["admission_id"] as? String)
+            ?? (res["queue_id"] as? String)
+            ?? (res["input_id"] as? String)
+        return PromptSubmitResult(
+            status: status,
+            admissionId: admissionId,
+            revision: res["revision"] as? Int,
+            executionGeneration: res["execution_generation"] as? Int
+        )
+    }
+
+    func cancelQueuedPrompt(
+        runtimeSessionId: String,
+        admissionId: String?,
+        submissionId: String?,
+        profileName: String?
+    ) async throws {
+        guard ws.isConnected else { throw AgentBackendError.notConnected }
+        var params: [String: Any] = ["session_id": runtimeSessionId]
+        if let aid = admissionId, !aid.isEmpty { params["admission_id"] = aid }
+        if let sid = submissionId, !sid.isEmpty { params["submission_id"] = sid }
+        if let profile = profileName, !profile.isEmpty { params["profile"] = profile }
+        do {
+            _ = try await ws.request(method: "prompt.cancel", params: params, timeoutSeconds: 15)
+        } catch let wsErr as HermesWSError where wsErr.rpcCode == -32601 {
+            throw AgentBackendError.unsupported("当前 Hermes 服务端版本不支持撤回排队消息")
+        }
+    }
+
+    func replaceQueuedPrompt(
+        runtimeSessionId: String,
+        admissionId: String?,
+        submissionId: String?,
+        newText: String,
+        profileName: String?
+    ) async throws -> QueuedPromptReplaceResult {
+        guard ws.isConnected else { throw AgentBackendError.notConnected }
+        var params: [String: Any] = [
+            "session_id": runtimeSessionId,
+            "text": newText
+        ]
+        if let aid = admissionId, !aid.isEmpty { params["admission_id"] = aid }
+        if let sid = submissionId, !sid.isEmpty { params["submission_id"] = sid }
+        if let profile = profileName, !profile.isEmpty { params["profile"] = profile }
+        do {
+            let res = try await ws.request(method: "prompt.replace_queued", params: params, timeoutSeconds: 15)
+            let nextAid = (res["admission_id"] as? String)
+                ?? (res["new_admission_id"] as? String)
+                ?? admissionId
+            return QueuedPromptReplaceResult(newAdmissionId: nextAid, text: newText)
+        } catch let wsErr as HermesWSError where wsErr.rpcCode == -32601 {
+            throw AgentBackendError.unsupported("当前 Hermes 服务端版本不支持编辑排队消息")
+        }
+    }
+
+    func interruptSession(runtimeSessionId: String, executionGeneration: Int, profileName: String?) async throws -> Int? {
+        var params: [String: Any] = [
+            "session_id": runtimeSessionId,
+            "execution_generation": executionGeneration
+        ]
+        if let profile = profileName, !profile.isEmpty { params["profile"] = profile }
+        let res = try await ws.request(method: "session.interrupt", params: params, timeoutSeconds: 10)
+        return res["execution_generation"] as? Int
+    }
+
+    func executeSlashCommand(runtimeSessionId: String, command: String, profileName: String?) async throws -> String {
+        var params: [String: Any] = [
+            "session_id": runtimeSessionId,
+            "command": command
+        ]
+        if let profile = profileName, !profile.isEmpty { params["profile"] = profile }
+        let res = try await ws.request(method: "slash.exec", params: params, timeoutSeconds: 30)
+        return (res["output"] as? String)
+            ?? (res["message"] as? String)
+            ?? (res["notice"] as? String)
+            ?? "指令已执行"
+    }
+
+    // MARK: - Media
+
+    func uploadImage(data: Data, filename: String, mimeType: String) async throws -> String {
+        try await http.uploadChatImage(data: data, filename: filename, mimeType: mimeType)
+    }
+
+    func fetchImageData(from urlString: String, sessionId: String?) async throws -> Data {
+        try await http.fetchImageData(from: urlString, sessionId: sessionId)
+    }
+
+    // MARK: - Models & Config
+
+    func fetchModelOptions(refresh: Bool) async throws -> ModelOptionsResponse {
+        try await http.fetchModelOptions(refresh: refresh)
+    }
+
+    func fetchUIPreferences() async throws -> UIPreferencesModelConfig {
+        try await http.fetchUIPreferences()
+    }
+
+    func setDefaultModel(provider: String, model: String) async throws {
+        try await http.setDefaultModel(provider: provider, model: model)
+    }
+
+    func mutateSessionModel(
+        runtimeSessionId: String,
+        provider: String,
+        model: String,
+        reasoning: String?,
+        expectedRevision: Int,
+        expectedGeneration: Int,
+        profileName: String?
+    ) async throws -> (revision: Int, generation: Int) {
+        var payload: [String: Any] = ["model": model]
+        if !provider.isEmpty { payload["provider"] = provider }
+        if let reasoning = reasoning, !reasoning.isEmpty { payload["reasoning"] = reasoning }
+
+        var attempt = 0
+        var rev = expectedRevision
+        var gen = expectedGeneration
+        while true {
+            var params: [String: Any] = [
+                "session_id": runtimeSessionId,
+                "request_id": UUID().uuidString.lowercased(),
+                "expected_revision": rev,
+                "expected_generation": gen,
+                "operation": "model",
+                "payload": payload
+            ]
+            if let profile = profileName, !profile.isEmpty { params["profile"] = profile }
+            do {
+                let res = try await ws.request(method: "session.mutate", params: params, timeoutSeconds: 20)
+                let newRev = (res["revision"] as? Int) ?? (rev + 1)
+                let newGen = (res["execution_generation"] as? Int) ?? gen
+                return (newRev, newGen)
+            } catch let wsErr as HermesWSError where wsErr.rpcCode == -32601 {
+                // Fallback for older standalone serve backends
+                var value = model
+                if !provider.isEmpty { value += " --provider \(provider)" }
+                if let reasoning = reasoning, !reasoning.isEmpty { value += " --reasoning \(reasoning)" }
+                var legacyParams: [String: Any] = [
+                    "key": "model",
+                    "value": value,
+                    "session_id": runtimeSessionId,
+                    "confirm_expensive_model": true
+                ]
+                if let profile = profileName, !profile.isEmpty { legacyParams["profile"] = profile }
+                _ = try await ws.request(method: "config.set", params: legacyParams, timeoutSeconds: 20)
+                return (rev, gen)
+            } catch let wsErr as HermesWSError where attempt == 0 {
+                let reason = wsErr.rpcMeta?.reason ?? ""
+                if (reason == "revision_conflict" || reason == "stale_generation"),
+                   let freshRev = wsErr.rpcMeta?.revision {
+                    attempt += 1
+                    rev = freshRev
+                    if let freshGen = wsErr.rpcMeta?.executionGeneration { gen = freshGen }
+                    continue
+                }
+                throw wsErr
+            }
+        }
+    }
+
+    func setReasoningEffort(runtimeSessionId: String, effort: String, profileName: String?) async throws {
+        var params: [String: Any] = [
+            "key": "reasoning",
+            "value": effort,
+            "session_id": runtimeSessionId
+        ]
+        if let profile = profileName, !profile.isEmpty { params["profile"] = profile }
+        _ = try await ws.request(method: "config.set", params: params, timeoutSeconds: 10)
+    }
+
+    func setApprovalMode(mode: String, profileName: String?) async throws {
+        var params: [String: Any] = [
+            "key": "approvals.mode",
+            "value": mode
+        ]
+        if let profile = profileName, !profile.isEmpty { params["profile"] = profile }
+        _ = try await ws.request(method: "config.set", params: params, timeoutSeconds: 10)
+    }
+
+    // MARK: - Approvals & Clarify
+
+    func respondApproval(request: PendingApprovalRequest, choice: String, fallbackGeneration: Int, profileName: String?) async {
+        if let promptId = request.promptId {
+            var params: [String: Any] = [
+                "session_id": request.sessionId,
+                "execution_generation": request.executionGeneration ?? fallbackGeneration,
+                "prompt_id": promptId,
+                "choice": choice
+            ]
+            if let profile = profileName, !profile.isEmpty { params["profile"] = profile }
+            _ = try? await ws.request(method: "approval.respond", params: params, timeoutSeconds: 15)
+        } else if let rpcId = request.rpcId {
+            await ws.respondToServerRequest(rpcId: rpcId, result: ["choice": choice])
+        }
+    }
+
+    func respondClarify(request: PendingClarifyRequest, answers: [String: String], fallbackGeneration: Int, profileName: String?) async {
+        if let promptId = request.promptId {
+            let combinedAnswer: String
+            if request.questions.count <= 1 {
+                let firstQid = request.questions.first?.qid ?? ""
+                combinedAnswer = answers[firstQid] ?? answers.values.first ?? ""
+            } else {
+                combinedAnswer = request.questions.compactMap { q -> String? in
+                    guard let val = answers[q.qid]?.trimmingCharacters(in: .whitespacesAndNewlines), !val.isEmpty else { return nil }
+                    return "\(q.question): \(val)"
+                }.joined(separator: "\n")
+            }
+            var params: [String: Any] = [
+                "session_id": request.sessionId,
+                "execution_generation": request.executionGeneration ?? fallbackGeneration,
+                "prompt_id": promptId,
+                "answer": combinedAnswer
+            ]
+            if request.questions.count > 1 || answers.count > 1 {
+                params["answers"] = answers
+            }
+            if let profile = profileName, !profile.isEmpty { params["profile"] = profile }
+            _ = try? await ws.request(method: "clarify.respond", params: params, timeoutSeconds: 15)
+        } else if let rpcId = request.rpcId {
+            await ws.respondToServerRequest(rpcId: rpcId, result: [
+                "answers": answers,
+                "outcome": "submitted"
+            ])
+        }
+    }
+
+    func respondErrorToServerRequest(rpcId: AnyCodableValue, code: Int, message: String) async {
+        await ws.respondErrorToServerRequest(rpcId: rpcId, code: code, message: message)
+    }
+
+    // MARK: - Cron
+
+    func fetchCronJobs() async throws -> [CronJobItem] {
+        try await http.fetchCronJobs()
+    }
+
+    func setCronPaused(jobId: String, paused: Bool) async throws {
+        try await http.setCronPaused(jobId: jobId, paused: paused)
+    }
+
+    func triggerCronJob(jobId: String) async throws {
+        try await http.triggerCronJob(jobId: jobId)
+    }
+}

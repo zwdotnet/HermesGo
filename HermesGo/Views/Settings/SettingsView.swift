@@ -4,12 +4,16 @@ import SwiftUI
 
 struct SettingsView: View {
     @EnvironmentObject var store: AppStore
+    @EnvironmentObject var preferences: AppPreferencesStore
+    @EnvironmentObject var connection: ConnectionStore
     @EnvironmentObject var telemetry: NetworkTelemetry
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.presentationMode) private var presentationMode
+    @State private var cacheSizeText: String = ""
+    @State private var showClearCacheConfirm: Bool = false
 
     private var theme: AppTheme {
-        AppTheme(isDark: colorScheme == .dark, typography: store.typography)
+        AppTheme(isDark: colorScheme == .dark, typography: preferences.typography)
     }
 
     var body: some View {
@@ -23,7 +27,7 @@ struct SettingsView: View {
                                 settingsRow(
                                     icon: "server.rack",
                                     title: "设备管理",
-                                    subtitle: "\(store.servers.count) 台已保存主机 · 添加、切换与配置",
+                                    subtitle: "\(connection.servers.count) 台已保存主机 · 添加、切换与配置",
                                     showChevron: true
                                 )
                             }
@@ -49,18 +53,18 @@ struct SettingsView: View {
                                     Text("主题模式")
                                         .font(theme.font(16, weight: .medium, scalable: false))
                                         .foregroundColor(theme.textPrimary)
-                                    Text("当前：\(store.colorSchemePreference.displayName)")
+                                    Text("当前：\(preferences.colorSchemePreference.displayName)")
                                         .font(.system(size: 13))
                                         .foregroundColor(theme.textSecondary)
                                 }
                                 Spacer()
                                 Picker("", selection: Binding(
-                                    get: { store.colorSchemePreference },
+                                    get: { preferences.colorSchemePreference },
                                     set: { newValue in
-                                        guard newValue != store.colorSchemePreference else { return }
+                                        guard newValue != preferences.colorSchemePreference else { return }
                                         Haptic.selection()
                                         ThemeRevealAnimator.shared.reveal(from: nil) {
-                                            store.colorSchemePreference = newValue
+                                            preferences.colorSchemePreference = newValue
                                         }
                                     }
                                 )) {
@@ -94,11 +98,11 @@ struct SettingsView: View {
 
                                 HStack(spacing: 6) {
                                     ForEach(FontScaleLevel.allCases) { level in
-                                        let active = (store.fontScaleLevel == level)
+                                        let active = (preferences.fontScaleLevel == level)
                                         Button {
                                             Haptic.selection()
                                             withAnimation(MotionCurves.control) {
-                                                store.fontScaleLevel = level
+                                                preferences.fontScaleLevel = level
                                             }
                                         } label: {
                                             Text(level.displayName)
@@ -173,7 +177,7 @@ struct SettingsView: View {
                                         .lineLimit(1)
                                 }
                                 Spacer()
-                                Picker("", selection: $store.fontStyle) {
+                                Picker("", selection: $preferences.fontStyle) {
                                     ForEach(AppFontStyle.allCases) { style in
                                         Text(style.displayName).tag(style)
                                     }
@@ -190,7 +194,7 @@ struct SettingsView: View {
                                 icon: "moon.stars",
                                 title: "OLED 暗色字重降档",
                                 subtitle: "深色减轻一档笔画，文字更锐利",
-                                isOn: $store.oledWeightStepDown
+                                isOn: $preferences.oledWeightStepDown
                             )
                         }
 
@@ -199,7 +203,7 @@ struct SettingsView: View {
                                 icon: "sun.max",
                                 title: "屏幕常亮",
                                 subtitle: "使用时保持不自动熄屏",
-                                isOn: $store.keepScreenAwake
+                                isOn: $preferences.keepScreenAwake
                             )
 
                             groupDivider
@@ -208,11 +212,11 @@ struct SettingsView: View {
                                 icon: "return",
                                 title: "回车发送",
                                 subtitle: "按下键盘回车键直接发送消息",
-                                isOn: $store.enterToSend
+                                isOn: $preferences.enterToSend
                             )
                         }
 
-                        settingsGroup(title: "诊断与日志") {
+                        settingsGroup(title: "诊断与缓存") {
                             NavigationLink(destination: NetworkReportContentView()) {
                                 settingsRow(
                                     icon: "waveform.path.ecg",
@@ -231,6 +235,21 @@ struct SettingsView: View {
                                     title: "运行与崩溃日志",
                                     subtitle: "查看、复制与导出脱敏日志及崩溃堆栈（支持巨魔/文件提取）",
                                     showChevron: true
+                                )
+                            }
+                            .buttonStyle(.plain)
+
+                            groupDivider
+
+                            Button {
+                                Haptic.light()
+                                showClearCacheConfirm = true
+                            } label: {
+                                settingsRow(
+                                    icon: "internaldrive",
+                                    title: "清理离线缓存",
+                                    subtitle: cacheSizeText.isEmpty ? "本地 SQLite 会话与图片缓存（保留收藏）" : "当前占用 \(cacheSizeText) · 清理后保留消息收藏",
+                                    showChevron: false
                                 )
                             }
                             .buttonStyle(.plain)
@@ -267,10 +286,29 @@ struct SettingsView: View {
             }
         }
         .navigationViewStyle(.stack)
+        .onAppear {
+            refreshCacheSize()
+        }
+        .alert("清理离线缓存？", isPresented: $showClearCacheConfirm) {
+            Button("清理", role: .destructive) {
+                store.clearLocalCache()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                    refreshCacheSize()
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将清空本地 SQLite 历史缓存与图片磁盘缓存，已收藏的消息书签会保留。")
+        }
+    }
+
+    private func refreshCacheSize() {
+        let total = LocalCacheDatabase.shared.databaseFileSizeBytes() + DiskImageCache.shared.diskUsageBytes()
+        cacheSizeText = ByteCountFormatter.string(fromByteCount: Int64(total), countStyle: .file)
     }
 
     private var aboutSubtitle: String {
-        let ver = store.serverVersion.isEmpty ? "未连接" : "v\(store.serverVersion)"
+        let ver = connection.serverVersion.isEmpty ? "未连接" : "v\(connection.serverVersion)"
         let lat = telemetry.latencyMs.map { " · \($0) ms" } ?? ""
         return "iOS 15+ 原生客户端 · 后端 \(ver)\(lat)"
     }
@@ -360,12 +398,14 @@ struct SettingsView: View {
 
 struct ServerManagementView: View {
     @EnvironmentObject var store: AppStore
+    @EnvironmentObject var connection: ConnectionStore
+    @EnvironmentObject var preferences: AppPreferencesStore
     @Environment(\.colorScheme) private var colorScheme
     @State private var editingServer: ServerProfile?
     @State private var showAddSheet: Bool = false
 
     private var theme: AppTheme {
-        AppTheme(isDark: colorScheme == .dark, typography: store.typography)
+        AppTheme(isDark: colorScheme == .dark, typography: preferences.typography)
     }
 
     var body: some View {
@@ -373,7 +413,7 @@ struct ServerManagementView: View {
             theme.groupedBackground.ignoresSafeArea()
             ScrollView {
                 VStack(spacing: 12) {
-                    if store.servers.isEmpty {
+                    if connection.servers.isEmpty {
                         VStack(spacing: 10) {
                             Image(systemName: "server.rack")
                                 .font(.system(size: 36))
@@ -385,11 +425,11 @@ struct ServerManagementView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.top, 80)
                     } else {
-                        ForEach(store.servers) { server in
-                            let isActive = server.id == store.activeServerId
+                        ForEach(connection.servers) { server in
+                            let isActive = server.id == connection.activeServerId
                             HStack(spacing: 12) {
                                 Circle()
-                                    .fill(isActive && store.connectionState.isConnected ? theme.onlineGreen : theme.textTertiary.opacity(0.4))
+                                    .fill(isActive && connection.connectionState.isConnected ? theme.onlineGreen : theme.textTertiary.opacity(0.4))
                                     .frame(width: 9, height: 9)
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(server.name)
@@ -437,10 +477,14 @@ struct ServerManagementView: View {
         .sheet(isPresented: $showAddSheet) {
             ServerSetupView(editingProfile: nil)
                 .environmentObject(store)
+                .environmentObject(preferences)
+                .environmentObject(connection)
         }
         .sheet(item: $editingServer) { server in
             ServerSetupView(editingProfile: server)
                 .environmentObject(store)
+                .environmentObject(preferences)
+                .environmentObject(connection)
         }
     }
 }
@@ -449,6 +493,7 @@ struct ServerManagementView: View {
 
 struct ServerSetupView: View {
     @EnvironmentObject var store: AppStore
+    @EnvironmentObject var preferences: AppPreferencesStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.presentationMode) private var presentationMode
 
@@ -465,7 +510,7 @@ struct ServerSetupView: View {
     @State private var testSucceeded: Bool = false
 
     private var theme: AppTheme {
-        AppTheme(isDark: colorScheme == .dark, typography: store.typography)
+        AppTheme(isDark: colorScheme == .dark, typography: preferences.typography)
     }
 
     var body: some View {
@@ -702,10 +747,12 @@ struct CronJobsView: View {
 
 struct CronJobsContentView: View {
     @EnvironmentObject var store: AppStore
+    @EnvironmentObject var modelConfig: ModelConfigStore
+    @EnvironmentObject var preferences: AppPreferencesStore
     @Environment(\.colorScheme) private var colorScheme
 
     private var theme: AppTheme {
-        AppTheme(isDark: colorScheme == .dark, typography: store.typography)
+        AppTheme(isDark: colorScheme == .dark, typography: preferences.typography)
     }
 
     var body: some View {
@@ -713,11 +760,11 @@ struct CronJobsContentView: View {
             theme.groupedBackground.ignoresSafeArea()
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(spacing: 12) {
-                    if store.isLoadingCron && store.cronJobs.isEmpty {
+                    if modelConfig.isLoadingCron && modelConfig.cronJobs.isEmpty {
                         ProgressView()
                             .frame(maxWidth: .infinity)
                             .padding(.top, 80)
-                    } else if store.cronJobs.isEmpty {
+                    } else if modelConfig.cronJobs.isEmpty {
                         VStack(spacing: 10) {
                             Image(systemName: "clock")
                                 .font(.system(size: 34))
@@ -729,7 +776,7 @@ struct CronJobsContentView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.top, 100)
                     } else {
-                        ForEach(store.cronJobs) { job in
+                        ForEach(modelConfig.cronJobs) { job in
                             VStack(alignment: .leading, spacing: 10) {
                                 HStack(alignment: .top, spacing: 10) {
                                     VStack(alignment: .leading, spacing: 4) {

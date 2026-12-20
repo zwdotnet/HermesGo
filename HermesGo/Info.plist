@@ -41,8 +41,12 @@
 	<string>HermesGo 需要访问相机以拍照发送给 Hermes Agent。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>HermesGo 需要访问本地网络以连接您自托管的 Hermes NAS 服务。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>HermesGo 需要访问麦克风以进行语音输入。</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>HermesGo 需要访问相册以选择图片发送给 Hermes Agent。</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>HermesGo 使用设备端语音识别将您的口述内容转为对话文本。</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
