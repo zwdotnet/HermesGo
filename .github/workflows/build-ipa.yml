@@ -7,6 +7,16 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS runner label"
+        required: false
+        default: "macos-15-intel"
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-15
+          - macos-26
 
 permissions:
   contents: write
@@ -14,7 +24,7 @@ permissions:
 jobs:
   build-ipa:
     name: Build Unsigned IPA (iOS 15.0+ / TrollStore)
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -90,7 +100,7 @@ jobs:
   ui-screenshots:
     name: Simulator UI Verification & Screenshots
     if: "!startsWith(github.ref, 'refs/tags/')"
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
