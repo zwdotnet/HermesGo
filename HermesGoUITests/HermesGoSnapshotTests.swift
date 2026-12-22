@@ -29,13 +29,20 @@ final class HermesGoSnapshotTests: XCTestCase {
         capture("01_chat_dark_typography")
 
         // 2. Scroll up to verify collapsed summary text ("已完成，共12步，用时1分24秒") & ↓ button appears
-        app.swipeDown()
         let scrollBtn = app.buttons["scroll_to_bottom_button"]
+        let toggleBtn = app.buttons["process_group_toggle"]
+        for _ in 0..<2 {
+            let startCoord = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25))
+            let endCoord = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.66))
+            startCoord.press(forDuration: 0.05, thenDragTo: endCoord)
+            if scrollBtn.waitForExistence(timeout: 3), toggleBtn.exists {
+                break
+            }
+        }
         XCTAssertTrue(scrollBtn.waitForExistence(timeout: 4), "Scroll-to-bottom pill should appear when scrolled up")
         capture("02_chat_dark_process_summary")
 
         // 3. Tap process group toggle and verify summary bar stays anchored while content expands upward
-        let toggleBtn = app.buttons["process_group_toggle"]
         if toggleBtn.waitForExistence(timeout: 4) {
             let yBefore = toggleBtn.frame.minY
             toggleBtn.tap()
