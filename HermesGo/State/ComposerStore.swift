@@ -2,7 +2,7 @@ import Foundation
 import UIKit
 
 /// Strictly isolated composer input, draft persistence, staged image uploads, and voice input domain.
-/// Keystrokes here ONLY re-evaluate `ComposerBarView` — `NativeChatListView`, `SidebarDrawerView`,
+/// Keystrokes here ONLY re-evaluate `ComposerBarView` — `VirtualizedChatListView`, `SidebarDrawerView`,
 /// and `RootContainerView` receive ZERO redraws while typing.
 @MainActor
 final class ComposerStore: ObservableObject {
