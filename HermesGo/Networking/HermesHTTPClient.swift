@@ -1,3 +1,4 @@
+import AgentAppCore
 import Foundation
 
 enum HermesHTTPError: LocalizedError {
@@ -17,12 +18,16 @@ enum HermesHTTPError: LocalizedError {
         case .networkError(let msg): return "网络连接失败: \(msg)"
         }
     }
-}
 
-struct UIPreferencesModelConfig {
-    let visibleModelKeys: Set<String>?
-    let knownModelKeys: Set<String>?
-    let modelEffortPresets: [String: String]
+    var asBackendError: AgentBackendError {
+        switch self {
+        case .invalidURL: return .invalidURL
+        case .unauthorized: return .unauthorized(errorDescription ?? "")
+        case .httpStatus(let code, let detail): return .httpStatus(code, detail)
+        case .decodingError(let msg): return .decodingError(msg)
+        case .networkError(let msg): return .networkError(msg)
+        }
+    }
 }
 
 final class HermesHTTPClient {
@@ -609,7 +614,7 @@ final class HermesHTTPClient {
                     if let explicitDiff = row["inline_diff"] as? String, !explicitDiff.isEmpty {
                         result[loc.msgIdx].toolCalls[loc.toolIdx].inlineDiff = explicitDiff
                         result[loc.msgIdx].toolCalls[loc.toolIdx].resultText = contentText
-                    } else if Self.looksLikeUnifiedDiff(contentText) {
+                    } else if ToolPayloadFormatter.looksLikeUnifiedDiff(contentText) {
                         result[loc.msgIdx].toolCalls[loc.toolIdx].inlineDiff = contentText
                     } else {
                         result[loc.msgIdx].toolCalls[loc.toolIdx].resultText = contentText
@@ -658,7 +663,7 @@ final class HermesHTTPClient {
                     tools.append(ToolCallItem(
                         id: callId,
                         name: name,
-                        argsSummary: compactArgsSummary(argsStr),
+                        argsSummary: ToolPayloadFormatter.compactArgsSummary(argsStr),
                         rawArgs: argsStr,
                         status: .completed,
                         durationSeconds: nil,
@@ -795,30 +800,5 @@ final class HermesHTTPClient {
             .filter { !$0.isEmpty }
             .joined(separator: "\n")
         return (cleaned, images)
-    }
-
-    static func looksLikeUnifiedDiff(_ text: String) -> Bool {
-        guard text.count >= 24 else { return false }
-        let hasHunk = text.contains("\n@@ ") || text.hasPrefix("@@ ")
-        let hasHeader = (text.contains("--- ") && text.contains("+++ ")) || text.contains("diff --git ")
-        return hasHunk && hasHeader
-    }
-
-    static func compactArgsSummary(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "" }
-        if let data = trimmed.data(using: .utf8),
-           let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            let preferredKeys = ["command", "description", "path", "file_path", "question", "query", "url", "pattern", "message", "code"]
-            for key in preferredKeys {
-                if let val = dict[key] as? String, !val.isEmpty {
-                    let oneLine = val.replacingOccurrences(of: "\n", with: " ")
-                    return String(oneLine.prefix(72))
-                }
-            }
-            let pairs = dict.prefix(2).map { "\($0.key)=\(String(describing: $0.value).prefix(28))" }
-            return pairs.joined(separator: ", ")
-        }
-        return String(trimmed.replacingOccurrences(of: "\n", with: " ").prefix(72))
     }
 }

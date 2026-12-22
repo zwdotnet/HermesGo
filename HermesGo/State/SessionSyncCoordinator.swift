@@ -1,0 +1,838 @@
+import AgentAppCore
+import Foundation
+import SwiftUI
+
+/// Owns workspace/session synchronization, cold-start SQLite hydration, session navigation,
+/// cursor/offset upward pagination, runtime session attachment, node/session branching,
+/// CRUD actions, bookmarks, and local cache maintenance.
+@MainActor
+final class SessionSyncCoordinator {
+    private weak var store: AppStore?
+
+    private(set) var hasLoadedArchivedOnce: Bool = false
+    private var pendingSessionsRefresh: Bool = false
+    private var pendingIncludeArchived: Bool = false
+    private var sessionsRefreshDebounceTask: Task<Void, Never>?
+    private var inFlightAttachTasks: [String: Task<String?, Never>] = [:]
+    private var sessionOpenToken: Int = 0
+
+    func attach(to store: AppStore) {
+        self.store = store
+    }
+
+    func bumpSessionOpenToken() {
+        sessionOpenToken &+= 1
+    }
+
+    func resetOnServerSwitch() {
+        hasLoadedArchivedOnce = false
+    }
+
+    func resetOnDisconnect() {
+        sessionsRefreshDebounceTask?.cancel()
+        sessionsRefreshDebounceTask = nil
+        cancelInFlightAttachTasks()
+        hasLoadedArchivedOnce = false
+        pendingSessionsRefresh = false
+        pendingIncludeArchived = false
+    }
+
+    func cancelInFlightAttachTasks() {
+        for (_, task) in inFlightAttachTasks {
+            task.cancel()
+        }
+        inFlightAttachTasks.removeAll()
+    }
+
+    // MARK: - Cold-Start Offline Hydration
+
+    func hydrateOfflineSnapshot(for server: ServerProfile) {
+        guard let store = store else { return }
+        let serverId = server.id.uuidString
+        store.sessionList.hydrateFromCache(serverId: serverId)
+        store.timeline.hydrateBookmarks(serverId: serverId, currentSessionId: nil)
+
+        if let lastSessionId = LocalCacheDatabase.shared.lastOpenedSessionIdSync(serverId: serverId) {
+            let cachedMsgs = store.timeline.cachedMessages(serverId: serverId, sessionId: lastSessionId)
+            let hasSummary = store.sessionList.sessions.contains(where: { $0.id == lastSessionId })
+                || store.sessionList.archivedSessions.contains(where: { $0.id == lastSessionId })
+            if hasSummary || (cachedMsgs?.isEmpty == false) {
+                store.sessionList.selectedSessionId = lastSessionId
+                let uiState = LocalCacheDatabase.shared.loadSessionUIStateSync(serverId: serverId, sessionId: lastSessionId)
+                if let msgs = cachedMsgs {
+                    store.timeline.messages = mergeOutboxEntries(into: msgs, sessionId: lastSessionId)
+                    store.timeline.updateTurnCount()
+                }
+                store.timeline.oldestCursor = uiState?.oldestCursor
+                store.timeline.hasMoreHistory = uiState?.hasMoreRemote ?? false
+                store.timeline.loadedRemoteRowCount = uiState?.loadedRemoteRowCount ?? 0
+                store.timeline.refreshBookmarkIdSet(forSessionId: lastSessionId)
+                if let summary = store.sessionList.selectedSession {
+                    if let cwd = summary.cwd, !cwd.isEmpty {
+                        store.composer.selectedWorkspaceCwd = cwd
+                    }
+                    applySummaryUsage(summary)
+                }
+                store.composer.updateDraftContext(serverId: server.id, sessionId: lastSessionId, restoreSaved: true)
+                store.timeline.requestScrollToBottom(animated: false)
+                return
+            }
+        }
+
+        store.composer.updateDraftContext(serverId: server.id, sessionId: nil, restoreSaved: true)
+    }
+
+    // MARK: - Workspaces & Sessions Refresh
+
+    func refreshWorkspaces() async {
+        guard let store = store, !store.isDemoMode else { return }
+        do {
+            let (fetched, defCwd) = try await store.backend.fetchWorkspaces()
+            store.sessionList.defaultWorkspaceCwd = defCwd
+            store.sessionList.mergeWorkspaces(fetched: fetched)
+            if store.composer.selectedWorkspaceCwd.isEmpty && !defCwd.isEmpty {
+                store.composer.selectedWorkspaceCwd = defCwd
+            }
+        } catch {
+            store.sessionList.mergeWorkspaces(fetched: [])
+        }
+    }
+
+    func scheduleRefreshSessions(delayMs: UInt64 = 800, includeArchived: Bool = false) {
+        guard let store = store, !store.isDemoMode else { return }
+        if includeArchived { pendingIncludeArchived = true }
+        sessionsRefreshDebounceTask?.cancel()
+        sessionsRefreshDebounceTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
+            guard !Task.isCancelled, let self = self else { return }
+            self.sessionsRefreshDebounceTask = nil
+            let wantArchived = self.pendingIncludeArchived || includeArchived
+            self.pendingIncludeArchived = false
+            await self.refreshSessions(includeArchived: wantArchived)
+        }
+    }
+
+    func refreshSessions(includeArchived: Bool = false) async {
+        guard let store = store, !store.isDemoMode else { return }
+        if store.sessionList.isLoadingSessions {
+            pendingSessionsRefresh = true
+            pendingIncludeArchived = pendingIncludeArchived || includeArchived
+            return
+        }
+        store.sessionList.isLoadingSessions = true
+        defer {
+            store.sessionList.isLoadingSessions = false
+            if pendingSessionsRefresh {
+                pendingSessionsRefresh = false
+                let nextArchived = pendingIncludeArchived
+                pendingIncludeArchived = false
+                Task { [weak self] in
+                    await self?.refreshSessions(includeArchived: nextArchived)
+                }
+            }
+        }
+        do {
+            if includeArchived {
+                async let active = store.backend.fetchSessions(archived: "exclude", limit: 100, offset: 0)
+                async let archived = store.backend.fetchSessions(archived: "only", limit: 50, offset: 0)
+                store.sessionList.sessions = try await active
+                store.sessionList.archivedSessions = (try? await archived) ?? []
+                hasLoadedArchivedOnce = true
+            } else {
+                store.sessionList.sessions = try await store.backend.fetchSessions(archived: "exclude", limit: 100, offset: 0)
+            }
+            store.sessionList.mergeWorkspaces(fetched: store.sessionList.workspaces)
+            if store.sessionList.expandedWorkspaces.isEmpty, let first = store.sessionList.groupedWorkspaces.first {
+                store.sessionList.expandedWorkspaces.insert(first.name)
+            }
+            store.sessionList.persistSessionsToCache(serverId: store.connection.activeServerKey, includeArchived: includeArchived)
+            if store.backend.isConnected {
+                Task { await refreshActiveSessionStatuses() }
+            }
+        } catch {
+            if store.sessionList.sessions.isEmpty {
+                store.showToast("加载会话失败: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func refreshActiveSessionStatuses() async {
+        guard let store = store, !store.isDemoMode, store.backend.isConnected else { return }
+        guard let rows = await store.backend.fetchActiveSessionStatuses(
+            profileName: store.connection.activeServer?.profileName,
+            currentSessionId: store.sessionList.selectedSessionId
+        ) else { return }
+
+        var nextRunning = Set<String>()
+        for row in rows {
+            guard let sid = (row["id"] as? String) ?? (row["session_key"] as? String), !sid.isEmpty else { continue }
+            let status = (row["status"] as? String ?? "").lowercased()
+            if status == "working" || status == "starting" || status == "waiting" {
+                nextRunning.insert(sid)
+            }
+        }
+        let finished = store.sessionList.runningSessionIds.subtracting(nextRunning)
+        for sid in finished where sid != store.sessionList.selectedSessionId && sid != store.timeline.activeRuntimeSessionId {
+            store.sessionList.unreadSessionIds.insert(sid)
+            store.sessionList.locallyReadSessionAt.removeValue(forKey: sid)
+        }
+        if store.timeline.isStreaming {
+            if let sel = store.sessionList.selectedSessionId { nextRunning.insert(sel) }
+            if let rt = store.timeline.activeRuntimeSessionId { nextRunning.insert(rt) }
+        }
+        if store.sessionList.runningSessionIds != nextRunning {
+            store.sessionList.runningSessionIds = nextRunning
+        }
+    }
+
+    // MARK: - Transcript Sync & Persistence Helpers
+
+    func refreshTranscriptForCurrentSession(sessionId: String, onlyIfPinned: Bool) async {
+        guard let store = store else { return }
+        do {
+            let page = try await store.backend.fetchMessagesPage(sessionId: sessionId, limit: 60, beforeCursor: nil, offset: 0)
+            guard store.sessionList.selectedSessionId == sessionId, store.timeline.lastStreamMessageId == nil else { return }
+            let mergedLatest = mergeOutboxEntries(into: page.messages, sessionId: sessionId)
+            let combined = preserveAlreadyLoadedOlderPrefix(existing: store.timeline.messages, freshLatest: mergedLatest)
+            let serverId = store.connection.activeServerKey
+            store.timeline.persistMessages(combined, serverId: serverId, sessionId: sessionId)
+
+            if combined.count == mergedLatest.count {
+                store.timeline.oldestCursor = page.nextBeforeCursor
+                store.timeline.hasMoreHistory = page.hasMore
+                store.timeline.loadedRemoteRowCount = page.rawRowCount
+            }
+            store.timeline.hasSyncedCurrentSession = true
+            persistSessionUIState(sessionId: sessionId, isPinnedToBottom: true)
+
+            if hasTranscriptChanged(old: store.timeline.messages, new: combined) {
+                store.timeline.messages = combined
+                store.timeline.updateTurnCount()
+                store.timeline.requestScrollToBottom(animated: false, onlyIfPinned: onlyIfPinned)
+            }
+        } catch {
+            AppLogger.shared.warn("Session", "background transcript sync failed sid=\(sessionId.prefix(16)): \(error.localizedDescription)")
+        }
+    }
+
+    private func preserveAlreadyLoadedOlderPrefix(existing: [ChatMessage], freshLatest: [ChatMessage]) -> [ChatMessage] {
+        guard !existing.isEmpty,
+              let firstFreshId = freshLatest.first?.id,
+              let splitIndex = existing.firstIndex(where: { $0.id == firstFreshId }),
+              splitIndex > 0 else {
+            return freshLatest
+        }
+        let olderPrefix = Array(existing.prefix(splitIndex))
+        let freshIds = Set(freshLatest.map { $0.id })
+        let dedupedPrefix = olderPrefix.filter { !freshIds.contains($0.id) }
+        return dedupedPrefix + freshLatest
+    }
+
+    private func hasTranscriptChanged(old: [ChatMessage], new: [ChatMessage]) -> Bool {
+        old.count != new.count
+            || old.last?.id != new.last?.id
+            || old.last?.text != new.last?.text
+            || old.last?.reasoning != new.last?.reasoning
+            || old.last?.toolCalls.count != new.last?.toolCalls.count
+            || old.last?.durationSeconds != new.last?.durationSeconds
+    }
+
+    func mergeOutboxEntries(into serverMessages: [ChatMessage], sessionId: String) -> [ChatMessage] {
+        guard let store = store else { return serverMessages }
+        let pending = LocalDraftOutboxStore.shared.entries(forServer: store.connection.activeServerId, sessionId: sessionId)
+        guard !pending.isEmpty else { return serverMessages }
+        var combined = serverMessages
+        let recentUserTexts = Set(
+            serverMessages
+                .suffix(8)
+                .filter { $0.role == .user }
+                .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+        )
+        for entry in pending {
+            let trimmed = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && recentUserTexts.contains(trimmed) {
+                LocalDraftOutboxStore.shared.removeOutboxEntry(id: entry.id)
+                continue
+            }
+            if combined.contains(where: { $0.id == entry.id || ($0.submissionId != nil && $0.submissionId == entry.submissionId) }) {
+                continue
+            }
+            combined.append(ChatMessage(
+                id: entry.id,
+                role: .user,
+                text: entry.text,
+                timestamp: Date(timeIntervalSince1970: entry.createdAt),
+                sendStatus: entry.state == .sending ? .sending : .failed,
+                sendStatusDetail: entry.lastError,
+                submissionId: entry.submissionId,
+                attachmentRefs: entry.attachments
+            ))
+        }
+        return combined
+    }
+
+    private func applySummaryUsage(_ summary: SessionSummary) {
+        guard let store = store else { return }
+        let inp = summary.inputTokens ?? 0
+        let out = summary.outputTokens ?? 0
+        if inp + out > 0 {
+            store.timeline.usage.inputTokens = inp
+            store.timeline.usage.outputTokens = out
+            store.timeline.usage.totalTokens = inp + out
+        }
+        if let tc = summary.toolCallCount, tc > 0 {
+            store.timeline.usage.calls = tc
+        }
+    }
+
+    func persistSessionUIState(sessionId: String, isPinnedToBottom: Bool) {
+        guard let store = store, !store.isDemoMode else { return }
+        let state = SessionUIStateRecord(
+            serverId: store.connection.activeServerKey,
+            sessionId: sessionId,
+            lastOpenedAt: Date().timeIntervalSince1970,
+            isPinnedToBottom: isPinnedToBottom,
+            anchorMessageId: store.timeline.messages.last?.id,
+            oldestCursor: store.timeline.oldestCursor,
+            hasMoreRemote: store.timeline.hasMoreHistory,
+            loadedRemoteRowCount: store.timeline.loadedRemoteRowCount,
+            lastSyncedAt: store.timeline.hasSyncedCurrentSession ? Date().timeIntervalSince1970 : 0
+        )
+        LocalCacheDatabase.shared.saveSessionUIState(state)
+    }
+
+    // MARK: - Session Navigation, Pagination & Runtime Attachment
+
+    func startNewSession(cwd: String? = nil) {
+        guard let store = store else { return }
+        store.composer.flushCurrentDraftImmediately()
+        store.composer.speechInput.stopRecording()
+        store.streamEngine.stopStreamWatchdog()
+        sessionOpenToken &+= 1
+        store.navigation.activeOverlay = .none
+        withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.88)) {
+            store.navigation.isDrawerOpen = false
+        }
+        store.sessionList.selectedSessionId = nil
+        store.timeline.resetForNewSession(
+            model: store.modelConfig.currentModel,
+            provider: store.modelConfig.currentProvider
+        )
+        if let cwd = cwd, !cwd.isEmpty {
+            store.composer.selectedWorkspaceCwd = cwd
+        } else if store.composer.selectedWorkspaceCwd.isEmpty && !store.sessionList.defaultWorkspaceCwd.isEmpty {
+            store.composer.selectedWorkspaceCwd = store.sessionList.defaultWorkspaceCwd
+        }
+        store.composer.updateDraftContext(serverId: store.connection.activeServerId, sessionId: nil, restoreSaved: true)
+    }
+
+    func openSession(id: String) async {
+        guard let store = store else { return }
+        let isSameSession = (store.sessionList.selectedSessionId == id && !store.timeline.messages.isEmpty)
+        if !isSameSession {
+            store.composer.flushCurrentDraftImmediately()
+            store.composer.speechInput.stopRecording()
+            store.timeline.discardPendingStreamDeltas()
+            store.streamEngine.stopStreamWatchdog()
+        }
+        sessionOpenToken &+= 1
+        let myToken = sessionOpenToken
+
+        store.navigation.activeOverlay = .none
+        withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.88)) {
+            store.navigation.isDrawerOpen = false
+        }
+        store.sessionList.selectedSessionId = id
+        store.timeline.refreshBookmarkIdSet(forSessionId: id)
+        if !isSameSession {
+            store.composer.updateDraftContext(serverId: store.connection.activeServerId, sessionId: id, restoreSaved: true)
+        }
+        store.sessionList.markSessionRead(id)
+
+        if !isSameSession {
+            store.timeline.activeRuntimeSessionId = nil
+            store.timeline.activeSessionRevision = 0
+            store.timeline.activeExecutionGeneration = 0
+            store.timeline.pendingApprovals = []
+            store.timeline.pendingClarifies = []
+            store.timeline.statusLine = nil
+            store.timeline.lastStreamMessageId = nil
+            store.timeline.hasMoreHistory = false
+            store.timeline.isLoadingOlderMessages = false
+            store.timeline.olderHistoryError = nil
+            store.timeline.oldestCursor = nil
+            store.timeline.loadedRemoteRowCount = 0
+            store.timeline.hasSyncedCurrentSession = false
+            store.timeline.isStreaming = store.sessionList.runningSessionIds.contains(id)
+            store.timeline.activeTurnStartedAt = store.timeline.isStreaming ? store.streamEngine.resolveActiveTurnStart(for: id) : nil
+            if store.timeline.isStreaming {
+                store.streamEngine.startStreamWatchdogIfNeeded()
+            }
+            store.timeline.usage = SessionUsage()
+        }
+
+        if let summary = store.sessionList.selectedSession {
+            if let cwd = summary.cwd, !cwd.isEmpty { store.composer.selectedWorkspaceCwd = cwd }
+            applySummaryUsage(summary)
+        }
+
+        if store.isDemoMode {
+            DemoDataSeeder.loadDemoMessages(into: store, for: id)
+            store.timeline.refreshBookmarkIdSet(forSessionId: id)
+            store.timeline.requestScrollToBottom()
+            return
+        }
+
+        let serverId = store.connection.activeServerKey
+        let cached = store.timeline.cachedMessages(serverId: serverId, sessionId: id)
+        let savedUIState = LocalCacheDatabase.shared.loadSessionUIStateSync(serverId: serverId, sessionId: id)
+        if let cached = cached {
+            if !isSameSession {
+                store.timeline.messages = mergeOutboxEntries(into: cached, sessionId: id)
+                store.timeline.updateTurnCount()
+                store.timeline.oldestCursor = savedUIState?.oldestCursor
+                store.timeline.hasMoreHistory = savedUIState?.hasMoreRemote ?? false
+                store.timeline.loadedRemoteRowCount = savedUIState?.loadedRemoteRowCount ?? 0
+            }
+            store.timeline.isLoadingMessages = false
+            store.timeline.requestScrollToBottom()
+        } else if !isSameSession {
+            store.timeline.messages = []
+            store.timeline.isLoadingMessages = true
+        }
+        persistSessionUIState(sessionId: id, isPinnedToBottom: true)
+
+        if store.backend.isConnected && store.timeline.activeRuntimeSessionId == nil {
+            Task { [weak self] in
+                await self?.attachRuntimeSession(storedId: id, showError: false)
+            }
+        }
+
+        let start = DispatchTime.now().uptimeNanoseconds
+        do {
+            let page = try await store.backend.fetchMessagesPage(sessionId: id, limit: 60, beforeCursor: nil, offset: 0)
+            guard sessionOpenToken == myToken,
+                  store.sessionList.selectedSessionId == id,
+                  store.timeline.lastStreamMessageId == nil else { return }
+            let loaded = mergeOutboxEntries(into: page.messages, sessionId: id)
+            let elapsed = max(1, Int((Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000.0).rounded()))
+            store.timeline.persistMessages(loaded, serverId: serverId, sessionId: id)
+            store.timeline.oldestCursor = page.nextBeforeCursor
+            store.timeline.hasMoreHistory = page.hasMore
+            store.timeline.loadedRemoteRowCount = page.rawRowCount
+            store.timeline.hasSyncedCurrentSession = true
+            persistSessionUIState(sessionId: id, isPinnedToBottom: true)
+
+            if cached == nil || hasTranscriptChanged(old: store.timeline.messages, new: loaded) {
+                store.timeline.messages = loaded
+                store.timeline.updateTurnCount()
+                store.timeline.requestScrollToBottom()
+            }
+            store.timeline.isLoadingMessages = false
+            AppLogger.shared.info("Session", "opened sid=\(id.prefix(16)) msgs=\(loaded.count) hasMore=\(page.hasMore) cached=\(cached != nil) (\(elapsed) ms)")
+        } catch {
+            guard sessionOpenToken == myToken else { return }
+            store.timeline.isLoadingMessages = false
+            AppLogger.shared.error("Session", "fetch messages failed sid=\(id.prefix(16)): \(error.localizedDescription)")
+            if cached == nil {
+                store.showToast("加载历史消息失败: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func loadOlderMessages(beforePrepend: @escaping () -> Void) async {
+        guard let store = store,
+              !store.isDemoMode,
+              let sid = store.sessionList.selectedSessionId,
+              store.timeline.hasMoreHistory,
+              !store.timeline.isLoadingOlderMessages else { return }
+
+        let myToken = sessionOpenToken
+        store.timeline.isLoadingOlderMessages = true
+        store.timeline.olderHistoryError = nil
+        defer {
+            if sessionOpenToken == myToken {
+                store.timeline.isLoadingOlderMessages = false
+            }
+        }
+
+        do {
+            let cursor = store.timeline.oldestCursor
+            let fallbackOffset = (cursor == nil) ? max(store.timeline.loadedRemoteRowCount, store.timeline.messages.count) : 0
+            let page = try await store.backend.fetchMessagesPage(
+                sessionId: sid,
+                limit: 60,
+                beforeCursor: cursor,
+                offset: fallbackOffset
+            )
+            guard sessionOpenToken == myToken, store.sessionList.selectedSessionId == sid else { return }
+
+            let existingIds = Set(store.timeline.messages.map { $0.id })
+            let freshOlder = page.messages.filter { !existingIds.contains($0.id) }
+
+            store.timeline.oldestCursor = page.nextBeforeCursor
+            store.timeline.loadedRemoteRowCount += page.rawRowCount
+            store.timeline.hasMoreHistory = page.hasMore && !freshOlder.isEmpty
+
+            if !freshOlder.isEmpty {
+                beforePrepend()
+                store.timeline.messages.insert(contentsOf: freshOlder, at: 0)
+                store.timeline.updateTurnCount()
+                store.timeline.persistMessages(store.timeline.messages, serverId: store.connection.activeServerKey, sessionId: sid)
+            }
+            persistSessionUIState(sessionId: sid, isPinnedToBottom: false)
+            AppLogger.shared.info("Session", "loaded older page sid=\(sid.prefix(16)) added=\(freshOlder.count) hasMore=\(store.timeline.hasMoreHistory)")
+        } catch {
+            guard sessionOpenToken == myToken else { return }
+            store.timeline.olderHistoryError = error.localizedDescription
+            AppLogger.shared.warn("Session", "load older messages failed sid=\(sid.prefix(16)): \(error.localizedDescription)")
+        }
+    }
+
+    @discardableResult
+    func attachRuntimeSession(storedId: String, showError: Bool) async -> String? {
+        guard let store = store, store.backend.isConnected else { return nil }
+        if let existingTask = inFlightAttachTasks[storedId] {
+            let result = await existingTask.value
+            if result == nil && showError {
+                store.showToast("恢复会话失败，请稍后重试")
+            }
+            return result
+        }
+        let task = Task<String?, Never> { [weak self] in
+            guard let self = self, let store = self.store else { return nil }
+            defer { self.inFlightAttachTasks.removeValue(forKey: storedId) }
+            do {
+                let res = try await store.backend.resumeSession(
+                    sessionId: storedId,
+                    profileName: store.connection.activeServer?.profileName,
+                    timeoutSeconds: 30
+                )
+                guard !Task.isCancelled,
+                      store.sessionList.selectedSessionId == storedId || store.sessionList.selectedSessionId == nil else {
+                    return nil
+                }
+                store.timeline.activeRuntimeSessionId = res.runtimeSessionId
+                if let rev = res.revision { store.timeline.activeSessionRevision = rev }
+                if let gen = res.executionGeneration { store.timeline.activeExecutionGeneration = gen }
+                if let running = res.running {
+                    store.timeline.isStreaming = running
+                    if running {
+                        store.sessionList.runningSessionIds.insert(storedId)
+                        store.sessionList.runningSessionIds.insert(res.runtimeSessionId)
+                        if store.timeline.activeTurnStartedAt == nil {
+                            store.timeline.activeTurnStartedAt = store.streamEngine.resolveActiveTurnStart(for: storedId)
+                        }
+                        store.streamEngine.startStreamWatchdogIfNeeded()
+                    } else {
+                        store.timeline.flushPendingStreamDeltas()
+                        if let idx = store.timeline.currentStreamingMessageIndex() {
+                            store.timeline.messages[idx].isStreaming = false
+                        }
+                        store.timeline.lastStreamMessageId = nil
+                        store.sessionList.runningSessionIds.remove(storedId)
+                        store.sessionList.runningSessionIds.remove(res.runtimeSessionId)
+                        store.timeline.activeTurnStartedAt = nil
+                        store.streamEngine.stopStreamWatchdog()
+                    }
+                }
+                if let info = res.info { store.streamEngine.applySessionLiveInfo(info) }
+                for p in res.prompts { store.streamEngine.ingestCanonicalPendingPrompt(p, sessionId: res.runtimeSessionId) }
+                return res.runtimeSessionId
+            } catch {
+                store.timeline.activeRuntimeSessionId = nil
+                AppLogger.shared.error("Session", "attach/resume failed sid=\(storedId.prefix(16)): \(error.localizedDescription)")
+                if showError {
+                    store.showToast("恢复会话失败: \(error.localizedDescription)")
+                }
+                return nil
+            }
+        }
+        inFlightAttachTasks[storedId] = task
+        return await task.value
+    }
+
+    // MARK: - Session CRUD & Branching
+
+    func renameSession(_ session: SessionSummary, to newTitle: String) async {
+        guard let store = store else { return }
+        let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if store.isDemoMode {
+            if let idx = store.sessionList.sessions.firstIndex(where: { $0.id == session.id }) {
+                store.sessionList.sessions[idx].title = trimmed
+            }
+            return
+        }
+        do {
+            try await store.backend.renameSession(sessionId: session.id, title: trimmed)
+            if let idx = store.sessionList.sessions.firstIndex(where: { $0.id == session.id }) {
+                store.sessionList.sessions[idx].title = trimmed
+            }
+            await refreshSessions()
+        } catch {
+            store.showToast("重命名失败: \(error.localizedDescription)")
+        }
+    }
+
+    func deleteSession(_ session: SessionSummary) async {
+        guard let store = store else { return }
+        if store.isDemoMode {
+            store.sessionList.sessions.removeAll(where: { $0.id == session.id })
+            if store.sessionList.selectedSessionId == session.id { startNewSession() }
+            return
+        }
+        do {
+            try await store.backend.deleteSession(sessionId: session.id)
+            LocalDraftOutboxStore.shared.clearDraft(
+                for: LocalDraftOutboxStore.draftKey(serverId: store.connection.activeServerId, sessionId: session.id)
+            )
+            for entry in LocalDraftOutboxStore.shared.entries(forServer: store.connection.activeServerId, sessionId: session.id) {
+                LocalDraftOutboxStore.shared.removeOutboxEntry(id: entry.id)
+            }
+            LocalCacheDatabase.shared.deleteSession(serverId: store.connection.activeServerKey, sessionId: session.id)
+            store.timeline.bookmarks.removeAll(where: { $0.sessionId == session.id })
+            if store.sessionList.selectedSessionId == session.id {
+                startNewSession()
+            }
+            await refreshSessions()
+            store.showToast("已删除会话")
+        } catch {
+            store.showToast("删除失败: \(error.localizedDescription)")
+        }
+    }
+
+    func archiveSession(_ session: SessionSummary, archived: Bool) async {
+        guard let store = store else { return }
+        if store.isDemoMode {
+            if archived, let item = store.sessionList.sessions.first(where: { $0.id == session.id }) {
+                store.sessionList.sessions.removeAll(where: { $0.id == session.id })
+                var copy = item
+                copy.archived = true
+                store.sessionList.archivedSessions.insert(copy, at: 0)
+            }
+            return
+        }
+        guard store.backend.isConnected else {
+            store.showToast("请先连接服务器")
+            return
+        }
+        do {
+            try await store.backend.archiveSession(sessionId: session.id, archived: archived)
+            await refreshSessions(includeArchived: true)
+            store.showToast(archived ? "已归档" : "已取消归档")
+        } catch {
+            store.showToast("操作失败: \(error.localizedDescription)")
+        }
+    }
+
+    func forkSession(_ session: SessionSummary) async {
+        guard let store = store else { return }
+        let suggestedTitle = "\(session.displayTitle) (分支)"
+        if store.isDemoMode {
+            let newId = "demo-fork-\(UUID().uuidString.prefix(6))"
+            let forked = store.sessionList.insertOptimisticSession(
+                id: newId,
+                title: suggestedTitle,
+                preview: session.preview,
+                cwd: session.cwd,
+                model: session.model ?? store.modelConfig.currentModel,
+                parentSessionId: session.id,
+                running: false,
+                serverId: store.connection.activeServerKey
+            )
+            store.sessionList.selectedSessionId = forked.id
+            if store.timeline.messages.isEmpty {
+                DemoDataSeeder.loadDemoMessages(into: store, for: session.id)
+            }
+            store.timeline.refreshBookmarkIdSet(forSessionId: forked.id)
+            withAnimation(MotionCurves.drawer) { store.navigation.isDrawerOpen = false }
+            store.showToast("已创建分支会话")
+            return
+        }
+
+        do {
+            let isCurrent = (store.sessionList.selectedSessionId == session.id)
+            let result = try await store.backend.branchSession(
+                sessionId: session.id,
+                runtimeSessionId: isCurrent ? store.timeline.activeRuntimeSessionId : nil,
+                throughMessageId: nil,
+                prefixMessageCount: nil,
+                title: nil,
+                cwd: session.cwd,
+                expectedRevision: isCurrent ? store.timeline.activeSessionRevision : 0,
+                expectedGeneration: isCurrent ? store.timeline.activeExecutionGeneration : 0,
+                profileName: store.connection.activeServer?.profileName
+            )
+            if isCurrent, let rev = result.parentRevision {
+                store.timeline.activeSessionRevision = rev
+            }
+            store.sessionList.insertOptimisticSession(
+                id: result.sessionId,
+                title: result.title ?? suggestedTitle,
+                preview: session.preview,
+                cwd: result.cwd ?? session.cwd,
+                model: session.model ?? store.modelConfig.currentModel,
+                parentSessionId: session.id,
+                running: false,
+                serverId: store.connection.activeServerKey
+            )
+            store.showToast("已创建分支会话")
+            await openSession(id: result.sessionId)
+            scheduleRefreshSessions(delayMs: 600)
+        } catch {
+            store.showToast("创建分支失败: \(error.localizedDescription)")
+        }
+    }
+
+    func branchSession(at message: ChatMessage) async {
+        guard let store = store else { return }
+        guard !message.isStreaming else {
+            store.showToast("请等待当前回复完成后再创建分支")
+            return
+        }
+        guard let parentId = store.sessionList.selectedSessionId else {
+            store.showToast("当前会话尚未保存，发送消息后可创建分支")
+            return
+        }
+        let parentSession = store.sessionList.selectedSession
+        let parentTitle = parentSession?.displayTitle ?? "对话"
+
+        guard let msgIndex = store.timeline.messages.firstIndex(where: { $0.id == message.id }) else {
+            store.showToast("未找到目标消息节点")
+            return
+        }
+        let prefixSlice = Array(store.timeline.messages.prefix(msgIndex + 1))
+
+        if store.isDemoMode {
+            let newId = "demo-branch-\(UUID().uuidString.prefix(6))"
+            let forked = store.sessionList.insertOptimisticSession(
+                id: newId,
+                title: "\(parentTitle) (分支)",
+                preview: parentSession?.preview ?? message.text,
+                cwd: parentSession?.cwd ?? store.composer.selectedWorkspaceCwd,
+                model: parentSession?.model ?? store.modelConfig.currentModel,
+                parentSessionId: parentId,
+                running: false,
+                serverId: store.connection.activeServerKey
+            )
+            store.sessionList.selectedSessionId = forked.id
+            store.timeline.messages = prefixSlice
+            store.timeline.updateTurnCount()
+            store.timeline.refreshBookmarkIdSet(forSessionId: forked.id)
+            store.timeline.requestScrollToBottom(animated: false)
+            store.showToast("已从该节点创建分支会话")
+            return
+        }
+
+        if !store.backend.isConnected, let server = store.connection.activeServer {
+            await store.connect(to: server, userInitiated: true, silentToast: true)
+        }
+        guard store.backend.isConnected else {
+            store.showToast("当前未连接到服务器")
+            return
+        }
+
+        var throughRowId = store.timeline.messages[msgIndex].historyRowId
+        if throughRowId == nil {
+            if let page = try? await store.backend.fetchMessagesPage(sessionId: parentId, limit: 60, beforeCursor: nil, offset: 0) {
+                let targetText = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let exact = page.messages.first(where: { $0.id == message.id }), let rid = exact.historyRowId {
+                    throughRowId = rid
+                } else if !targetText.isEmpty,
+                          let matched = page.messages.last(where: {
+                              $0.role == message.role
+                                  && $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == targetText
+                          }),
+                          let rid = matched.historyRowId {
+                    throughRowId = rid
+                }
+                if let resolved = throughRowId,
+                   let idx = store.timeline.messages.firstIndex(where: { $0.id == message.id }) {
+                    store.timeline.messages[idx].historyRowId = resolved
+                }
+            }
+        }
+
+        let lastConversationalId = store.timeline.messages.last(where: { $0.role == .user || $0.role == .assistant })?.id
+        let isLatestNode = (lastConversationalId == message.id)
+        if throughRowId == nil && !isLatestNode {
+            store.showToast("该消息节点尚未完成服务端持久化，请稍后再试")
+            return
+        }
+
+        let visiblePrefixCount = prefixSlice.filter {
+            ($0.role == .user || $0.role == .assistant)
+                && (!$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !$0.images.isEmpty)
+        }.count
+
+        var runtimeId = store.timeline.activeRuntimeSessionId
+        if runtimeId == nil || store.timeline.activeSessionRevision <= 0 {
+            runtimeId = await attachRuntimeSession(storedId: parentId, showError: false)
+        }
+
+        do {
+            let result = try await store.backend.branchSession(
+                sessionId: parentId,
+                runtimeSessionId: runtimeId,
+                throughMessageId: throughRowId,
+                prefixMessageCount: isLatestNode ? nil : max(1, visiblePrefixCount),
+                title: nil,
+                cwd: parentSession?.cwd ?? store.composer.selectedWorkspaceCwd,
+                expectedRevision: store.timeline.activeSessionRevision,
+                expectedGeneration: store.timeline.activeExecutionGeneration,
+                profileName: store.connection.activeServer?.profileName
+            )
+            if let rev = result.parentRevision {
+                store.timeline.activeSessionRevision = rev
+            }
+            store.sessionList.insertOptimisticSession(
+                id: result.sessionId,
+                title: result.title ?? "\(parentTitle) (分支)",
+                preview: parentSession?.preview ?? message.text,
+                cwd: result.cwd ?? parentSession?.cwd ?? store.composer.selectedWorkspaceCwd,
+                model: parentSession?.model ?? store.modelConfig.currentModel,
+                parentSessionId: parentId,
+                running: false,
+                serverId: store.connection.activeServerKey
+            )
+            store.showToast("已从该节点创建分支会话")
+            await openSession(id: result.sessionId)
+            scheduleRefreshSessions(delayMs: 600)
+        } catch {
+            store.showToast("创建分支失败: \(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - Bookmarks & Cache Maintenance
+
+    func toggleBookmark(for message: ChatMessage) {
+        guard let store = store else { return }
+        guard let sid = store.sessionList.selectedSessionId else {
+            store.showToast("新对话发送消息后可收藏")
+            return
+        }
+        let title = store.sessionList.selectedSession?.displayTitle ?? "对话"
+        let added = store.timeline.toggleBookmark(
+            message: message,
+            serverId: store.connection.activeServerKey,
+            sessionId: sid,
+            sessionTitle: title
+        )
+        store.showToast(added ? "已收藏到书签" : "已取消收藏", duration: 1.8)
+    }
+
+    func openBookmarkedSession(_ record: BookmarkedMessageRecord) async {
+        guard let store = store else { return }
+        store.navigation.isBookmarksPresented = false
+        await openSession(id: record.sessionId)
+    }
+
+    func clearLocalCache() {
+        guard let store = store else { return }
+        store.timeline.clearMemoryCache()
+        DiskImageCache.shared.clearAll()
+        LocalCacheDatabase.shared.clearCacheKeepingBookmarks()
+        store.showToast("已清理本地会话与图片缓存（已保留收藏）")
+    }
+}

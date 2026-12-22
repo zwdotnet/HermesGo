@@ -1,3 +1,4 @@
+import AgentAppCore
 import SwiftUI
 
 // MARK: - Grouped Rounded-Card Settings Screen

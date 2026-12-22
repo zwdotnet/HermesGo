@@ -1,3 +1,4 @@
+import AgentAppCore
 import Foundation
 
 /// Isolated server profile & connection status domain.

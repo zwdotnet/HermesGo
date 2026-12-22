@@ -1,3 +1,4 @@
+import AgentAppCore
 import SwiftUI
 import UIKit
 
@@ -264,7 +265,7 @@ struct ProcessStepDetailSheet: View {
                             }
                             let effectiveDiff: String? = {
                                 if let d = tool.inlineDiff, !d.isEmpty { return d }
-                                if let out = tool.resultText, HermesHTTPClient.looksLikeUnifiedDiff(out) { return out }
+                                if let out = tool.resultText, ToolPayloadFormatter.looksLikeUnifiedDiff(out) { return out }
                                 return nil
                             }()
                             if let out = tool.resultText, !out.isEmpty, out != effectiveDiff {
@@ -906,14 +907,4 @@ struct LegacyImagePicker: UIViewControllerRepresentable {
             parent.presentationMode.wrappedValue.dismiss()
         }
     }
-}
-
-// MARK: - iOS 15 Share Sheet Wrapper
-
-struct ShareSheet: UIViewControllerRepresentable {
-    let items: [Any]
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: items, applicationActivities: nil)
-    }
-    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }

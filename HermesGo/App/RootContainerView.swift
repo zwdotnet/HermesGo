@@ -1,3 +1,4 @@
+import AgentAppCore
 import SwiftUI
 
 struct RootContainerView: View {

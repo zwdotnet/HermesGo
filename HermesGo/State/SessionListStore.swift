@@ -1,3 +1,4 @@
+import AgentAppCore
 import Foundation
 
 struct WorkspaceSessionGroup: Identifiable, Equatable {

@@ -2,12 +2,14 @@
 
 一款专为 **iOS 15.0+ / iPadOS** 打造的纯原生 SwiftUI [Hermes Agent](https://github.com/NousResearch/hermes-agent) 客户端，直连自托管 Hermes Web Gateway，**零第三方重型依赖、服务端零入侵**，支持 **TrollStore（巨魔免签）** 直接安装（IPA 体积约 2.4 MB）。
 
+底层通用能力已抽离为独立本地 Swift Package **[`Packages/AgentAppCore`](Packages/AgentAppCore)**，采用多 Agent 后端注册表（`AgentBackendRegistry`）与重绘隔离的模块化架构，为后续扩展多后端（`Agent-Hub`）奠定稳固底座。
+
 ## 核心特性
 
-- **原生兼容 iOS 15.0+ & 极客体验**：
+- **独立可复用底座 `AgentAppCore`（iOS 15.0+）**：
   - 零外部 SPM/CocoaPods 重型依赖，无内嵌 JS/WASM/ONNX 运行时，兼容 iPhone（含 iOS 15.4 巨魔设备）与 iPad（横屏自适应双栏常驻布局）。
-  - 圆形扩散切主题、OLED 深色字重降档补偿、4 档字号与字体风格实时预览。
-  - 零嵌套 `UIWindow` 级全屏右滑抽屉手势。
+  - 后端无关设计：`AgentBackend` 协议与 `AgentBackendRegistry` 动态适配不同 `ServerProfile.backendKind`，应用层拆分为 7 个重绘隔离状态域 + 5 个单一职责运行引擎。
+  - 圆形扩散切主题、OLED 深色字重降档补偿、4 档字号与字体风格实时预览、零嵌套 `UIWindow` 级全屏右滑抽屉手势。
 - **长对话虚拟化 & 高效阅读**：
   - 基于 `UICollectionView` + `AnchorPreservingChatLayout` 的 iOS 15.0+ 长对话真虚拟化，200+ 条历史消息流畅滚动，展开/折叠思考与工具步骤严格保持正文零跳动（`delta = 0.0`）。
   - 完整 Markdown 渲染：8 色语法高亮代码块、全宽可横滑与全屏查看表格、Unified Diff 红绿着色、鉴权远程图片与 `MEDIA:`/`@image:` 内网下载转写、内置 `WKWebView` 浏览器。
@@ -32,5 +34,5 @@
 
 本仓库使用 [XcodeGen](https://github.com/yonaskolb/XcodeGen) 管理工程配置（`project.yml`）。每次推送到 `main` 分支后，GitHub Actions（`macos-15`）会自动：
 1. 生成工程并编译 unsigned arm64 Release `.app`，使用 `ldid` 伪签并打包为 `HermesGo-iOS15-TrollStore.ipa`，自动更新 `latest` 预发布版本。
-2. 在 iOS 模拟器上运行自动化测试与 `HermesGoUITests`（`--uitest-demo` 模式），核对 **0 Swift warnings** 与关键交互断言，并导出 12 张页面截图至 `ui-screenshots` Artifact。
+2. 在 iOS 模拟器上运行 `HermesGoTests`（`AgentAppCore` 单元测试）与 `HermesGoUITests`（`--uitest-demo` 模式），核对 **0 Swift warnings** 与关键交互断言，并导出 12 张页面截图至 `ui-screenshots` Artifact。
 3. 推送 `v*` 正式标签时自动发布对应的正式 GitHub Release。

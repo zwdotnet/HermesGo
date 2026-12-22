@@ -1,0 +1,703 @@
+import AgentAppCore
+import Foundation
+
+/// Owns backend streaming event ingestion, server-initiated approval/clarify requests,
+/// active-turn timing, 18s/35s silent-stream watchdog, and post-reconnect reconciliation.
+@MainActor
+final class StreamEventEngine {
+    private weak var store: AppStore?
+
+    private var turnStartTimes: [String: Date] = [:]
+    private var lastStreamEventAt: Date?
+    private var lastWatchdogReconcileAt: Date = .distantPast
+    private var streamWatchdogTask: Task<Void, Never>?
+    private var isReconcilingSession: Bool = false
+
+    private let streamWatchdogTickNs: UInt64 = 5_000_000_000
+    private let streamStalledThreshold: TimeInterval = 18.0
+    private let streamSilentThreshold: TimeInterval = 35.0
+    private let streamReconcileInterval: TimeInterval = 15.0
+
+    func attach(to store: AppStore) {
+        self.store = store
+    }
+
+    func clearTurnStartTimes() {
+        turnStartTimes.removeAll()
+    }
+
+    func recordTurnStart(runtimeSessionId: String, startedAt: Date) {
+        turnStartTimes[runtimeSessionId] = startedAt
+    }
+
+    func touchStreamActivity(_ date: Date = Date()) {
+        lastStreamEventAt = date
+    }
+
+    func resolveActiveTurnStart(for sessionId: String?) -> Date {
+        if let sid = sessionId, let tracked = turnStartTimes[sid] {
+            return tracked
+        }
+        if let lastUser = store?.timeline.messages.last(where: { $0.role == .user }) {
+            let diff = Date().timeIntervalSince(lastUser.timestamp)
+            if diff >= 0 && diff <= 7200 {
+                return lastUser.timestamp
+            }
+        }
+        return Date()
+    }
+
+    // MARK: - Backend Callback Binding
+
+    func bindBackendCallbacks() {
+        guard let store = store else { return }
+        let backend = store.backend
+        backend.onLatencyMeasured = { [weak self] ms in
+            Task { @MainActor in
+                self?.store?.telemetry.recordSuccess(ms)
+            }
+        }
+        backend.onPingSample = { [weak self] ok, rttMs, isAppLayer in
+            Task { @MainActor in
+                guard let store = self?.store else { return }
+                if isAppLayer {
+                    if ok, let ms = rttMs { store.telemetry.lastRpcPingMs = ms }
+                    return
+                }
+                NetworkMetricsStore.shared.record(ok: ok, rttMs: rttMs, channel: store.telemetry.channel)
+            }
+        }
+        backend.onDisconnect = { [weak self] _, reason in
+            Task { @MainActor in
+                guard let store = self?.store else { return }
+                store.timeline.activeRuntimeSessionId = nil
+                store.telemetry.latencyMs = nil
+                store.telemetry.lastDisconnectReason = reason
+                if store.shouldAutoReconnect && !store.isInBackground {
+                    store.connectionCoordinator.scheduleReconnect()
+                } else {
+                    store.connection.connectionState = .disconnected
+                }
+            }
+        }
+        backend.onEvent = { [weak self] type, sessionId, execGen, payload in
+            Task { @MainActor in
+                self?.handleBackendEvent(type: type, sessionId: sessionId, executionGeneration: execGen, payload: payload)
+            }
+        }
+        backend.onServerRequest = { [weak self] rpcId, method, params in
+            Task { @MainActor in
+                await self?.handleServerRequest(rpcId: rpcId, method: method, params: params)
+            }
+        }
+    }
+
+    // MARK: - Streaming Watchdog & Reconciliation
+
+    func startStreamWatchdogIfNeeded() {
+        guard let store = store, !store.isDemoMode, !store.isInBackground, store.timeline.isStreaming else { return }
+        if lastStreamEventAt == nil {
+            lastStreamEventAt = Date()
+        }
+        guard streamWatchdogTask == nil else { return }
+        let tickNs = streamWatchdogTickNs
+        streamWatchdogTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: tickNs)
+                guard !Task.isCancelled, let self = self else { return }
+                await self.runStreamWatchdogTick()
+            }
+        }
+    }
+
+    func stopStreamWatchdog() {
+        streamWatchdogTask?.cancel()
+        streamWatchdogTask = nil
+        lastStreamEventAt = nil
+    }
+
+    private func runStreamWatchdogTick() async {
+        guard let store = store, !store.isDemoMode, !store.isInBackground, store.timeline.isStreaming else {
+            stopStreamWatchdog()
+            return
+        }
+        // Pause watchdog while waiting on human approval or clarify answer.
+        guard store.timeline.pendingApprovals.isEmpty, store.timeline.pendingClarifies.isEmpty else { return }
+        guard !isReconcilingSession else { return }
+
+        let now = Date()
+        let referenceTime = lastStreamEventAt ?? store.timeline.activeTurnStartedAt ?? now
+        let silentFor = now.timeIntervalSince(referenceTime)
+        let sinceLastReconcile = now.timeIntervalSince(lastWatchdogReconcileAt)
+
+        if silentFor >= streamSilentThreshold && sinceLastReconcile >= streamReconcileInterval {
+            AppLogger.shared.warn("Watchdog", "stream silent for \(Int(silentFor))s, verifying WS and reconciling")
+            await reconcileActiveSession(forceReconnectIfUnhealthy: true)
+        } else if silentFor >= streamStalledThreshold && sinceLastReconcile >= streamReconcileInterval {
+            AppLogger.shared.warn("Watchdog", "stream stalled for \(Int(silentFor))s, reconciling via session.resume")
+            await reconcileActiveSession(forceReconnectIfUnhealthy: false)
+        }
+    }
+
+    func reconcileAfterReconnect(sessionId: String) async {
+        guard let store = store else { return }
+        _ = await store.sessionCoordinator.attachRuntimeSession(storedId: sessionId, showError: false)
+        guard store.sessionList.selectedSessionId == sessionId else { return }
+        if !store.timeline.isStreaming {
+            await store.sessionCoordinator.refreshTranscriptForCurrentSession(sessionId: sessionId, onlyIfPinned: true)
+        }
+    }
+
+    func reconcileActiveSession(forceReconnectIfUnhealthy: Bool) async {
+        guard let store = store,
+              !store.isDemoMode,
+              !isReconcilingSession,
+              let sid = store.sessionList.selectedSessionId else { return }
+        isReconcilingSession = true
+        lastWatchdogReconcileAt = Date()
+        defer { isReconcilingSession = false }
+
+        if !store.backend.isConnected {
+            if let server = store.connection.activeServer, store.shouldAutoReconnect {
+                await store.connect(to: server, userInitiated: false, silentToast: true)
+            }
+            return
+        }
+
+        if forceReconnectIfUnhealthy {
+            do {
+                let ms = try await store.backend.sendProtocolPing(timeoutSeconds: 2.5)
+                store.telemetry.recordSuccess(ms)
+            } catch {
+                AppLogger.shared.warn("Watchdog", "WS ping failed during silent stream: \(error.localizedDescription), reconnecting")
+                if let server = store.connection.activeServer, store.shouldAutoReconnect {
+                    store.connectionCoordinator.resetReconnectBackoff()
+                    await store.connect(to: server, userInitiated: false, silentToast: true)
+                }
+                return
+            }
+        }
+
+        let wasStreaming = store.timeline.isStreaming
+        do {
+            let res = try await store.backend.resumeSession(
+                sessionId: sid,
+                profileName: store.connection.activeServer?.profileName,
+                timeoutSeconds: 12
+            )
+            guard store.sessionList.selectedSessionId == sid else { return }
+            store.timeline.activeRuntimeSessionId = res.runtimeSessionId
+            if let rev = res.revision { store.timeline.activeSessionRevision = rev }
+            if let gen = res.executionGeneration { store.timeline.activeExecutionGeneration = gen }
+            if let info = res.info { applySessionLiveInfo(info) }
+            for p in res.prompts { ingestCanonicalPendingPrompt(p, sessionId: res.runtimeSessionId) }
+
+            let serverRunning = res.running ?? false
+            if serverRunning {
+                store.timeline.isStreaming = true
+                store.sessionList.runningSessionIds.insert(sid)
+                store.sessionList.runningSessionIds.insert(res.runtimeSessionId)
+                startStreamWatchdogIfNeeded()
+            } else {
+                store.timeline.flushPendingStreamDeltas()
+                if let idx = store.timeline.currentStreamingMessageIndex() {
+                    store.timeline.messages[idx].isStreaming = false
+                }
+                store.timeline.isStreaming = false
+                store.timeline.statusLine = nil
+                store.timeline.activeTurnStartedAt = nil
+                store.timeline.lastStreamMessageId = nil
+                store.sessionList.runningSessionIds.remove(sid)
+                store.sessionList.runningSessionIds.remove(res.runtimeSessionId)
+                stopStreamWatchdog()
+                if wasStreaming {
+                    AppLogger.shared.info("Watchdog", "session completed while silent/backgrounded, syncing transcript sid=\(sid.prefix(16))")
+                }
+                await store.sessionCoordinator.refreshTranscriptForCurrentSession(sessionId: sid, onlyIfPinned: true)
+                store.scheduleRefreshSessions()
+            }
+        } catch {
+            AppLogger.shared.warn("Watchdog", "reconcile session.resume failed: \(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - Event Dispatch
+
+    private func isEventForCurrentSession(_ sessionId: String?) -> Bool {
+        guard let store = store else { return false }
+        guard let sid = sessionId, !sid.isEmpty else { return true }
+        return sid == store.timeline.activeRuntimeSessionId || sid == store.sessionList.selectedSessionId
+    }
+
+    private func handleBackendEvent(type: String, sessionId: String?, executionGeneration: Int?, payload: [String: Any]) {
+        guard let store = store else { return }
+        if let gen = executionGeneration, isEventForCurrentSession(sessionId) {
+            store.timeline.activeExecutionGeneration = gen
+        }
+
+        if type == "sessions.changed" {
+            store.scheduleRefreshSessions()
+            return
+        }
+        if type == "gateway.ready" {
+            store.connectionCoordinator.markGatewayReady()
+            Task {
+                await store.backend.advertiseClientCapabilities(appVersion: AppVersion.shortVersion)
+            }
+            return
+        }
+
+        if let sid = sessionId, !sid.isEmpty {
+            let isCurrent = (sid == store.timeline.activeRuntimeSessionId || sid == store.sessionList.selectedSessionId)
+            if type == "message.start" {
+                store.sessionList.runningSessionIds.insert(sid)
+                if isCurrent, let sel = store.sessionList.selectedSessionId {
+                    store.sessionList.runningSessionIds.insert(sel)
+                }
+                turnStartTimes[sid] = Date()
+            } else if type == "message.complete" || type == "error" {
+                store.sessionList.runningSessionIds.remove(sid)
+                if isCurrent, let sel = store.sessionList.selectedSessionId {
+                    store.sessionList.runningSessionIds.remove(sel)
+                }
+                if !isCurrent {
+                    turnStartTimes.removeValue(forKey: sid)
+                    if type == "message.complete" {
+                        store.sessionList.unreadSessionIds.insert(sid)
+                        store.sessionList.locallyReadSessionAt.removeValue(forKey: sid)
+                        if store.isInBackground && store.preferences.backgroundNotificationsEnabled {
+                            let title = store.sessionList.sessions.first(where: { $0.id == sid })?.displayTitle ?? "后台会话"
+                            let preview = (payload["text"] as? String) ?? ""
+                            NotificationActionManager.shared.postCompletionNotification(
+                                sessionId: sid,
+                                sessionTitle: title,
+                                preview: preview
+                            )
+                            if store.sessionList.runningSessionIds.isEmpty && store.timeline.pendingApprovals.isEmpty {
+                                NotificationActionManager.shared.endBackgroundGraceTask()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        guard isEventForCurrentSession(sessionId) else { return }
+        lastStreamEventAt = Date()
+
+        switch type {
+        case "message.start":
+            store.timeline.isStreaming = true
+            let startNow = store.timeline.activeTurnStartedAt ?? Date()
+            store.timeline.activeTurnStartedAt = startNow
+            startStreamWatchdogIfNeeded()
+            for i in store.timeline.messages.indices
+                where store.timeline.messages[i].role == .user
+                && (store.timeline.messages[i].sendStatus == .queued || store.timeline.messages[i].sendStatus == .sending) {
+                store.timeline.messages[i].sendStatus = nil
+                store.timeline.messages[i].sendStatusDetail = nil
+            }
+            let idx = store.timeline.ensureStreamingAssistantMessage()
+            if store.timeline.messages[idx].startedAt == nil {
+                store.timeline.messages[idx].startedAt = startNow
+            }
+            store.timeline.statusLine = nil
+
+        case "message.delta":
+            if let text = payload["text"] as? String, !text.isEmpty {
+                store.timeline.enqueueStreamDelta(text: text)
+            }
+
+        case "message.interim":
+            if let text = payload["text"] as? String, !text.isEmpty {
+                store.timeline.flushPendingStreamDeltas()
+                let already = (payload["already_streamed"] as? Bool) ?? false
+                let idx = store.timeline.ensureStreamingAssistantMessage()
+                if !already {
+                    if !store.timeline.messages[idx].text.isEmpty { store.timeline.messages[idx].text += "\n\n" }
+                    store.timeline.messages[idx].text += text
+                }
+            }
+
+        case "reasoning.delta", "thinking.delta":
+            if let text = payload["text"] as? String, !text.isEmpty {
+                store.timeline.enqueueStreamDelta(reasoning: text)
+            }
+
+        case "reasoning.available":
+            if let text = payload["text"] as? String, !text.isEmpty {
+                store.timeline.flushPendingStreamDeltas()
+                let idx = store.timeline.ensureStreamingAssistantMessage()
+                if store.timeline.messages[idx].reasoning.isEmpty {
+                    store.timeline.messages[idx].reasoning = text
+                }
+            }
+
+        case "tool.start":
+            store.timeline.flushPendingStreamDeltas()
+            let toolId = (payload["tool_id"] as? String) ?? UUID().uuidString
+            let name = (payload["name"] as? String) ?? "tool"
+            let rawArgs: String
+            if let s = payload["args_text"] as? String {
+                rawArgs = s
+            } else if let args = payload["args"] as? [String: Any],
+                      let d = try? JSONSerialization.data(withJSONObject: args, options: .prettyPrinted),
+                      let s = String(data: d, encoding: .utf8) {
+                rawArgs = s
+            } else {
+                rawArgs = ""
+            }
+            let summary = (payload["preview"] as? String)
+                ?? (payload["context"] as? String)
+                ?? ToolPayloadFormatter.compactArgsSummary(rawArgs)
+            let idx = store.timeline.ensureStreamingAssistantMessage()
+            if !store.timeline.messages[idx].toolCalls.contains(where: { $0.id == toolId }) {
+                store.timeline.messages[idx].toolCalls.append(ToolCallItem(
+                    id: toolId,
+                    name: name,
+                    argsSummary: summary,
+                    rawArgs: rawArgs,
+                    status: .running,
+                    durationSeconds: nil,
+                    summary: nil,
+                    resultText: nil,
+                    inlineDiff: nil,
+                    progressPercent: nil,
+                    progressMessage: nil
+                ))
+            }
+
+        case "tool.progress":
+            if let toolId = payload["tool_id"] as? String,
+               let mIdx = store.timeline.currentStreamingMessageIndex(),
+               let tIdx = store.timeline.messages[mIdx].toolCalls.firstIndex(where: { $0.id == toolId }) {
+                store.timeline.messages[mIdx].toolCalls[tIdx].progressPercent = payload["percent"] as? Int
+                store.timeline.messages[mIdx].toolCalls[tIdx].progressMessage = payload["message"] as? String
+            }
+
+        case "tool.complete":
+            store.timeline.flushPendingStreamDeltas()
+            let toolId = (payload["tool_id"] as? String) ?? ""
+            if let mIdx = store.timeline.currentStreamingMessageIndex(),
+               let tIdx = store.timeline.messages[mIdx].toolCalls.firstIndex(where: { $0.id == toolId }) {
+                let okFlag = payload["ok"] as? Bool
+                let isErrorFlag = (payload["is_error"] as? Bool) ?? (payload["failed"] as? Bool) ?? false
+                let statusStr = (payload["status"] as? String)?.lowercased() ?? ""
+                let errorStr = (payload["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let didFail = (okFlag == false)
+                    || isErrorFlag
+                    || statusStr == "failed"
+                    || statusStr == "error"
+                    || statusStr == "denied"
+                    || !errorStr.isEmpty
+                store.timeline.messages[mIdx].toolCalls[tIdx].status = didFail ? .failed : .completed
+                store.timeline.messages[mIdx].toolCalls[tIdx].durationSeconds = payload["duration_s"] as? Double
+                let rawSummary = payload["summary"] as? String
+                store.timeline.messages[mIdx].toolCalls[tIdx].summary = (rawSummary?.isEmpty == false) ? rawSummary : (errorStr.isEmpty ? nil : errorStr)
+                let rawResult = payload["result_text"] as? String
+                let rawDiff = payload["inline_diff"] as? String
+                if let d = rawDiff, !d.isEmpty {
+                    store.timeline.messages[mIdx].toolCalls[tIdx].inlineDiff = d
+                    store.timeline.messages[mIdx].toolCalls[tIdx].resultText = (rawResult?.isEmpty == false) ? rawResult : (errorStr.isEmpty ? nil : errorStr)
+                } else if let r = rawResult, ToolPayloadFormatter.looksLikeUnifiedDiff(r) {
+                    store.timeline.messages[mIdx].toolCalls[tIdx].inlineDiff = r
+                } else {
+                    store.timeline.messages[mIdx].toolCalls[tIdx].resultText = (rawResult?.isEmpty == false) ? rawResult : (errorStr.isEmpty ? nil : errorStr)
+                }
+            }
+
+        case "message.complete":
+            store.timeline.flushPendingStreamDeltas()
+            store.timeline.isStreaming = false
+            store.timeline.statusLine = nil
+            stopStreamWatchdog()
+            if let sel = store.sessionList.selectedSessionId { store.sessionList.runningSessionIds.remove(sel) }
+            if let rt = store.timeline.activeRuntimeSessionId { store.sessionList.runningSessionIds.remove(rt) }
+            let idx = store.timeline.ensureStreamingAssistantMessage()
+            store.timeline.messages[idx].isStreaming = false
+            let reused = (payload["response_reused"] as? Bool) ?? false
+            if !reused, let finalText = payload["text"] as? String, !finalText.isEmpty {
+                if store.timeline.messages[idx].text.isEmpty || (payload["response_transformed"] as? Bool) == true {
+                    store.timeline.messages[idx].text = finalText
+                }
+            }
+            if let reasoning = payload["reasoning"] as? String, !reasoning.isEmpty, store.timeline.messages[idx].reasoning.isEmpty {
+                store.timeline.messages[idx].reasoning = reasoning
+            }
+            if let err = payload["error"] as? String, !err.isEmpty {
+                store.timeline.messages[idx].errorMessage = err
+            }
+            if let rowId = (payload["message_id"] as? Int) ?? (payload["row_id"] as? Int), rowId > 0 {
+                store.timeline.messages[idx].historyRowId = rowId
+            }
+            let usageDict = payload["usage"] as? [String: Any]
+            if let usageDict = usageDict {
+                store.timeline.applyUsage(usageDict)
+                if let total = store.timeline.usage.totalTokens, total > 0 {
+                    store.timeline.messages[idx].tokenCount = total
+                }
+            }
+            let startedAt = sessionId.flatMap { turnStartTimes.removeValue(forKey: $0) } ?? store.timeline.activeTurnStartedAt
+            store.timeline.activeTurnStartedAt = nil
+            if let explicit = (payload["duration_s"] as? Double) ?? (usageDict?["duration_s"] as? Double), explicit >= 0 {
+                store.timeline.messages[idx].durationSeconds = explicit
+            } else if let s = startedAt {
+                store.timeline.messages[idx].durationSeconds = max(0, Date().timeIntervalSince(s))
+            }
+            for i in store.timeline.messages[idx].toolCalls.indices
+                where store.timeline.messages[idx].toolCalls[i].status == .running {
+                store.timeline.messages[idx].toolCalls[i].status = .completed
+            }
+            store.timeline.lastStreamMessageId = nil
+            store.timeline.updateTurnCount()
+            store.timeline.requestScrollToBottom(animated: true, onlyIfPinned: true)
+            if let sid = store.sessionList.selectedSessionId {
+                store.timeline.persistMessages(store.timeline.messages, serverId: store.connection.activeServerKey, sessionId: sid)
+                store.sessionCoordinator.persistSessionUIState(sessionId: sid, isPinnedToBottom: true)
+            }
+            if store.isInBackground && store.preferences.backgroundNotificationsEnabled {
+                let targetSid = store.sessionList.selectedSessionId ?? sessionId ?? ""
+                let title = store.sessionList.selectedSession?.displayTitle ?? AgentAppIdentity.current.appName
+                NotificationActionManager.shared.postCompletionNotification(
+                    sessionId: targetSid,
+                    sessionTitle: title,
+                    preview: store.timeline.messages[idx].text
+                )
+                if store.sessionList.runningSessionIds.isEmpty && store.timeline.pendingApprovals.isEmpty {
+                    NotificationActionManager.shared.endBackgroundGraceTask()
+                }
+            }
+            store.scheduleRefreshSessions()
+
+        case "session.usage":
+            if let usageDict = payload["usage"] as? [String: Any] {
+                store.timeline.applyUsage(usageDict)
+            } else {
+                store.timeline.applyUsage(payload)
+            }
+
+        case "session.info":
+            applySessionLiveInfo(payload)
+
+        case "session.updated":
+            if let rev = payload["revision"] as? Int { store.timeline.activeSessionRevision = rev }
+            if let gen = payload["execution_generation"] as? Int { store.timeline.activeExecutionGeneration = gen }
+
+        case "approval.request":
+            ingestCanonicalPendingPrompt(
+                payload,
+                sessionId: sessionId ?? store.timeline.activeRuntimeSessionId ?? "",
+                forcedPromptType: "approval"
+            )
+
+        case "clarify.request":
+            ingestCanonicalPendingPrompt(
+                payload,
+                sessionId: sessionId ?? store.timeline.activeRuntimeSessionId ?? "",
+                forcedPromptType: "clarify"
+            )
+
+        case "approval.cancelled", "request.cancel":
+            if let pid = (payload["prompt_id"] as? String) ?? (payload["request_id"] as? String) {
+                store.timeline.pendingApprovals.removeAll(where: { $0.promptId == pid || $0.id == pid })
+                store.timeline.pendingClarifies.removeAll(where: { $0.promptId == pid || $0.id == pid })
+                NotificationActionManager.shared.clearPendingApprovalNotification(approvalId: pid)
+            }
+
+        case "status.update":
+            if let text = payload["text"] as? String, !text.isEmpty {
+                store.timeline.statusLine = text
+            }
+
+        case "error":
+            store.timeline.flushPendingStreamDeltas()
+            store.timeline.isStreaming = false
+            store.timeline.statusLine = nil
+            store.timeline.activeTurnStartedAt = nil
+            stopStreamWatchdog()
+            if let sid = sessionId { turnStartTimes.removeValue(forKey: sid) }
+            if let sel = store.sessionList.selectedSessionId { store.sessionList.runningSessionIds.remove(sel) }
+            if let rt = store.timeline.activeRuntimeSessionId { store.sessionList.runningSessionIds.remove(rt) }
+            let msg = (payload["message"] as? String) ?? (payload["error"] as? String) ?? "发生未知错误"
+            store.timeline.appendErrorToCurrentAssistant(msg)
+
+        case "notice":
+            if let msg = payload["message"] as? String, !msg.isEmpty {
+                store.showToast(msg)
+            }
+
+        default:
+            break
+        }
+    }
+
+    // MARK: - Canonical Pending Prompts & Legacy Server Requests
+
+    func ingestCanonicalPendingPrompt(_ p: [String: Any], sessionId: String, forcedPromptType: String? = nil) {
+        guard let store = store else { return }
+        let rawPromptType = forcedPromptType
+            ?? (p["prompt_type"] as? String)
+            ?? (p["type"] as? String)
+            ?? (p["kind"] as? String)
+            ?? "approval"
+        let promptId = (p["prompt_id"] as? String) ?? (p["request_id"] as? String) ?? UUID().uuidString
+        let gen = (p["execution_generation"] as? Int) ?? store.timeline.activeExecutionGeneration
+        if rawPromptType.lowercased() == "clarify" {
+            var questions: [ClarifyQuestionItem] = []
+            if let rawQs = p["questions"] as? [[String: Any]], !rawQs.isEmpty {
+                questions = rawQs.enumerated().compactMap { idx, q -> ClarifyQuestionItem? in
+                    guard let text = q["question"] as? String, !text.isEmpty else { return nil }
+                    let qid = (q["qid"] as? String) ?? "\(promptId)-q\(idx)"
+                    return ClarifyQuestionItem(
+                        qid: qid,
+                        question: text,
+                        choices: (q["choices"] as? [String]) ?? [],
+                        multiSelect: (q["multi_select"] as? Bool) ?? false
+                    )
+                }
+            } else if let question = p["question"] as? String, !question.isEmpty {
+                questions = [
+                    ClarifyQuestionItem(
+                        qid: promptId,
+                        question: question,
+                        choices: (p["choices"] as? [String]) ?? [],
+                        multiSelect: (p["multi_select"] as? Bool) ?? false
+                    )
+                ]
+            }
+            guard !questions.isEmpty else { return }
+            let req = PendingClarifyRequest(
+                id: promptId,
+                rpcId: nil,
+                promptId: promptId,
+                executionGeneration: gen,
+                sessionId: sessionId,
+                questions: questions
+            )
+            if !store.timeline.pendingClarifies.contains(where: { $0.id == req.id }) {
+                store.timeline.pendingClarifies.append(req)
+            }
+        } else {
+            let command = (p["command"] as? String) ?? ""
+            let path = p["path"] as? String
+            let host = p["host"] as? String
+            let resolvedKind: String = {
+                let raw = ((p["approval_kind"] as? String) ?? (p["kind"] as? String) ?? "").lowercased()
+                if raw == "access" || raw == "path" || raw == "directory" || raw == "file" { return "access" }
+                if raw == "network" || raw == "host" || raw == "http" { return "network" }
+                if raw == "command" || raw == "shell" || raw == "exec" { return "command" }
+                if let h = host, !h.isEmpty { return "network" }
+                if let pa = path, !pa.isEmpty, command.isEmpty { return "access" }
+                return "command"
+            }()
+            let req = PendingApprovalRequest(
+                id: promptId,
+                rpcId: nil,
+                promptId: promptId,
+                executionGeneration: gen,
+                sessionId: sessionId,
+                kind: resolvedKind,
+                command: command,
+                description: (p["description"] as? String) ?? "请求执行操作",
+                path: path,
+                host: host,
+                risk: p["risk"] as? String,
+                choices: (p["choices"] as? [String]) ?? ["once", "session", "deny"]
+            )
+            if !store.timeline.pendingApprovals.contains(where: { $0.id == req.id }) {
+                store.timeline.pendingApprovals.append(req)
+                store.controlCoordinator.postBackgroundApprovalIfNeeded(req)
+            }
+        }
+    }
+
+    private func handleServerRequest(rpcId: AnyCodableValue, method: String, params: [String: Any]) async {
+        guard let store = store else { return }
+        let sessionId = (params["session_id"] as? String) ?? store.timeline.activeRuntimeSessionId ?? ""
+        let idStr = rpcId.stringValue ?? UUID().uuidString
+
+        switch method {
+        case "approval":
+            let req = PendingApprovalRequest(
+                id: idStr,
+                rpcId: rpcId,
+                promptId: nil,
+                executionGeneration: nil,
+                sessionId: sessionId,
+                kind: (params["kind"] as? String) ?? "command",
+                command: (params["command"] as? String) ?? "",
+                description: (params["description"] as? String) ?? "请求执行操作",
+                path: params["path"] as? String,
+                host: params["host"] as? String,
+                risk: params["risk"] as? String,
+                choices: (params["choices"] as? [String]) ?? ["once", "session", "deny"]
+            )
+            if !store.timeline.pendingApprovals.contains(where: { $0.id == req.id }) {
+                store.timeline.pendingApprovals.append(req)
+                store.controlCoordinator.postBackgroundApprovalIfNeeded(req)
+            }
+
+        case "clarify":
+            let rawQs = (params["questions"] as? [[String: Any]]) ?? []
+            let questions = rawQs.compactMap { q -> ClarifyQuestionItem? in
+                guard let qid = q["qid"] as? String, let text = q["question"] as? String else { return nil }
+                return ClarifyQuestionItem(
+                    qid: qid,
+                    question: text,
+                    choices: (q["choices"] as? [String]) ?? [],
+                    multiSelect: (q["multi_select"] as? Bool) ?? false
+                )
+            }
+            if !questions.isEmpty {
+                let req = PendingClarifyRequest(
+                    id: idStr,
+                    rpcId: rpcId,
+                    promptId: nil,
+                    executionGeneration: nil,
+                    sessionId: sessionId,
+                    questions: questions
+                )
+                store.timeline.pendingClarifies.append(req)
+            }
+
+        default:
+            await store.backend.respondErrorToServerRequest(
+                rpcId: rpcId,
+                code: -32601,
+                message: "Method not supported by \(AgentAppIdentity.current.appName)"
+            )
+        }
+    }
+
+    func applySessionLiveInfo(_ info: [String: Any]) {
+        guard let store = store else { return }
+        if let m = info["model"] as? String, !m.isEmpty { store.modelConfig.currentModel = m }
+        if let p = info["provider"] as? String, !p.isEmpty { store.modelConfig.currentProvider = p }
+        if let cwd = info["cwd"] as? String, !cwd.isEmpty { store.composer.selectedWorkspaceCwd = cwd }
+        if let running = info["running"] as? Bool {
+            store.timeline.isStreaming = running
+            if running {
+                if let sel = store.sessionList.selectedSessionId { store.sessionList.runningSessionIds.insert(sel) }
+                if let rt = store.timeline.activeRuntimeSessionId { store.sessionList.runningSessionIds.insert(rt) }
+                startStreamWatchdogIfNeeded()
+            } else {
+                if let sel = store.sessionList.selectedSessionId { store.sessionList.runningSessionIds.remove(sel) }
+                if let rt = store.timeline.activeRuntimeSessionId { store.sessionList.runningSessionIds.remove(rt) }
+                stopStreamWatchdog()
+            }
+        }
+        if let rev = info["revision"] as? Int { store.timeline.activeSessionRevision = rev }
+        if let gen = info["execution_generation"] as? Int { store.timeline.activeExecutionGeneration = gen }
+        if let modeStr = info["approval_mode"] as? String,
+           let mode = ApprovalModeOption(rawValue: modeStr.lowercased()) {
+            store.modelConfig.approvalMode = mode
+        }
+        if let effRaw = info["reasoning_effort"] as? String,
+           let eff = ReasoningEffortLevel.parse(effRaw) {
+            store.modelConfig.reasoningEffort = eff
+        }
+        if let u = info["usage"] as? [String: Any] {
+            store.timeline.applyUsage(u)
+        }
+    }
+}

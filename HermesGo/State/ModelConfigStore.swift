@@ -1,3 +1,4 @@
+import AgentAppCore
 import Foundation
 
 /// Isolated model catalog, reasoning effort, approval mode, and cron jobs state domain.

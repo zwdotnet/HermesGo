@@ -7,13 +7,17 @@ options:
   createIntermediateGroups: true
   xcodeVersion: "16.0"
 
+packages:
+  AgentAppCore:
+    path: Packages/AgentAppCore
+
 settings:
   base:
     SWIFT_VERSION: "5.9"
     IPHONEOS_DEPLOYMENT_TARGET: "15.0"
     TARGETED_DEVICE_FAMILY: "1,2"
-    MARKETING_VERSION: "0.3.0"
-    CURRENT_PROJECT_VERSION: "12"
+    MARKETING_VERSION: "0.4.0"
+    CURRENT_PROJECT_VERSION: "13"
     ENABLE_BITCODE: NO
     ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
@@ -30,6 +34,8 @@ targets:
     deploymentTarget: "15.0"
     sources:
       - path: HermesGo
+    dependencies:
+      - package: AgentAppCore
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.hermesgo.app
@@ -37,6 +43,21 @@ targets:
         INFOPLIST_FILE: HermesGo/Info.plist
         GENERATE_INFOPLIST_FILE: NO
         SWIFT_EMIT_LOC_STRINGS: NO
+
+  HermesGoTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: HermesGoTests
+    dependencies:
+      - package: AgentAppCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.hermesgo.tests
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGNING_ALLOWED: YES
+        CODE_SIGN_IDENTITY: "-"
 
   HermesGoUITests:
     type: bundle.ui-testing
@@ -59,12 +80,14 @@ schemes:
     build:
       targets:
         HermesGo: all
+        HermesGoTests: [test]
         HermesGoUITests: [test]
     run:
       config: Debug
     test:
       config: Debug
       targets:
+        - HermesGoTests
         - HermesGoUITests
     archive:
       config: Release

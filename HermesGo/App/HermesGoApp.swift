@@ -1,3 +1,4 @@
+import AgentAppCore
 import SwiftUI
 
 @main
@@ -7,8 +8,18 @@ struct HermesGoApp: App {
 
     init() {
         let isDemo = ProcessInfo.processInfo.arguments.contains("--uitest-demo")
+        AgentAppIdentity.configure(.hermesGoDefault)
+        LinkResolver.fileDownloadURLBuilder = { fsPath, context in
+            LinkResolver.buildHermesDownloadURL(fsPath: fsPath, context: context)
+        }
+
+        let registry = AgentBackendRegistry()
+        registry.register(.hermes, isDefault: true) {
+            HermesBackend()
+        }
+
         CrashDiagnostics.shared.install(isDemoMode: isDemo)
-        _store = StateObject(wrappedValue: AppStore(demoMode: isDemo))
+        _store = StateObject(wrappedValue: AppStore(demoMode: isDemo, backendRegistry: registry))
     }
 
     var body: some Scene {

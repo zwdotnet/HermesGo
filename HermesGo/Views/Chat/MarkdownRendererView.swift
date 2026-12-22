@@ -1,3 +1,4 @@
+import AgentAppCore
 import SwiftUI
 import UIKit
 

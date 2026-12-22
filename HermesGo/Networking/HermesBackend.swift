@@ -1,3 +1,4 @@
+import AgentAppCore
 import Foundation
 
 /// Official Hermes Gateway adapter implementing `AgentBackend` over HTTP + `/api/ws` JSON-RPC 2.0.
@@ -6,6 +7,7 @@ final class HermesBackend: AgentBackend {
     let http: HermesHTTPClient
     let ws: HermesWebSocketClient
 
+    let backendKind: AgentBackendKind = .hermes
     let capabilities: BackendCapabilities = .hermesDefault
 
     init(http: HermesHTTPClient = HermesHTTPClient(), ws: HermesWebSocketClient = HermesWebSocketClient()) {
@@ -52,26 +54,30 @@ final class HermesBackend: AgentBackend {
 
     func testConnection(profile: ServerProfile, secret: String) async throws -> (version: String, latencyMs: Int, authRequired: Bool) {
         guard let url = profile.normalizedBaseURL else {
-            throw HermesHTTPError.invalidURL
+            throw AgentBackendError.invalidURL
         }
         let tempClient = HermesHTTPClient()
         tempClient.configure(baseURL: url, authMode: profile.authMode, secret: secret, profileName: profile.profileName)
-        let (health, ms) = try await tempClient.checkHealth(overrideBaseURL: url)
-        let authRequired = health.authRequired ?? false
-        if authRequired {
-            switch profile.authMode {
-            case .password:
-                let providers = (try? await tempClient.fetchAuthProviders()) ?? []
-                let pwProvider = providers.first(where: { $0.supportsPassword == true })?.name ?? "basic"
-                try await tempClient.loginWithPassword(provider: pwProvider, username: profile.username, password: secret)
-                _ = try await tempClient.checkMe()
-            case .bearerToken:
-                _ = try await tempClient.checkMe()
-            case .none:
-                throw HermesHTTPError.unauthorized
+        do {
+            let (health, ms) = try await tempClient.checkHealth(overrideBaseURL: url)
+            let authRequired = health.authRequired ?? false
+            if authRequired {
+                switch profile.authMode {
+                case .password:
+                    let providers = (try? await tempClient.fetchAuthProviders()) ?? []
+                    let pwProvider = providers.first(where: { $0.supportsPassword == true })?.name ?? "basic"
+                    try await tempClient.loginWithPassword(provider: pwProvider, username: profile.username, password: secret)
+                    _ = try await tempClient.checkMe()
+                case .bearerToken:
+                    _ = try await tempClient.checkMe()
+                case .none:
+                    throw AgentBackendError.unauthorized("服务器已启用登录验证，请选择账号密码或 Token 认证")
+                }
             }
+            return (health.displayVersion ?? health.version ?? "ok", ms, authRequired)
+        } catch let httpErr as HermesHTTPError {
+            throw httpErr.asBackendError
         }
-        return (health.displayVersion ?? health.version ?? "ok", ms, authRequired)
     }
 
     func connect(
@@ -82,54 +88,58 @@ final class HermesBackend: AgentBackend {
         isInBackground: Bool
     ) async throws -> BackendConnectionHandshake {
         http.configure(baseURL: baseURL, authMode: profile.authMode, secret: secret, profileName: profile.profileName)
-        let (health, ms) = try await http.checkHealth(timeout: 6)
-        let version = health.displayVersion ?? health.version ?? ""
-        let commit = String((health.commit ?? "").prefix(7))
-        let authRequired = health.authRequired ?? false
-        var wsTicket: String? = nil
-        var userDisplay: String? = nil
-        var hasCookie = reuseAuthCookie
+        do {
+            let (health, ms) = try await http.checkHealth(timeout: 6)
+            let version = health.displayVersion ?? health.version ?? ""
+            let commit = String((health.commit ?? "").prefix(7))
+            let authRequired = health.authRequired ?? false
+            var wsTicket: String? = nil
+            var userDisplay: String? = nil
+            var hasCookie = reuseAuthCookie
 
-        if authRequired {
-            if profile.authMode == .password {
-                if reuseAuthCookie {
-                    if let reused = try? await http.mintWSTicket() {
-                        wsTicket = reused
-                        AppLogger.shared.net("Conn", "reused existing session cookie for ws-ticket")
+            if authRequired {
+                if profile.authMode == .password {
+                    if reuseAuthCookie {
+                        if let reused = try? await http.mintWSTicket() {
+                            wsTicket = reused
+                            AppLogger.shared.net("Conn", "reused existing session cookie for ws-ticket")
+                        }
                     }
-                }
-                if wsTicket == nil {
-                    let providers = (try? await http.fetchAuthProviders()) ?? []
-                    let pwProvider = providers.first(where: { $0.supportsPassword == true })?.name ?? "basic"
-                    try await http.loginWithPassword(provider: pwProvider, username: profile.username, password: secret)
-                    hasCookie = true
+                    if wsTicket == nil {
+                        let providers = (try? await http.fetchAuthProviders()) ?? []
+                        let pwProvider = providers.first(where: { $0.supportsPassword == true })?.name ?? "basic"
+                        try await http.loginWithPassword(provider: pwProvider, username: profile.username, password: secret)
+                        hasCookie = true
+                        if let me = try? await http.checkMe() {
+                            userDisplay = me.displayName ?? me.userId ?? profile.username
+                        }
+                        wsTicket = try await http.mintWSTicket()
+                    }
+                } else if profile.authMode == .bearerToken {
                     if let me = try? await http.checkMe() {
-                        userDisplay = me.displayName ?? me.userId ?? profile.username
+                        userDisplay = me.displayName ?? me.userId ?? "Token"
                     }
                     wsTicket = try await http.mintWSTicket()
                 }
-            } else if profile.authMode == .bearerToken {
-                if let me = try? await http.checkMe() {
-                    userDisplay = me.displayName ?? me.userId ?? "Token"
-                }
-                wsTicket = try await http.mintWSTicket()
             }
+
+            try ws.connect(
+                baseURL: baseURL,
+                ticket: wsTicket,
+                bearerToken: (profile.authMode == .bearerToken) ? secret : nil
+            )
+            ws.setPausedForBackground(isInBackground)
+
+            return BackendConnectionHandshake(
+                version: version,
+                commit: commit,
+                latencyMs: ms,
+                userDisplay: userDisplay,
+                hasAuthCookie: hasCookie
+            )
+        } catch let httpErr as HermesHTTPError {
+            throw httpErr.asBackendError
         }
-
-        try ws.connect(
-            baseURL: baseURL,
-            ticket: wsTicket,
-            bearerToken: (profile.authMode == .bearerToken) ? secret : nil
-        )
-        ws.setPausedForBackground(isInBackground)
-
-        return BackendConnectionHandshake(
-            version: version,
-            commit: commit,
-            latencyMs: ms,
-            userDisplay: userDisplay,
-            hasAuthCookie: hasCookie
-        )
     }
 
     func disconnect(notify: Bool, clearCookies: Bool) {

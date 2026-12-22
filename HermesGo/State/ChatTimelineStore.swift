@@ -1,3 +1,4 @@
+import AgentAppCore
 import Foundation
 
 /// Isolated active-conversation timeline, streaming coalescer, upward pagination,
