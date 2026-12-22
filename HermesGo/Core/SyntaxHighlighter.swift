@@ -78,6 +78,12 @@ enum CodeSyntaxHighlighter {
         return c
     }()
 
+    private static let nsCache: NSCache<NSString, NSAttributedString> = {
+        let c = NSCache<NSString, NSAttributedString>()
+        c.countLimit = 180
+        return c
+    }()
+
     private enum LangFamily {
         case swift
         case python
@@ -226,6 +232,45 @@ enum CodeSyntaxHighlighter {
             cache.setObject(CachedHighlightedCode(result), forKey: cacheKey)
         }
         return result
+    }
+
+    /// UIKit `NSAttributedString` variant for native inline-selectable code blocks on iOS 15.0+.
+    static func highlightNSAttributed(
+        code: String,
+        language: String,
+        font: UIFont,
+        lineSpacing: CGFloat = 4,
+        isDark: Bool,
+        isStreaming: Bool = false
+    ) -> NSAttributedString {
+        guard !code.isEmpty else { return NSAttributedString(string: "") }
+        let cacheKey = "\(isDark ? "D" : "L")|\(language.lowercased())|\(Int(font.pointSize * 10))|\(Int(lineSpacing * 10))|\(code)" as NSString
+        if !isStreaming, let hit = nsCache.object(forKey: cacheKey) {
+            return hit
+        }
+
+        let palette = isDark ? darkPalette : lightPalette
+        let swiftAttr = highlight(code: code, language: language, isDark: isDark, isStreaming: isStreaming)
+        let para = NSMutableParagraphStyle()
+        para.lineSpacing = lineSpacing
+        para.lineBreakMode = .byClipping
+
+        let mutable = NSMutableAttributedString()
+        for run in swiftAttr.runs {
+            let text = String(swiftAttr[run.range].characters)
+            let uiColor = UIColor(run.swiftUI.foregroundColor ?? palette.plain)
+            mutable.append(NSAttributedString(string: text, attributes: [
+                .font: font,
+                .foregroundColor: uiColor,
+                .paragraphStyle: para
+            ]))
+        }
+
+        let immutable = NSAttributedString(attributedString: mutable)
+        if !isStreaming && code.count >= 6 {
+            nsCache.setObject(immutable, forKey: cacheKey)
+        }
+        return immutable
     }
 
     // MARK: - Single-Pass Linear Tokenizer with Scan Budget

@@ -1042,6 +1042,19 @@ final class ChatCollectionViewController: UIViewController, UICollectionViewData
         onBackgroundTap?()
     }
 
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        // When user has an active inline text selection, let taps on that UITextView interact with
+        // the selection handles & native Copy/Look Up/Share menu instead of resigning first responder.
+        var cur = touch.view
+        while let v = cur, v !== collectionView {
+            if let tv = v as? UITextView, tv.selectedRange.length > 0 {
+                return false
+            }
+            cur = v.superview
+        }
+        return true
+    }
+
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
         true
     }

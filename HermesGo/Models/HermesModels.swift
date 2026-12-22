@@ -401,11 +401,14 @@ struct ChatMessage: Identifiable, Equatable, Codable {
     var submissionId: String?
     var admissionId: String?
     var attachmentRefs: [OutboxAttachmentRef]
+    /// Authoritative SQLite row ID from Hermes transcript (`/api/sessions/{id}/messages`),
+    /// used as `through_message_id` for canonical message-node branching (`session.mutate`).
+    var historyRowId: Int?
 
     enum CodingKeys: String, CodingKey {
         case id, role, text, reasoning, toolCalls, timestamp
         case tokenCount, errorMessage, images, durationSeconds
-        case submissionId, admissionId, attachmentRefs
+        case submissionId, admissionId, attachmentRefs, historyRowId
     }
 
     init(
@@ -425,7 +428,8 @@ struct ChatMessage: Identifiable, Equatable, Codable {
         sendStatusDetail: String? = nil,
         submissionId: String? = nil,
         admissionId: String? = nil,
-        attachmentRefs: [OutboxAttachmentRef] = []
+        attachmentRefs: [OutboxAttachmentRef] = [],
+        historyRowId: Int? = nil
     ) {
         self.id = id
         self.role = role
@@ -444,6 +448,7 @@ struct ChatMessage: Identifiable, Equatable, Codable {
         self.submissionId = submissionId
         self.admissionId = admissionId
         self.attachmentRefs = attachmentRefs
+        self.historyRowId = historyRowId
     }
 
     init(from decoder: Decoder) throws {
@@ -465,6 +470,7 @@ struct ChatMessage: Identifiable, Equatable, Codable {
         self.submissionId = try c.decodeIfPresent(String.self, forKey: .submissionId)
         self.admissionId = try c.decodeIfPresent(String.self, forKey: .admissionId)
         self.attachmentRefs = try c.decodeIfPresent([OutboxAttachmentRef].self, forKey: .attachmentRefs) ?? []
+        self.historyRowId = try c.decodeIfPresent(Int.self, forKey: .historyRowId)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -482,6 +488,7 @@ struct ChatMessage: Identifiable, Equatable, Codable {
         try c.encodeIfPresent(submissionId, forKey: .submissionId)
         try c.encodeIfPresent(admissionId, forKey: .admissionId)
         try c.encode(attachmentRefs, forKey: .attachmentRefs)
+        try c.encodeIfPresent(historyRowId, forKey: .historyRowId)
     }
 
     var hasProcess: Bool {
@@ -506,6 +513,7 @@ struct SessionForkResult {
     let sessionId: String
     let title: String?
     let cwd: String?
+    let parentRevision: Int?
 }
 
 struct PromptSubmitResult {

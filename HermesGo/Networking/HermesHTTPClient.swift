@@ -364,35 +364,6 @@ final class HermesHTTPClient {
         try await fetchSessionMessagesPage(sessionId: sessionId, limit: limit).messages
     }
 
-    func forkSession(sessionId: String, title: String? = nil) async throws -> SessionForkResult {
-        let encodedId = sessionId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionId
-        var body: [String: Any] = [:]
-        if let title = title, !title.isEmpty {
-            body["title"] = title
-        }
-        let req = try makeRequest(
-            path: "/api/sessions/\(encodedId)/fork",
-            method: "POST",
-            jsonBody: body,
-            timeout: 20
-        )
-        let (data, _) = try await perform(req)
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw HermesHTTPError.decodingError("分支会话响应格式无效")
-        }
-        let sessionObj = root["session"] as? [String: Any]
-        let newId = (root["session_id"] as? String)
-            ?? (root["id"] as? String)
-            ?? (sessionObj?["id"] as? String)
-            ?? (sessionObj?["session_id"] as? String)
-        guard let newId = newId, !newId.isEmpty else {
-            throw HermesHTTPError.decodingError("未返回新分支会话 ID")
-        }
-        let newTitle = (root["title"] as? String) ?? (sessionObj?["title"] as? String)
-        let newCwd = (root["cwd"] as? String) ?? (sessionObj?["cwd"] as? String)
-        return SessionForkResult(sessionId: newId, title: newTitle, cwd: newCwd)
-    }
-
     func renameSession(sessionId: String, title: String) async throws {
         let encodedId = sessionId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionId
         let req = try makeRequest(
@@ -589,12 +560,16 @@ final class HermesHTTPClient {
                 continue
             }
             let roleStr = (row["role"] as? String ?? "").lowercased()
+            let parsedRowId: Int?
             let rowId: String
-            if let idNum = row["id"] as? Int {
+            if let idNum = row["id"] as? Int, idNum > 0 {
+                parsedRowId = idNum
                 rowId = "row-\(idNum)"
             } else if let idStr = row["id"] as? String {
+                parsedRowId = Int(idStr).flatMap { $0 > 0 ? $0 : nil }
                 rowId = idStr
             } else {
+                parsedRowId = nil
                 rowId = "row-\(idx)-\(UUID().uuidString.prefix(6))"
             }
 
@@ -657,7 +632,8 @@ final class HermesHTTPClient {
                     role: .user,
                     text: contentText,
                     timestamp: timestamp,
-                    images: extractedImages
+                    images: extractedImages,
+                    historyRowId: parsedRowId
                 ))
                 continue
             }
@@ -729,6 +705,9 @@ final class HermesHTTPClient {
                 if let dur = computedDuration {
                     result[msgIdx].durationSeconds = dur
                 }
+                if let rid = parsedRowId {
+                    result[msgIdx].historyRowId = rid
+                }
             } else {
                 let msgIdx = result.count
                 for (tIdx, tool) in tools.enumerated() {
@@ -743,7 +722,8 @@ final class HermesHTTPClient {
                     toolCalls: tools,
                     timestamp: timestamp,
                     images: extractedImages,
-                    durationSeconds: computedDuration
+                    durationSeconds: computedDuration,
+                    historyRowId: parsedRowId
                 ))
             }
         }

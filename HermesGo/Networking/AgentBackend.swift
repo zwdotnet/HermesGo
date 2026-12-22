@@ -97,7 +97,17 @@ protocol AgentBackend: AnyObject {
     func renameSession(sessionId: String, title: String) async throws
     func deleteSession(sessionId: String) async throws
     func archiveSession(sessionId: String, archived: Bool) async throws
-    func forkSession(sessionId: String, title: String?, profileName: String?) async throws -> SessionForkResult
+    func branchSession(
+        sessionId: String,
+        runtimeSessionId: String?,
+        throughMessageId: Int?,
+        prefixMessageCount: Int?,
+        title: String?,
+        cwd: String?,
+        expectedRevision: Int,
+        expectedGeneration: Int,
+        profileName: String?
+    ) async throws -> SessionForkResult
 
     func submitPrompt(
         runtimeSessionId: String,

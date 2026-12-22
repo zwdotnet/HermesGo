@@ -25,7 +25,6 @@ struct ChatScreenView: View {
     @State private var showPhotoLibraryPicker: Bool = false
     @State private var compressUpload: Bool = true
     @State private var sharePayload: SharePayload?
-    @State private var freeSelectPayload: FreeTextSelectionPayload?
     @State private var previewImage: PreviewImagePayload?
     @State private var inspectedProcessEntry: ProcessEntry?
     @State private var fullscreenTablePayload: FullscreenTablePayload?
@@ -48,7 +47,6 @@ struct ChatScreenView: View {
             ChatMainContentContainer(
                 theme: theme,
                 scrollHandle: scrollHandle,
-                onFreeSelect: { freeSelectPayload = $0 },
                 onShare: { sharePayload = $0 },
                 onPreviewImage: { previewImage = $0 },
                 onInspectProcessEntry: { inspectedProcessEntry = $0 },
@@ -121,10 +119,6 @@ struct ChatScreenView: View {
         }
         .sheet(item: $sharePayload) { payload in
             ShareSheet(items: [payload.text])
-        }
-        .sheet(item: $freeSelectPayload) { payload in
-            SelectableTextSheet(payload: payload, theme: theme)
-                .preferredColorScheme(preferences.colorSchemePreference.colorScheme)
         }
         .sheet(item: $inspectedProcessEntry) { entry in
             ProcessStepDetailSheet(entry: entry, theme: theme)
@@ -244,13 +238,6 @@ private struct ChatTopBarView: View {
                     } label: {
                         Label("新建对话", systemImage: "square.and.pencil")
                     }
-                    if let session = sessionList.selectedSession {
-                        Button {
-                            Task { await store.forkSession(session) }
-                        } label: {
-                            Label("创建分支会话", systemImage: "arrow.triangle.branch")
-                        }
-                    }
                     Button {
                         Task { await store.executeSlashCommand("/compact") }
                     } label: {
@@ -291,7 +278,6 @@ private struct ChatMainContentContainer: View {
     @EnvironmentObject var timeline: ChatTimelineStore
     let theme: AppTheme
     let scrollHandle: ChatScrollHandle
-    let onFreeSelect: (FreeTextSelectionPayload) -> Void
     let onShare: (SharePayload) -> Void
     let onPreviewImage: (PreviewImagePayload) -> Void
     let onInspectProcessEntry: (ProcessEntry) -> Void
@@ -313,7 +299,6 @@ private struct ChatMainContentContainer: View {
                     theme: theme,
                     scrollHandle: scrollHandle,
                     isPinnedToBottom: $isPinnedToBottom,
-                    onFreeSelect: onFreeSelect,
                     onShare: onShare,
                     onPreviewImage: onPreviewImage,
                     onInspectProcessEntry: onInspectProcessEntry,
@@ -491,7 +476,6 @@ private struct ChatMessageListSection: View {
     let theme: AppTheme
     let scrollHandle: ChatScrollHandle
     @Binding var isPinnedToBottom: Bool
-    let onFreeSelect: (FreeTextSelectionPayload) -> Void
     let onShare: (SharePayload) -> Void
     let onPreviewImage: (PreviewImagePayload) -> Void
     let onInspectProcessEntry: (ProcessEntry) -> Void
@@ -501,6 +485,7 @@ private struct ChatMessageListSection: View {
     @State private var expandedProcessIds: Set<String> = []
     @State private var listContentWidth: CGFloat = max(240, UIScreen.main.bounds.width - 36)
     @State private var copiedMessageId: String?
+    @State private var branchingMessageId: String?
 
     var body: some View {
         let sessionKey = sessionList.selectedSessionId ?? "new_session"
@@ -667,7 +652,7 @@ private struct ChatMessageListSection: View {
                     estimatedHeight: estH,
                     topSpacing: 22,
                     makeView: {
-                        wrapCell(userMessageRow(message, isBookmarked: isBookmarked, linkContext: linkCtx))
+                        wrapCell(userMessageRow(message, linkContext: linkCtx))
                     }
                 ))
             } else {
@@ -729,6 +714,7 @@ private struct ChatMessageListSection: View {
                     || !(message.errorMessage ?? "").isEmpty
                 if hasBodyContent {
                     let isCopied = (copiedMessageId == message.id)
+                    let isBranching = (branchingMessageId == message.id)
                     var bh = Hasher()
                     bh.combine(themeSig)
                     bh.combine(linkCtx.baseURL?.absoluteString)
@@ -746,6 +732,7 @@ private struct ChatMessageListSection: View {
                     bh.combine(message.tokenCount)
                     bh.combine(isBookmarked)
                     bh.combine(isCopied)
+                    bh.combine(isBranching)
 
                     let newlineCount = message.text.filter { $0 == "\n" }.count
                     let estLines = max(1, (message.text.count + 23) / 24)
@@ -765,6 +752,7 @@ private struct ChatMessageListSection: View {
                                     message,
                                     isBookmarked: isBookmarked,
                                     isCopied: isCopied,
+                                    isBranching: isBranching,
                                     linkContext: linkCtx
                                 )
                             )
@@ -941,7 +929,8 @@ private struct ChatMessageListSection: View {
     }
 
     @ViewBuilder
-    private func userMessageRow(_ message: ChatMessage, isBookmarked: Bool, linkContext: LinkContext) -> some View {
+    private func userMessageRow(_ message: ChatMessage, linkContext: LinkContext) -> some View {
+        let maxBubbleTextWidth = max(120, listContentWidth - 44 - 32)
         HStack {
             Spacer(minLength: 44)
             VStack(alignment: .trailing, spacing: 6) {
@@ -953,39 +942,27 @@ private struct ChatMessageListSection: View {
                     }
                 }
                 if !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    MarkdownRendererView.renderPlainLinkedText(
+                    let built = MarkdownRendererView.buildPlainLinkedNSAttributed(
                         message.text,
                         theme: theme,
                         linkContext: linkContext
                     )
-                    .font(theme.font(16))
-                    .foregroundColor(theme.textPrimary)
-                    .lineSpacing(theme.lineSpacing(5))
-                    .fixedSize(horizontal: false, vertical: true)
+                    SelectableRichTextView(
+                        attributedText: built.attributed,
+                        cacheKey: built.cacheKey,
+                        maxWidth: maxBubbleTextWidth,
+                        shrinkToFitWidth: true,
+                        tintColor: UIColor(theme.accent),
+                        onOpenURL: { url in
+                            store.openLink(url)
+                        }
+                    )
                     .padding(.horizontal, 16)
                     .padding(.vertical, 11)
                     .background(
                         RoundedRectangle(cornerRadius: 18, style: .continuous)
                             .fill(theme.userBubble)
                     )
-                    .contextMenu {
-                        Button {
-                            onFreeSelect(FreeTextSelectionPayload(text: message.text, title: "自由选择文字"))
-                        } label: {
-                            Label("自由选择文字", systemImage: "text.cursor")
-                        }
-                        Button {
-                            UIPasteboard.general.string = message.text
-                            store.showToast("已复制消息")
-                        } label: {
-                            Label("复制消息", systemImage: "doc.on.doc")
-                        }
-                        Button {
-                            store.toggleBookmark(for: message)
-                        } label: {
-                            Label(isBookmarked ? "取消收藏" : "收藏消息", systemImage: isBookmarked ? "bookmark.slash" : "bookmark")
-                        }
-                    }
                 }
                 if let status = message.sendStatus {
                     userSendStatusLabel(for: message, status: status)
@@ -1000,6 +977,7 @@ private struct ChatMessageListSection: View {
         _ message: ChatMessage,
         isBookmarked: Bool,
         isCopied: Bool,
+        isBranching: Bool,
         linkContext: LinkContext
     ) -> some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -1027,32 +1005,12 @@ private struct ChatMessageListSection: View {
                     onPreviewImage: { img in
                         onPreviewImage(PreviewImagePayload(image: img))
                     },
-                    onOpenFullscreenTable: onOpenFullscreenTable
+                    onOpenFullscreenTable: onOpenFullscreenTable,
+                    onOpenURL: { url in
+                        store.openLink(url)
+                    }
                 )
                 .equatable()
-                .contextMenu {
-                    Button {
-                        onFreeSelect(FreeTextSelectionPayload(text: message.text, title: "自由选择文字"))
-                    } label: {
-                        Label("自由选择文字", systemImage: "text.cursor")
-                    }
-                    Button {
-                        UIPasteboard.general.string = message.text
-                        store.showToast("已复制回复")
-                    } label: {
-                        Label("复制全文", systemImage: "doc.on.doc")
-                    }
-                    Button {
-                        store.toggleBookmark(for: message)
-                    } label: {
-                        Label(isBookmarked ? "取消收藏" : "收藏回复", systemImage: isBookmarked ? "bookmark.slash" : "bookmark")
-                    }
-                    Button {
-                        onShare(SharePayload(text: message.text))
-                    } label: {
-                        Label("分享", systemImage: "square.and.arrow.up")
-                    }
-                }
             }
 
             if let err = message.errorMessage, !err.isEmpty {
@@ -1070,7 +1028,7 @@ private struct ChatMessageListSection: View {
                 )
             }
 
-            // Assistant footer bar: Copy, Free Select, Bookmark, Share, token usage, timestamp
+            // Assistant footer bar: Copy, Branch from node, Bookmark, Share, token usage, timestamp
             if !message.isStreaming && !message.text.isEmpty {
                 HStack(spacing: 15) {
                     Spacer()
@@ -1090,15 +1048,28 @@ private struct ChatMessageListSection: View {
                     .buttonStyle(.plain)
 
                     Button {
+                        guard branchingMessageId == nil else { return }
                         Haptic.light()
-                        onFreeSelect(FreeTextSelectionPayload(text: message.text, title: "自由选择文字"))
+                        branchingMessageId = message.id
+                        Task {
+                            await store.branchSession(at: message)
+                            branchingMessageId = nil
+                        }
                     } label: {
-                        Image(systemName: "text.cursor")
-                            .font(.system(size: 13.5))
-                            .foregroundColor(theme.textTertiary)
+                        if isBranching {
+                            ProgressView()
+                                .scaleEffect(0.58)
+                                .frame(width: 14, height: 14)
+                        } else {
+                            Image(systemName: "arrow.triangle.branch")
+                                .font(.system(size: 13))
+                                .foregroundColor(theme.textTertiary)
+                        }
                     }
                     .buttonStyle(PressScaleButtonStyle())
-                    .accessibilityLabel("自由选择文字")
+                    .disabled(branchingMessageId != nil)
+                    .accessibilityIdentifier("message_branch_\(message.id)")
+                    .accessibilityLabel("从此处创建分支")
 
                     Button {
                         Haptic.selection()

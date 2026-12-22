@@ -1291,11 +1291,21 @@ final class AppStore: ObservableObject {
         }
 
         do {
-            let result = try await backend.forkSession(
+            let isCurrent = (sessionList.selectedSessionId == session.id)
+            let result = try await backend.branchSession(
                 sessionId: session.id,
-                title: suggestedTitle,
+                runtimeSessionId: isCurrent ? timeline.activeRuntimeSessionId : nil,
+                throughMessageId: nil,
+                prefixMessageCount: nil,
+                title: nil,
+                cwd: session.cwd,
+                expectedRevision: isCurrent ? timeline.activeSessionRevision : 0,
+                expectedGeneration: isCurrent ? timeline.activeExecutionGeneration : 0,
                 profileName: connection.activeServer?.profileName
             )
+            if isCurrent, let rev = result.parentRevision {
+                timeline.activeSessionRevision = rev
+            }
             sessionList.insertOptimisticSession(
                 id: result.sessionId,
                 title: result.title ?? suggestedTitle,
@@ -1307,6 +1317,128 @@ final class AppStore: ObservableObject {
                 serverId: connection.activeServerKey
             )
             showToast("已创建分支会话")
+            await openSession(id: result.sessionId)
+            scheduleRefreshSessions(delayMs: 600)
+        } catch {
+            showToast("创建分支失败: \(error.localizedDescription)")
+        }
+    }
+
+    /// Creates a new branched session starting from a specific assistant message node
+    /// (`through_message_id` on canonical Hermes Gateway, or `count` on legacy `session.branch`).
+    func branchSession(at message: ChatMessage) async {
+        guard !message.isStreaming else {
+            showToast("请等待当前回复完成后再创建分支")
+            return
+        }
+        guard let parentId = sessionList.selectedSessionId else {
+            showToast("当前会话尚未保存，发送消息后可创建分支")
+            return
+        }
+        let parentSession = sessionList.selectedSession
+        let parentTitle = parentSession?.displayTitle ?? "对话"
+
+        guard let msgIndex = timeline.messages.firstIndex(where: { $0.id == message.id }) else {
+            showToast("未找到目标消息节点")
+            return
+        }
+        let prefixSlice = Array(timeline.messages.prefix(msgIndex + 1))
+
+        if isDemoMode {
+            let newId = "demo-branch-\(UUID().uuidString.prefix(6))"
+            let forked = sessionList.insertOptimisticSession(
+                id: newId,
+                title: "\(parentTitle) (分支)",
+                preview: parentSession?.preview ?? message.text,
+                cwd: parentSession?.cwd ?? composer.selectedWorkspaceCwd,
+                model: parentSession?.model ?? modelConfig.currentModel,
+                parentSessionId: parentId,
+                running: false,
+                serverId: connection.activeServerKey
+            )
+            sessionList.selectedSessionId = forked.id
+            timeline.messages = prefixSlice
+            timeline.updateTurnCount()
+            timeline.refreshBookmarkIdSet(forSessionId: forked.id)
+            timeline.requestScrollToBottom(animated: false)
+            showToast("已从该节点创建分支会话")
+            return
+        }
+
+        if !backend.isConnected, let server = connection.activeServer {
+            await connect(to: server, userInitiated: true, silentToast: true)
+        }
+        guard backend.isConnected else {
+            showToast("当前未连接到 Hermes")
+            return
+        }
+
+        // Resolve authoritative SQLite `historyRowId` for canonical `through_message_id`.
+        var throughRowId = timeline.messages[msgIndex].historyRowId
+        if throughRowId == nil {
+            if let page = try? await backend.fetchMessagesPage(sessionId: parentId, limit: 60, beforeCursor: nil, offset: 0) {
+                let targetText = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let exact = page.messages.first(where: { $0.id == message.id }), let rid = exact.historyRowId {
+                    throughRowId = rid
+                } else if !targetText.isEmpty,
+                          let matched = page.messages.last(where: {
+                              $0.role == message.role
+                                  && $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == targetText
+                          }),
+                          let rid = matched.historyRowId {
+                    throughRowId = rid
+                }
+                if let resolved = throughRowId,
+                   let idx = timeline.messages.firstIndex(where: { $0.id == message.id }) {
+                    timeline.messages[idx].historyRowId = resolved
+                }
+            }
+        }
+
+        let lastConversationalId = timeline.messages.last(where: { $0.role == .user || $0.role == .assistant })?.id
+        let isLatestNode = (lastConversationalId == message.id)
+        if throughRowId == nil && !isLatestNode {
+            showToast("该消息节点尚未完成服务端持久化，请稍后再试")
+            return
+        }
+
+        // Visible user+assistant prefix count for legacy `session.branch` fallback.
+        let visiblePrefixCount = prefixSlice.filter {
+            ($0.role == .user || $0.role == .assistant)
+                && (!$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !$0.images.isEmpty)
+        }.count
+
+        var runtimeId = timeline.activeRuntimeSessionId
+        if runtimeId == nil || timeline.activeSessionRevision <= 0 {
+            runtimeId = await attachRuntimeSession(storedId: parentId, showError: false)
+        }
+
+        do {
+            let result = try await backend.branchSession(
+                sessionId: parentId,
+                runtimeSessionId: runtimeId,
+                throughMessageId: throughRowId,
+                prefixMessageCount: isLatestNode ? nil : max(1, visiblePrefixCount),
+                title: nil,
+                cwd: parentSession?.cwd ?? composer.selectedWorkspaceCwd,
+                expectedRevision: timeline.activeSessionRevision,
+                expectedGeneration: timeline.activeExecutionGeneration,
+                profileName: connection.activeServer?.profileName
+            )
+            if let rev = result.parentRevision {
+                timeline.activeSessionRevision = rev
+            }
+            sessionList.insertOptimisticSession(
+                id: result.sessionId,
+                title: result.title ?? "\(parentTitle) (分支)",
+                preview: parentSession?.preview ?? message.text,
+                cwd: result.cwd ?? parentSession?.cwd ?? composer.selectedWorkspaceCwd,
+                model: parentSession?.model ?? modelConfig.currentModel,
+                parentSessionId: parentId,
+                running: false,
+                serverId: connection.activeServerKey
+            )
+            showToast("已从该节点创建分支会话")
             await openSession(id: result.sessionId)
             scheduleRefreshSessions(delayMs: 600)
         } catch {
@@ -2295,6 +2427,9 @@ final class AppStore: ObservableObject {
             }
             if let err = payload["error"] as? String, !err.isEmpty {
                 timeline.messages[idx].errorMessage = err
+            }
+            if let rowId = (payload["message_id"] as? Int) ?? (payload["row_id"] as? Int), rowId > 0 {
+                timeline.messages[idx].historyRowId = rowId
             }
             let usageDict = payload["usage"] as? [String: Any]
             if let usageDict = usageDict {

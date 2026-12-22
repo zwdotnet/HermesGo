@@ -23,6 +23,7 @@ final class HermesGoSnapshotTests: XCTestCase {
         app.launch()
         XCTAssertTrue(app.buttons["composer_model_button"].waitForExistence(timeout: 25))
         XCTAssertTrue(app.buttons["composer_voice_button"].exists, "On-device voice button should render in composer")
+        XCTAssertTrue(app.buttons["message_branch_m-2"].exists, "Per-message branch button should render in assistant footer")
         XCTAssertTrue(app.buttons["message_bookmark_m-2"].exists, "Message bookmark button should render in assistant footer")
         XCTAssertFalse(app.buttons["scroll_to_bottom_button"].exists)
         capture("01_chat_dark_typography")
@@ -183,6 +184,13 @@ final class HermesGoSnapshotTests: XCTestCase {
         RunLoop.current.run(until: Date().addingTimeInterval(0.8))
         XCTAssertFalse(longScrollBtn.exists, "Scroll-to-bottom pill should hide after jumping back to bottom of 220-message chat")
         XCTAssertTrue(lastBookmark.waitForExistence(timeout: 4), "Message #220 should be visible again after jumping to bottom")
+
+        // Verify tapping per-message branch button in footer branches from node #220 cleanly
+        let branchBtn = app.buttons["message_branch_m-long-220"]
+        XCTAssertTrue(branchBtn.waitForExistence(timeout: 4), "Per-message branch button should exist on message #220")
+        branchBtn.tap()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.6))
+        XCTAssertTrue(app.buttons["message_bookmark_m-long-220"].waitForExistence(timeout: 4), "Branched session should retain transcript up through message #220")
         app.terminate()
     }
 }

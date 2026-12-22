@@ -317,32 +317,166 @@ final class HermesBackend: AgentBackend {
         ])
     }
 
-    func forkSession(sessionId: String, title: String?, profileName: String?) async throws -> SessionForkResult {
-        do {
-            return try await http.forkSession(sessionId: sessionId, title: title)
-        } catch let httpErr as HermesHTTPError {
-            if case .httpStatus(let code, _) = httpErr, code == 404 || code == 405 || code == 501 {
-                guard ws.isConnected else {
-                    throw AgentBackendError.unsupported("当前 Hermes 服务端版本暂不支持分支会话")
+    func branchSession(
+        sessionId: String,
+        runtimeSessionId: String?,
+        throughMessageId: Int?,
+        prefixMessageCount: Int?,
+        title: String?,
+        cwd: String?,
+        expectedRevision: Int,
+        expectedGeneration: Int,
+        profileName: String?
+    ) async throws -> SessionForkResult {
+        guard ws.isConnected else { throw AgentBackendError.notConnected }
+
+        var targetSid = runtimeSessionId ?? ""
+        var rev = expectedRevision
+        var gen = expectedGeneration
+
+        // Canonical `session.mutate(branch)` requires an attached parent session with a valid revision.
+        if targetSid.isEmpty || rev <= 0 {
+            if let resumed = try? await resumeSession(sessionId: sessionId, profileName: profileName, timeoutSeconds: 15) {
+                targetSid = resumed.runtimeSessionId
+                if let r = resumed.revision { rev = r }
+                if let g = resumed.executionGeneration { gen = g }
+            } else if targetSid.isEmpty {
+                targetSid = sessionId
+            }
+        }
+
+        let requestId = UUID().uuidString.lowercased()
+        var payload: [String: Any] = [:]
+        if let title = title, !title.isEmpty {
+            payload["title"] = title
+        }
+        if let through = throughMessageId, through > 0 {
+            payload["through_message_id"] = through
+        }
+
+        var attempt = 0
+        while true {
+            var params: [String: Any] = [
+                "session_id": targetSid,
+                "request_id": requestId,
+                "expected_revision": rev,
+                "expected_generation": gen,
+                "operation": "branch",
+                "payload": payload
+            ]
+            if let profile = profileName, !profile.isEmpty { params["profile"] = profile }
+
+            do {
+                let res = try await ws.request(method: "session.mutate", params: params, timeoutSeconds: 25)
+                let info = res["info"] as? [String: Any]
+                let newId = (res["branched_session_id"] as? String)
+                    ?? (res["stored_session_id"] as? String)
+                    ?? (res["session_id"] as? String)
+                    ?? (res["id"] as? String)
+                guard let newId = newId, !newId.isEmpty else {
+                    throw HermesHTTPError.decodingError("创建分支未返回新会话 ID")
                 }
-                var params: [String: Any] = ["session_id": sessionId]
-                if let title = title, !title.isEmpty { params["title"] = title }
-                if let profile = profileName, !profile.isEmpty { params["profile"] = profile }
-                do {
-                    let res = try await ws.request(method: "session.fork", params: params, timeoutSeconds: 20)
-                    guard let newId = (res["session_id"] as? String) ?? (res["id"] as? String), !newId.isEmpty else {
-                        throw HermesHTTPError.decodingError("未返回新分支会话 ID")
+                let newTitle = (res["title"] as? String) ?? (info?["title"] as? String)
+                let newCwd = (res["cwd"] as? String) ?? (info?["cwd"] as? String)
+                let parentRev = res["revision"] as? Int
+                return SessionForkResult(sessionId: newId, title: newTitle, cwd: newCwd, parentRevision: parentRev)
+            } catch let wsErr as HermesWSError where wsErr.rpcCode == -32601 {
+                // Fallback for legacy standalone `hermes serve` gateway (`session.branch` / `session.branch_whole` / `session.branch_stored`)
+                return try await branchSessionLegacy(
+                    storedSessionId: sessionId,
+                    runtimeSessionId: runtimeSessionId ?? (targetSid.isEmpty ? nil : targetSid),
+                    prefixMessageCount: prefixMessageCount,
+                    title: title,
+                    cwd: cwd,
+                    idempotencyKey: requestId,
+                    profileName: profileName
+                )
+            } catch let wsErr as HermesWSError where attempt == 0 {
+                let reason = wsErr.rpcMeta?.reason ?? ""
+                if reason == "revision_conflict" || reason == "stale_generation" {
+                    attempt += 1
+                    if let freshRev = wsErr.rpcMeta?.revision {
+                        rev = freshRev
+                        if let freshGen = wsErr.rpcMeta?.executionGeneration { gen = freshGen }
+                        continue
                     }
-                    return SessionForkResult(
-                        sessionId: newId,
-                        title: res["title"] as? String,
-                        cwd: res["cwd"] as? String
-                    )
+                    if let resumed = try? await resumeSession(sessionId: sessionId, profileName: profileName, timeoutSeconds: 15) {
+                        targetSid = resumed.runtimeSessionId
+                        if let r = resumed.revision { rev = r }
+                        if let g = resumed.executionGeneration { gen = g }
+                        continue
+                    }
+                }
+                throw wsErr
+            }
+        }
+    }
+
+    private func branchSessionLegacy(
+        storedSessionId: String,
+        runtimeSessionId: String?,
+        prefixMessageCount: Int?,
+        title: String?,
+        cwd: String?,
+        idempotencyKey: String,
+        profileName: String?
+    ) async throws -> SessionForkResult {
+        func parseLegacyResult(_ res: [String: Any]) throws -> SessionForkResult {
+            let info = res["info"] as? [String: Any]
+            let newId = (res["stored_session_id"] as? String)
+                ?? (res["branched_session_id"] as? String)
+                ?? (res["session_id"] as? String)
+                ?? (res["id"] as? String)
+            guard let newId = newId, !newId.isEmpty else {
+                throw HermesHTTPError.decodingError("创建分支未返回新会话 ID")
+            }
+            let newTitle = (res["title"] as? String) ?? (info?["title"] as? String)
+            let newCwd = (res["cwd"] as? String) ?? (info?["cwd"] as? String)
+            return SessionForkResult(sessionId: newId, title: newTitle, cwd: newCwd, parentRevision: nil)
+        }
+
+        if let liveSid = runtimeSessionId, !liveSid.isEmpty {
+            var branchParams: [String: Any] = [
+                "session_id": liveSid,
+                "idempotency_key": idempotencyKey
+            ]
+            if let title = title, !title.isEmpty { branchParams["name"] = title }
+            if let profile = profileName, !profile.isEmpty { branchParams["profile"] = profile }
+            if let count = prefixMessageCount, count > 0 {
+                branchParams["count"] = count
+                do {
+                    let res = try await ws.request(method: "session.branch", params: branchParams, timeoutSeconds: 25)
+                    return try parseLegacyResult(res)
                 } catch let wsErr as HermesWSError where wsErr.rpcCode == -32601 {
                     throw AgentBackendError.unsupported("当前 Hermes 服务端版本暂不支持分支会话")
                 }
+            } else {
+                do {
+                    let res = try await ws.request(method: "session.branch_whole", params: branchParams, timeoutSeconds: 25)
+                    return try parseLegacyResult(res)
+                } catch let wsErr as HermesWSError where wsErr.rpcCode == -32601 {
+                    do {
+                        let res = try await ws.request(method: "session.branch", params: branchParams, timeoutSeconds: 25)
+                        return try parseLegacyResult(res)
+                    } catch let wsErr2 as HermesWSError where wsErr2.rpcCode == -32601 {
+                        throw AgentBackendError.unsupported("当前 Hermes 服务端版本暂不支持分支会话")
+                    }
+                }
             }
-            throw httpErr
+        }
+
+        var storedParams: [String: Any] = [
+            "parent_session_id": storedSessionId,
+            "source": "gui",
+            "idempotency_key": idempotencyKey
+        ]
+        if let cwd = cwd, !cwd.isEmpty { storedParams["cwd"] = cwd }
+        if let profile = profileName, !profile.isEmpty { storedParams["profile"] = profile }
+        do {
+            let res = try await ws.request(method: "session.branch_stored", params: storedParams, timeoutSeconds: 25)
+            return try parseLegacyResult(res)
+        } catch let wsErr as HermesWSError where wsErr.rpcCode == -32601 {
+            throw AgentBackendError.unsupported("当前 Hermes 服务端版本暂不支持分支会话")
         }
     }
 
