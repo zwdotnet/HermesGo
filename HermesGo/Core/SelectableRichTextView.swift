@@ -112,7 +112,7 @@ enum SelectableRichTextSizer {
     }
 }
 
-private final class InlineSelectableUITextView: UITextView {
+private final class RichInlineSelectableTextView: UITextView {
     var lastCacheKey: String = ""
     var onOpenURL: ((URL) -> Void)?
 
@@ -178,7 +178,7 @@ private final class InlineSelectableUITextView: UITextView {
     }
 }
 
-extension InlineSelectableUITextView: UIGestureRecognizerDelegate {
+extension RichInlineSelectableTextView: UIGestureRecognizerDelegate {
     func gestureRecognizer(
         _ gestureRecognizer: UIGestureRecognizer,
         shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
@@ -193,8 +193,8 @@ private struct SelectableRichTextRepresentable: UIViewRepresentable {
     let tintColor: UIColor
     let onOpenURL: ((URL) -> Void)?
 
-    func makeUIView(context: Context) -> InlineSelectableUITextView {
-        let tv = InlineSelectableUITextView(frame: .zero, textContainer: nil)
+    func makeUIView(context: Context) -> RichInlineSelectableTextView {
+        let tv = RichInlineSelectableTextView(frame: .zero, textContainer: nil)
         tv.tintColor = tintColor
         tv.onOpenURL = onOpenURL
         tv.attributedText = attributedText
@@ -202,7 +202,7 @@ private struct SelectableRichTextRepresentable: UIViewRepresentable {
         return tv
     }
 
-    func updateUIView(_ uiView: InlineSelectableUITextView, context: Context) {
+    func updateUIView(_ uiView: RichInlineSelectableTextView, context: Context) {
         uiView.tintColor = tintColor
         uiView.onOpenURL = onOpenURL
         // Only overwrite attributedText when content/style actually changed so active selection handles survive unrelated updates
