@@ -30,7 +30,13 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install XcodeGen
-        run: brew install xcodegen ldid
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o /tmp/xcodegen.zip
+            unzip -qo /tmp/xcodegen.zip -d /tmp/xcodegen
+            (cd /tmp/xcodegen/xcodegen && ./install.sh)
+          fi
+          xcodegen --version
 
       - name: Generate Xcode project
         run: xcodegen generate
@@ -62,9 +68,13 @@ jobs:
           rm -rf build/Payload build/HermesGo-iOS15-TrollStore.ipa
           mkdir -p build/Payload
           cp -R "$APP_PATH" build/Payload/
-          # Remove any stale code signature and apply clean ad-hoc fake signature for TrollStore / sideloading
+          # Remove any stale code signature and apply clean ad-hoc signature for TrollStore / sideloading
           rm -rf build/Payload/HermesGo.app/_CodeSignature
-          ldid -S build/Payload/HermesGo.app/HermesGo
+          if command -v ldid >/dev/null 2>&1; then
+            ldid -S build/Payload/HermesGo.app/HermesGo
+          else
+            codesign --force --sign - --timestamp=none build/Payload/HermesGo.app
+          fi
           cd build
           zip -qry HermesGo-iOS15-TrollStore.ipa Payload
           ls -lh HermesGo-iOS15-TrollStore.ipa
@@ -106,7 +116,13 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o /tmp/xcodegen.zip
+            unzip -qo /tmp/xcodegen.zip -d /tmp/xcodegen
+            (cd /tmp/xcodegen/xcodegen && ./install.sh)
+          fi
+          xcodegen --version
 
       - name: Generate Xcode project
         run: xcodegen generate
@@ -144,6 +160,24 @@ jobs:
           xcrun simctl ui "$SIM_ID" appearance dark || true
           xcrun simctl status_bar "$SIM_ID" override --time "20:05" --batteryState charged --batteryLevel 100 --wifiBars 3 --cellularBars 4 || true
 
+      - name: Run AgentAppCore Unit Tests
+        run: |
+          set -o pipefail
+          mkdir -p build
+          xcodebuild \
+            -project HermesGo.xcodeproj \
+            -scheme HermesGo \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination "id=${{ steps.sim.outputs.udid }}" \
+            -derivedDataPath build/SimDerivedData \
+            -only-testing:HermesGoTests \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGN_IDENTITY="-" \
+            DEVELOPMENT_TEAM="" \
+            test | tee build/xcodebuild-unittest.log
+
       - name: Run XCUITest screenshot capture
         run: |
           set -o pipefail
@@ -157,6 +191,7 @@ jobs:
             -destination "id=${{ steps.sim.outputs.udid }}" \
             -resultBundlePath build/TestResults.xcresult \
             -derivedDataPath build/SimDerivedData \
+            -only-testing:HermesGoUITests \
             ONLY_ACTIVE_ARCH=YES \
             CODE_SIGNING_ALLOWED=YES \
             CODE_SIGN_IDENTITY="-" \
@@ -203,6 +238,7 @@ jobs:
           name: ui-screenshots
           path: |
             build/screenshots/*.png
+            build/xcodebuild-unittest.log
             build/xcodebuild-uitest.log
           if-no-files-found: warn
           retention-days: 14
