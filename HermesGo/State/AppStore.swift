@@ -43,6 +43,7 @@ final class AppStore: ObservableObject {
 
     var browserAuthCookies: [HTTPCookie] { backend.authCookies }
     var browserAuthBearerToken: String? { backend.authBearerToken }
+    var browserAuthHeaders: [String: String] { backend.sameOriginAuthHeaders }
     var isInBackground: Bool { connectionCoordinator.isInBackground }
     var shouldAutoReconnect: Bool { connectionCoordinator.shouldAutoReconnect }
 
@@ -98,7 +99,13 @@ final class AppStore: ObservableObject {
         }
 
         timeline.onStreamingChanged = { [weak self] streaming in
-            self?.composer.isTurnStreaming = streaming
+            guard let self = self else { return }
+            self.composer.isTurnStreaming = streaming
+            self.syncRealtimePingPreference()
+        }
+
+        navigation.onRealtimeTriggerChanged = { [weak self] in
+            self?.syncRealtimePingPreference()
         }
 
         streamEngine.bindBackendCallbacks()
@@ -108,6 +115,7 @@ final class AppStore: ObservableObject {
         } else {
             AppLogger.shared.info("App", "\(AgentAppIdentity.current.appName) \(AppVersion.fullDisplayString) launched")
             if let server = connection.activeServer {
+                sessionList.activeServerKey = server.id.uuidString
                 sessionCoordinator.hydrateOfflineSnapshot(for: server)
                 connectionCoordinator.startNetworkMonitor()
                 Task { await connect(to: server, userInitiated: true) }
@@ -117,6 +125,15 @@ final class AppStore: ObservableObject {
                 navigation.isServerSetupPresented = true
             }
         }
+        syncRealtimePingPreference()
+    }
+
+    func syncRealtimePingPreference() {
+        let prefersRealtime = timeline.isStreaming
+            || navigation.isDrawerOpen
+            || (navigation.isSplitLayoutActive && navigation.isSplitSidebarVisible)
+            || navigation.isNetworkReportPresented
+        backend.setRealtimePingPreferred(prefersRealtime)
     }
 
     /// Switches the active `AgentBackend` adapter when connecting to a profile with a different `backendKind`.
@@ -131,6 +148,7 @@ final class AppStore: ObservableObject {
         backend.disconnect(notify: false, clearCookies: true)
         backend = nextBackend
         streamEngine.bindBackendCallbacks()
+        syncRealtimePingPreference()
         AppLogger.shared.info("Backend", "switched adapter to \(kind.rawValue)")
     }
 
@@ -271,6 +289,10 @@ final class AppStore: ObservableObject {
 
     func openBookmarkedSession(_ record: BookmarkedMessageRecord) async {
         await sessionCoordinator.openBookmarkedSession(record)
+    }
+
+    func updateReadingPosition(isPinnedToBottom: Bool, anchorMessageId: String?) {
+        sessionCoordinator.updateReadingPosition(isPinnedToBottom: isPinnedToBottom, anchorMessageId: anchorMessageId)
     }
 
     func clearLocalCache() {

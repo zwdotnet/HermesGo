@@ -411,13 +411,31 @@ struct SettingsView: View {
 
 // MARK: - Server Management List
 
+private enum ServerEditorModal: Identifiable {
+    case add
+    case edit(ServerProfile)
+
+    var id: String {
+        switch self {
+        case .add: return "add"
+        case .edit(let p): return "edit-\(p.id.uuidString)"
+        }
+    }
+
+    var profile: ServerProfile? {
+        switch self {
+        case .add: return nil
+        case .edit(let p): return p
+        }
+    }
+}
+
 struct ServerManagementView: View {
     @EnvironmentObject var store: AppStore
     @EnvironmentObject var connection: ConnectionStore
     @EnvironmentObject var preferences: AppPreferencesStore
     @Environment(\.colorScheme) private var colorScheme
-    @State private var editingServer: ServerProfile?
-    @State private var showAddSheet: Bool = false
+    @State private var activeEditorModal: ServerEditorModal? = nil
 
     private var theme: AppTheme {
         AppTheme(isDark: colorScheme == .dark, typography: preferences.typography)
@@ -457,7 +475,7 @@ struct ServerManagementView: View {
                                 }
                                 Spacer()
                                 Button("编辑") {
-                                    editingServer = server
+                                    activeEditorModal = .edit(server)
                                 }
                                 .font(.system(size: 13))
                                 .foregroundColor(theme.accent)
@@ -483,20 +501,14 @@ struct ServerManagementView: View {
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
                 Button {
-                    showAddSheet = true
+                    activeEditorModal = .add
                 } label: {
                     Image(systemName: "plus")
                 }
             }
         }
-        .sheet(isPresented: $showAddSheet) {
-            ServerSetupView(editingProfile: nil)
-                .environmentObject(store)
-                .environmentObject(preferences)
-                .environmentObject(connection)
-        }
-        .sheet(item: $editingServer) { server in
-            ServerSetupView(editingProfile: server)
+        .sheet(item: $activeEditorModal) { modal in
+            ServerSetupView(editingProfile: modal.profile)
                 .environmentObject(store)
                 .environmentObject(preferences)
                 .environmentObject(connection)
@@ -520,6 +532,7 @@ struct ServerSetupView: View {
     @State private var username: String = ""
     @State private var secret: String = ""
     @State private var profileName: String = ""
+    @State private var backendKind: AgentBackendKind = .hermes
     @State private var isTesting: Bool = false
     @State private var testResultText: String?
     @State private var testSucceeded: Bool = false
@@ -574,6 +587,26 @@ struct ServerSetupView: View {
                         }
 
                         fieldGroup(title: "高级（可选）") {
+                            if store.backendRegistry.supportedKinds().count > 1 || backendKind != .hermes {
+                                HStack {
+                                    Text("后端协议")
+                                        .font(.system(size: 14.5))
+                                        .foregroundColor(theme.textSecondary)
+                                        .frame(width: 82, alignment: .leading)
+                                    Spacer()
+                                    Picker("", selection: $backendKind) {
+                                        let kinds = store.backendRegistry.supportedKinds()
+                                        ForEach(kinds.isEmpty ? AgentBackendKind.allCases : kinds) { kind in
+                                            Text(kind.displayName).tag(kind)
+                                        }
+                                    }
+                                    .pickerStyle(.menu)
+                                    .accentColor(theme.accent)
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                Divider().background(theme.divider)
+                            }
                             labeledInput("Profile 名称", placeholder: "留空使用默认 profile", text: $profileName, isURL: true)
                         }
 
@@ -655,6 +688,7 @@ struct ServerSetupView: View {
                 authMode = p.authMode
                 username = p.username
                 profileName = p.profileName
+                backendKind = p.backendKind
             }
         }
     }
@@ -666,7 +700,8 @@ struct ServerSetupView: View {
             baseURLString: baseURL.trimmingCharacters(in: .whitespacesAndNewlines),
             authMode: authMode,
             username: username.trimmingCharacters(in: .whitespacesAndNewlines),
-            profileName: profileName.trimmingCharacters(in: .whitespacesAndNewlines)
+            profileName: profileName.trimmingCharacters(in: .whitespacesAndNewlines),
+            backendKind: backendKind
         )
     }
 

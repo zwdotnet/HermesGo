@@ -32,7 +32,9 @@ jobs:
       - name: Install XcodeGen
         run: |
           if ! command -v xcodegen >/dev/null 2>&1; then
-            curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o /tmp/xcodegen.zip
+            XCODEGEN_VER="2.42.0"
+            curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VER}/xcodegen.zip" -o /tmp/xcodegen.zip \
+              || curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o /tmp/xcodegen.zip
             unzip -qo /tmp/xcodegen.zip -d /tmp/xcodegen
             (cd /tmp/xcodegen/xcodegen && ./install.sh)
           fi
@@ -60,6 +62,14 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             DEVELOPMENT_TEAM="" \
             clean build | tee build/xcodebuild-release.log
+
+      - name: Enforce zero Swift compiler warnings (Release)
+        run: |
+          if grep -E '\.swift:[0-9]+:[0-9]+: warning:' build/xcodebuild-release.log; then
+            echo "::error::Swift compiler warnings detected in Release build"
+            exit 1
+          fi
+          echo "Verified 0 Swift compiler warnings in Release build."
 
       - name: Package IPA for TrollStore
         run: |
@@ -118,7 +128,9 @@ jobs:
       - name: Install XcodeGen
         run: |
           if ! command -v xcodegen >/dev/null 2>&1; then
-            curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o /tmp/xcodegen.zip
+            XCODEGEN_VER="2.42.0"
+            curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VER}/xcodegen.zip" -o /tmp/xcodegen.zip \
+              || curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o /tmp/xcodegen.zip
             unzip -qo /tmp/xcodegen.zip -d /tmp/xcodegen
             (cd /tmp/xcodegen/xcodegen && ./install.sh)
           fi
@@ -197,6 +209,14 @@ jobs:
             CODE_SIGN_IDENTITY="-" \
             DEVELOPMENT_TEAM="" \
             test | tee build/xcodebuild-uitest.log
+
+      - name: Enforce zero Swift compiler warnings (Debug & Tests)
+        run: |
+          if grep -E '\.swift:[0-9]+:[0-9]+: warning:' build/xcodebuild-unittest.log build/xcodebuild-uitest.log; then
+            echo "::error::Swift compiler warnings detected in Debug/Test builds"
+            exit 1
+          fi
+          echo "Verified 0 Swift compiler warnings in Debug & Test builds."
 
       - name: Export PNG screenshots from xcresult
         if: always()

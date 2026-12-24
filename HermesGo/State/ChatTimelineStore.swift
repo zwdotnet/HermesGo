@@ -1,6 +1,12 @@
 import AgentAppCore
 import Foundation
 
+struct ScrollToMessageRequest: Equatable {
+    let token: Int
+    let messageId: String
+    let animated: Bool
+}
+
 /// Isolated active-conversation timeline, streaming coalescer, upward pagination,
 /// approvals/clarifies, usage telemetry, and local bookmark domain.
 @MainActor
@@ -33,6 +39,10 @@ final class ChatTimelineStore: ObservableObject {
     @Published var scrollToBottomToken: Int = 0
     var scrollToBottomAnimated: Bool = false
     var scrollToBottomOnlyIfPinned: Bool = false
+    @Published var scrollToMessageRequest: ScrollToMessageRequest? = nil
+    @Published var highlightedMessageId: String? = nil
+    private var nextMessageScrollToken: Int = 0
+    private var highlightClearTask: Task<Void, Never>?
 
     // Runtime & pagination metadata (non-published to avoid needless redraws)
     var activeRuntimeSessionId: String?
@@ -42,6 +52,8 @@ final class ChatTimelineStore: ObservableObject {
     var loadedRemoteRowCount: Int = 0
     var hasSyncedCurrentSession: Bool = false
     var lastStreamMessageId: String? = nil
+    var currentIsPinnedToBottom: Bool = true
+    var currentAnchorMessageId: String? = nil
     var isDemoMode: Bool = false
 
     var onStreamingChanged: ((Bool) -> Void)?
@@ -66,21 +78,47 @@ final class ChatTimelineStore: ObservableObject {
         scrollToBottomToken &+= 1
     }
 
+    func requestScrollToMessage(id: String, animated: Bool = true, highlight: Bool = false) {
+        nextMessageScrollToken &+= 1
+        scrollToMessageRequest = ScrollToMessageRequest(
+            token: nextMessageScrollToken,
+            messageId: id,
+            animated: animated
+        )
+        if highlight {
+            highlightClearTask?.cancel()
+            highlightedMessageId = id
+            highlightClearTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 2_200_000_000)
+                guard !Task.isCancelled, let self = self else { return }
+                if self.highlightedMessageId == id {
+                    self.highlightedMessageId = nil
+                }
+            }
+        }
+    }
+
     // MARK: - Memory + SQLite Cache
 
+    private static func memoryCacheKey(serverId: String, sessionId: String) -> String {
+        "\(serverId)::\(sessionId)"
+    }
+
     func cachedMessages(serverId: String, sessionId: String) -> [ChatMessage]? {
-        if let hit = memoryMessagesCache[sessionId] {
+        let memKey = Self.memoryCacheKey(serverId: serverId, sessionId: sessionId)
+        if let hit = memoryMessagesCache[memKey] {
             return hit
         }
         guard !isDemoMode else { return nil }
         let disk = LocalCacheDatabase.shared.loadMessagesSync(ChatMessage.self, serverId: serverId, sessionId: sessionId)
         guard !disk.isEmpty else { return nil }
-        storeInMemoryCache(disk, for: sessionId)
+        storeInMemoryCache(disk, forKey: memKey)
         return disk
     }
 
     func persistMessages(_ msgs: [ChatMessage], serverId: String, sessionId: String) {
-        storeInMemoryCache(msgs, for: sessionId)
+        let memKey = Self.memoryCacheKey(serverId: serverId, sessionId: sessionId)
+        storeInMemoryCache(msgs, forKey: memKey)
         guard !isDemoMode else { return }
         let rows = msgs
             .filter { $0.sendStatus != .sending && $0.sendStatus != .failed }
@@ -93,10 +131,10 @@ final class ChatTimelineStore: ObservableObject {
         memoryCacheOrder.removeAll()
     }
 
-    private func storeInMemoryCache(_ msgs: [ChatMessage], for sessionId: String) {
-        memoryMessagesCache[sessionId] = msgs
-        memoryCacheOrder.removeAll(where: { $0 == sessionId })
-        memoryCacheOrder.append(sessionId)
+    private func storeInMemoryCache(_ msgs: [ChatMessage], forKey cacheKey: String) {
+        memoryMessagesCache[cacheKey] = msgs
+        memoryCacheOrder.removeAll(where: { $0 == cacheKey })
+        memoryCacheOrder.append(cacheKey)
         while memoryCacheOrder.count > maxMemoryCachedSessions {
             let evicted = memoryCacheOrder.removeFirst()
             memoryMessagesCache.removeValue(forKey: evicted)
@@ -295,6 +333,11 @@ final class ChatTimelineStore: ObservableObject {
         oldestCursor = nil
         loadedRemoteRowCount = 0
         hasSyncedCurrentSession = false
+        currentIsPinnedToBottom = true
+        currentAnchorMessageId = nil
+        scrollToMessageRequest = nil
+        highlightClearTask?.cancel()
+        highlightedMessageId = nil
         bookmarkedMessageIds = []
         usage = SessionUsage(model: model, provider: provider)
     }

@@ -453,7 +453,11 @@ final class StreamEventEngine {
             store.timeline.requestScrollToBottom(animated: true, onlyIfPinned: true)
             if let sid = store.sessionList.selectedSessionId {
                 store.timeline.persistMessages(store.timeline.messages, serverId: store.connection.activeServerKey, sessionId: sid)
-                store.sessionCoordinator.persistSessionUIState(sessionId: sid, isPinnedToBottom: true)
+                store.sessionCoordinator.persistSessionUIState(
+                    sessionId: sid,
+                    isPinnedToBottom: store.timeline.currentIsPinnedToBottom,
+                    anchorMessageId: store.timeline.currentAnchorMessageId
+                )
             }
             if store.isInBackground && store.preferences.backgroundNotificationsEnabled {
                 let targetSid = store.sessionList.selectedSessionId ?? sessionId ?? ""

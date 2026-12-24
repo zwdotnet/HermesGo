@@ -31,27 +31,48 @@ enum HermesHTTPError: LocalizedError {
 }
 
 final class HermesHTTPClient {
+    struct ClientConfig {
+        var baseURL: URL? = nil
+        var authMode: ServerAuthMode = .password
+        var bearerToken: String = ""
+        var profileName: String = ""
+    }
+
     let session: URLSession
-    private(set) var baseURL: URL?
-    private(set) var authMode: ServerAuthMode = .password
-    private(set) var bearerToken: String = ""
-    private(set) var profileName: String = ""
+    private let configLock = NSLock()
+    private var config = ClientConfig()
+
+    var baseURL: URL? { snapshotConfig().baseURL }
+    var authMode: ServerAuthMode { snapshotConfig().authMode }
+    var bearerToken: String { snapshotConfig().bearerToken }
+    var profileName: String { snapshotConfig().profileName }
 
     init() {
-        let config = URLSessionConfiguration.ephemeral
-        config.networkServiceType = .responsiveData
-        config.timeoutIntervalForRequest = 20
-        config.timeoutIntervalForResource = 60
-        config.httpShouldSetCookies = true
-        config.httpCookieAcceptPolicy = .always
-        self.session = URLSession(configuration: config)
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.networkServiceType = .responsiveData
+        sessionConfig.timeoutIntervalForRequest = 20
+        sessionConfig.timeoutIntervalForResource = 60
+        sessionConfig.httpShouldSetCookies = true
+        sessionConfig.httpCookieAcceptPolicy = .always
+        self.session = URLSession(configuration: sessionConfig)
+    }
+
+    private func snapshotConfig() -> ClientConfig {
+        configLock.lock()
+        defer { configLock.unlock() }
+        return config
     }
 
     func configure(baseURL: URL, authMode: ServerAuthMode, secret: String, profileName: String) {
-        self.baseURL = baseURL
-        self.authMode = authMode
-        self.bearerToken = (authMode == .bearerToken) ? secret : ""
-        self.profileName = profileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let next = ClientConfig(
+            baseURL: baseURL,
+            authMode: authMode,
+            bearerToken: (authMode == .bearerToken) ? secret : "",
+            profileName: profileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        configLock.lock()
+        self.config = next
+        configLock.unlock()
     }
 
     func clearCookies() {
@@ -64,14 +85,14 @@ final class HermesHTTPClient {
 
     // MARK: - Core Request Builder
 
-    private func makeURL(path: String, queryItems: [URLQueryItem] = [], includeProfile: Bool = true) throws -> URL {
-        guard let base = baseURL else { throw HermesHTTPError.invalidURL }
+    private func makeURL(path: String, queryItems: [URLQueryItem] = [], includeProfile: Bool = true, config cfg: ClientConfig) throws -> URL {
+        guard let base = cfg.baseURL else { throw HermesHTTPError.invalidURL }
         var components = URLComponents(url: base, resolvingAgainstBaseURL: false)
         let basePath = components?.path ?? ""
         components?.path = basePath + (path.hasPrefix("/") ? path : "/" + path)
         var allItems = queryItems
-        if includeProfile && !profileName.isEmpty && !allItems.contains(where: { $0.name == "profile" }) {
-            allItems.append(URLQueryItem(name: "profile", value: profileName))
+        if includeProfile && !cfg.profileName.isEmpty && !allItems.contains(where: { $0.name == "profile" }) {
+            allItems.append(URLQueryItem(name: "profile", value: cfg.profileName))
         }
         if !allItems.isEmpty {
             components?.queryItems = allItems
@@ -88,18 +109,19 @@ final class HermesHTTPClient {
         timeout: TimeInterval = 20,
         includeProfile: Bool = true
     ) throws -> URLRequest {
-        let url = try makeURL(path: path, queryItems: queryItems, includeProfile: includeProfile)
+        let cfg = snapshotConfig()
+        let url = try makeURL(path: path, queryItems: queryItems, includeProfile: includeProfile, config: cfg)
         var req = URLRequest(url: url, timeoutInterval: timeout)
         req.httpMethod = method
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         if method != "GET" && method != "HEAD" && method != "OPTIONS",
-           let base = baseURL, let scheme = base.scheme, let host = base.host {
+           let base = cfg.baseURL, let scheme = base.scheme, let host = base.host {
             let portPart = base.port.map { ":\($0)" } ?? ""
             req.setValue("\(scheme)://\(host)\(portPart)", forHTTPHeaderField: "Origin")
         }
-        if authMode == .bearerToken && !bearerToken.isEmpty {
-            req.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
-            req.setValue(bearerToken, forHTTPHeaderField: "X-Hermes-Session-Token")
+        if cfg.authMode == .bearerToken && !cfg.bearerToken.isEmpty {
+            req.setValue("Bearer \(cfg.bearerToken)", forHTTPHeaderField: "Authorization")
+            req.setValue(cfg.bearerToken, forHTTPHeaderField: "X-Hermes-Session-Token")
         }
         if let jsonBody = jsonBody {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -334,8 +356,9 @@ final class HermesHTTPClient {
             timeout: 30
         )
         let (data, _) = try await perform(req)
-        let capturedBase = baseURL
-        let capturedProfile = profileName.isEmpty ? "default" : profileName
+        let cfg = snapshotConfig()
+        let capturedBase = cfg.baseURL
+        let capturedProfile = cfg.profileName.isEmpty ? "default" : cfg.profileName
         let capturedSessionId = sessionId
         let requestedLimit = limit
         // Decode JSON + offload inline base64 images to DiskImageCache off the main actor
@@ -440,9 +463,10 @@ final class HermesHTTPClient {
 
     /// Fetches remote image bytes via the authenticated ephemeral URLSession (carries login cookies and, for same-host URLs, Bearer headers).
     func fetchImageData(from urlString: String, sessionId: String? = nil) async throws -> Data {
+        let cfg = snapshotConfig()
         let ctx = LinkContext(
-            baseURL: baseURL,
-            profileName: profileName.isEmpty ? "default" : profileName,
+            baseURL: cfg.baseURL,
+            profileName: cfg.profileName.isEmpty ? "default" : cfg.profileName,
             sessionId: sessionId
         )
         guard let resolvedURL = LinkResolver.resolve(urlString, context: ctx) else {
@@ -452,12 +476,12 @@ final class HermesHTTPClient {
         var req = URLRequest(url: resolvedURL, timeoutInterval: 25)
         req.httpMethod = "GET"
         req.setValue("image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
-        if authMode == .bearerToken, !bearerToken.isEmpty,
-           let baseHost = baseURL?.host?.lowercased(),
+        if cfg.authMode == .bearerToken, !cfg.bearerToken.isEmpty,
+           let baseHost = cfg.baseURL?.host?.lowercased(),
            let targetHost = resolvedURL.host?.lowercased(),
            baseHost == targetHost {
-            req.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
-            req.setValue(bearerToken, forHTTPHeaderField: "X-Hermes-Session-Token")
+            req.setValue("Bearer \(cfg.bearerToken)", forHTTPHeaderField: "Authorization")
+            req.setValue(cfg.bearerToken, forHTTPHeaderField: "X-Hermes-Session-Token")
         }
         let (data, _) = try await perform(req)
         return data
@@ -787,7 +811,7 @@ final class HermesHTTPClient {
         for (idx, m) in matches.enumerated() {
             guard m.numberOfRanges >= 2 else { continue }
             let path = ns.substring(with: m.range(at: 1))
-            if let dlURL = LinkResolver.buildHermesDownloadURL(fsPath: path, context: linkContext) {
+            if let dlURL = HermesBackend.buildHermesDownloadURL(fsPath: path, context: linkContext) {
                 images.append(ChatImageItem(id: "\(rowId)-atimg-\(idx)", remoteURL: dlURL.absoluteString))
             }
         }

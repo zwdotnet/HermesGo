@@ -39,9 +39,23 @@ public final class AppLogger {
 
     private var memoryLines: [String] = []
     private let maxMemoryLines = 600
-    public var isDemoMode: Bool = false
+    private let demoLock = NSLock()
+    private var _isDemoMode: Bool = false
+    public var isDemoMode: Bool {
+        get {
+            demoLock.lock()
+            defer { demoLock.unlock() }
+            return _isDemoMode
+        }
+        set {
+            demoLock.lock()
+            _isDemoMode = newValue
+            demoLock.unlock()
+        }
+    }
 
     private init() {
+        AgentAppIdentity.markStorageInitialized()
         let docs = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
         let logFile = AgentAppIdentity.current.logFileName
@@ -186,11 +200,12 @@ public final class AppLogger {
     }
 
     public func seedDemoLines() {
+        isDemoMode = true
         queue.sync {
-            isDemoMode = true
             let base = Date()
+            let appName = AgentAppIdentity.current.appName
             let items: [(Double, AppLogLevel, String, String)] = [
-                (-180, .info, "App", "HermesGo \(AppVersion.fullDisplayString) started"),
+                (-180, .info, "App", "\(appName) \(AppVersion.fullDisplayString) started"),
                 (-179.8, .net, "HTTP", "GET /api/health -> 200 (4 ms)"),
                 (-179.6, .net, "HTTP", "POST /api/auth/ws-ticket -> 200 (3 ms)"),
                 (-179.5, .net, "WS", "connecting ws://server.local/api/ws"),
@@ -246,16 +261,22 @@ public final class AppLogger {
 
     public static func redactSecrets(_ input: String) -> String {
         var text = input
-        // Redact query secrets: ?ticket=... or &token=...
-        let patterns = [
-            #"(?i)([?&](?:ticket|token|api_key|key|secret|password)=)[^&\s\"]+"#,
-            #"(?i)(Bearer\s+)[A-Za-z0-9._\-~+/=]+"#,
-            #"(?i)("?(?:password|api_key|token|secret|ticket)"?\s*[:=]\s*"?)[^",}\s]+"#
+        // 1. Query secrets: ?ticket=... or &token=...
+        // 2. Authorization Bearer / Basic headers
+        // 3. Quoted JSON / key-value strings (even when password/secret contains spaces or escaped quotes)
+        // 4. HTTP header lines (Cookie, Set-Cookie, X-...-Token, Api-Key)
+        // 5. Unquoted key=value or key: value pairs
+        let patterns: [(pattern: String, template: String)] = [
+            (#"(?i)([?&](?:ticket|token|api_key|apikey|key|secret|password|passwd)=)[^&\s\"']+"#, "$1[REDACTED]"),
+            (#"(?i)((?:Authorization\s*[:=]\s*)?(?:Bearer|Basic)\s+)[A-Za-z0-9._\-~+/=]+"#, "$1[REDACTED]"),
+            (#"(?i)("?(?:[a-z0-9_.\-]*?(?:password|passwd|api_key|apikey|token|secret|ticket|cookie))"?\s*[:=]\s*")([^"\\]*(?:\\.[^"\\]*)*)""#, "$1[REDACTED]\""),
+            (#"(?i)(\b(?:Cookie|Set-Cookie|[A-Za-z0-9]+-(?:[A-Za-z0-9\-]*-)?(?:Token|Secret|Key|Ticket))\s*:\s*)[^\r\n\"',}]+"#, "$1[REDACTED]"),
+            (#"(?i)("?(?:[a-z0-9_.\-]*?(?:password|passwd|api_key|apikey|token|secret|ticket))"?\s*[:=]\s*)(?!\[REDACTED\])[^",}\s\r\n]+"#, "$1[REDACTED]")
         ]
-        for pattern in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern) {
+        for item in patterns {
+            if let regex = try? NSRegularExpression(pattern: item.pattern) {
                 let range = NSRange(text.startIndex..., in: text)
-                text = regex.stringByReplacingMatches(in: text, range: range, withTemplate: "$1[REDACTED]")
+                text = regex.stringByReplacingMatches(in: text, range: range, withTemplate: item.template)
             }
         }
         if let dataUriRegex = try? NSRegularExpression(pattern: #"data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]{32,}"#) {
@@ -563,11 +584,25 @@ public final class NetworkMetricsStore {
     private var samples: [NetworkProbeSample] = []
     private var isDirty = false
     private var lastFlush: Date = .distantPast
-    public var isDemoMode: Bool = false
+    private let demoLock = NSLock()
+    private var _isDemoMode: Bool = false
+    public var isDemoMode: Bool {
+        get {
+            demoLock.lock()
+            defer { demoLock.unlock() }
+            return _isDemoMode
+        }
+        set {
+            demoLock.lock()
+            _isDemoMode = newValue
+            demoLock.unlock()
+        }
+    }
 
     public let metricsFileURL: URL
 
     private init() {
+        AgentAppIdentity.markStorageInitialized()
         let docs = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
         let dir = docs.appendingPathComponent("Logs", isDirectory: true)
@@ -629,8 +664,8 @@ public final class NetworkMetricsStore {
     }
 
     public func seedDemoSamples() {
+        isDemoMode = true
         queue.sync {
-            isDemoMode = true
             let now = Date().timeIntervalSince1970
             var seeded: [NetworkProbeSample] = []
             // Yesterday: 310 wifi samples, 100% ok, 2-8ms
@@ -670,7 +705,7 @@ public final class NetworkMetricsStore {
                 days: days,
                 grade: .empty,
                 headline: "还没有足够的连接采样数据。",
-                dateRangeText: "连接服务器后每 2 秒自动记录一次状态",
+                dateRangeText: "连接服务器后自动按需记录连接质量",
                 totalCount: 0,
                 successCount: 0,
                 successRate: 0,
@@ -682,7 +717,7 @@ public final class NetworkMetricsStore {
                 jitterMs: nil,
                 dailyBuckets: [],
                 channelBuckets: [],
-                insights: ["保持 App 连接到 Hermes 服务几秒后，即可查看成功率、延迟和抖动统计。"]
+                insights: ["保持 App 连接到 Agent 服务几秒后，即可查看成功率、延迟和抖动统计。"]
             )
         }
 
@@ -761,7 +796,7 @@ public final class NetworkMetricsStore {
         let headline: String
         if failCount >= 3 || (total >= 20 && rate < 97) {
             grade = .issue
-            headline = "有 \(failCount) 次探测未应答，先确认服务器在线、Hermes 在跑或 VPN 正常。"
+            headline = "有 \(failCount) 次探测未应答，先确认服务器在线、网关服务运行正常或 VPN 连通。"
         } else if failCount > 0 || (jitterMs ?? 0) >= 25 || (avgMs ?? 0) >= 120 {
             grade = .fluctuating
             headline = failCount > 0

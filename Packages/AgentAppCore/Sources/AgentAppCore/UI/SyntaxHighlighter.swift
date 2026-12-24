@@ -553,11 +553,15 @@ public struct DiffBlockView: View {
     public let diffText: String
     public let theme: AppTheme
     public var fontSize: CGFloat
+    public var collapsedLineLimit: Int
 
-    public init(diffText: String, theme: AppTheme, fontSize: CGFloat = 12.5) {
+    @State private var isFullyExpanded: Bool = false
+
+    public init(diffText: String, theme: AppTheme, fontSize: CGFloat = 12.5, collapsedLineLimit: Int = 180) {
         self.diffText = diffText
         self.theme = theme
         self.fontSize = fontSize
+        self.collapsedLineLimit = max(40, collapsedLineLimit)
     }
 
     private struct DiffLine: Identifiable {
@@ -594,34 +598,62 @@ public struct DiffBlockView: View {
     }
 
     public var body: some View {
-        let lines = parsedLines
-        let gutterWidth: CGFloat = lines.count >= 100 ? 34 : 26
-        ScrollView(.horizontal, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(lines) { item in
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text("\(item.lineNumber)")
-                            .font(.system(size: max(10.5, fontSize - 1.5), design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundColor(theme.textTertiary.opacity(0.65))
-                            .frame(width: gutterWidth, alignment: .trailing)
+        let allLines = parsedLines
+        let isTruncated = !isFullyExpanded && allLines.count > collapsedLineLimit
+        let visibleLines = isTruncated ? Array(allLines.prefix(collapsedLineLimit)) : allLines
+        let hiddenCount = allLines.count - visibleLines.count
+        let gutterWidth: CGFloat = allLines.count >= 100 ? 34 : 26
 
-                        Text(item.text.isEmpty ? " " : item.text)
-                            .font(.system(size: fontSize, weight: item.kind == .header ? .semibold : .regular, design: .monospaced))
-                            .foregroundColor(textColor(for: item.kind))
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: true, vertical: false)
+        VStack(alignment: .leading, spacing: 0) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(visibleLines) { item in
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text("\(item.lineNumber)")
+                                .font(.system(size: max(10.5, fontSize - 1.5), design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundColor(theme.textTertiary.opacity(0.65))
+                                .frame(width: gutterWidth, alignment: .trailing)
+
+                            Text(item.text.isEmpty ? " " : item.text)
+                                .font(.system(size: fontSize, weight: item.kind == .header ? .semibold : .regular, design: .monospaced))
+                                .foregroundColor(textColor(for: item.kind))
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(backgroundColor(for: item.kind))
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 2)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(backgroundColor(for: item.kind))
                 }
+                .padding(.vertical, 8)
+                .frame(minWidth: 260, alignment: .leading)
             }
-            .padding(.vertical, 8)
-            .frame(minWidth: 260, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+
+            if isTruncated {
+                Divider().background(theme.divider)
+                Button {
+                    Haptic.selection()
+                    isFullyExpanded = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Spacer()
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("展开剩余 \(hiddenCount) 行（共 \(allLines.count) 行）")
+                            .font(.system(size: 12, weight: .medium))
+                        Spacer()
+                    }
+                    .foregroundColor(theme.accent)
+                    .padding(.vertical, 8)
+                    .background(theme.surfaceElevated.opacity(theme.isDark ? 0.45 : 0.7))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
         }
-        .fixedSize(horizontal: false, vertical: true)
     }
 
     private func textColor(for kind: DiffLine.Kind) -> Color {

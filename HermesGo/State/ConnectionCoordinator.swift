@@ -246,10 +246,12 @@ final class ConnectionCoordinator {
             store.composer.flushCurrentDraftImmediately()
         }
         store.connection.activeServerId = profile.id
+        store.sessionList.activeServerKey = profile.id.uuidString
         if serverChanged {
             store.timeline.clearMemoryCache()
             RemoteImageMemoryCache.shared.clear()
             store.sessionCoordinator.resetOnServerSwitch()
+            store.modelConfig.resetForServerSwitch()
             hasExistingAuthCookie = false
             store.sessionList.runningSessionIds.removeAll()
             store.sessionList.unreadSessionIds.removeAll()
@@ -293,6 +295,7 @@ final class ConnectionCoordinator {
             lastConnectedAt = Date()
             store.connection.connectionState = .connected(version: handshake.version)
             store.navigation.isServerSetupPresented = false
+            store.syncRealtimePingPreference()
             AppLogger.shared.net("Conn", "connected \(profile.backendKind.rawValue) v\(handshake.version) (\(handshake.commit))")
 
             let needArchived = !store.sessionCoordinator.hasLoadedArchivedOnce || store.navigation.sidebarTab == .archived

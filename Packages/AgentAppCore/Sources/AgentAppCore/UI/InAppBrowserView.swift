@@ -34,7 +34,7 @@ public enum LinkResolver {
     /// Pluggable server file-download URL rewriter for `MEDIA:`, `@image:`, `@file:`, and `file://` links.
     /// Defaults to the standard `/api/fs/download` query format; other backends may register their own builder.
     public static var fileDownloadURLBuilder: (_ fsPath: String, _ context: LinkContext) -> URL? = { fsPath, context in
-        buildHermesDownloadURL(fsPath: fsPath, context: context)
+        buildStandardDownloadURL(fsPath: fsPath, context: context)
     }
 
     private static let trailingTrimChars = CharacterSet(charactersIn: ".,;!?)]}>\"'，。！？；：、】）》」』")
@@ -48,7 +48,7 @@ public enum LinkResolver {
 
     /// Rewrites a server filesystem path (from `MEDIA:/...` or `@image:/...`) into the standard
     /// download endpoint: `<baseURL>/api/fs/download?path=<encoded>&profile=<profile>&session_id=<sid>`.
-    public static func buildHermesDownloadURL(fsPath: String, context: LinkContext) -> URL? {
+    public static func buildStandardDownloadURL(fsPath: String, context: LinkContext) -> URL? {
         guard let base = context.baseURL else { return nil }
         let cleanPath = fsPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanPath.isEmpty else { return nil }
@@ -121,7 +121,7 @@ public enum LinkResolver {
             }
         }
 
-        // Relative path against active Hermes server (e.g. `/api/fs/download?...` or `/downloads/...`)
+        // Relative path against active gateway server (e.g. `/api/fs/download?...` or `/downloads/...`)
         if trimmed.hasPrefix("/"), let base = baseURL {
             if let rel = URL(string: trimmed, relativeTo: base)?.absoluteURL {
                 return rel
@@ -192,7 +192,7 @@ public struct InAppBrowserSheet: View {
     public let theme: AppTheme
     public var authServerBaseURL: URL?
     public var authCookies: [HTTPCookie]
-    public var authBearerToken: String?
+    public var authHeaders: [String: String]
 
     @Environment(\.presentationMode) private var presentationMode
     @StateObject private var controller = InAppBrowserController()
@@ -204,13 +204,18 @@ public struct InAppBrowserSheet: View {
         theme: AppTheme,
         authServerBaseURL: URL? = nil,
         authCookies: [HTTPCookie] = [],
+        authHeaders: [String: String] = [:],
         authBearerToken: String? = nil
     ) {
         self.request = request
         self.theme = theme
         self.authServerBaseURL = authServerBaseURL
         self.authCookies = authCookies
-        self.authBearerToken = authBearerToken
+        var merged = authHeaders
+        if let token = authBearerToken, !token.isEmpty, merged["Authorization"] == nil {
+            merged["Authorization"] = "Bearer \(token)"
+        }
+        self.authHeaders = merged
     }
 
     public var body: some View {
@@ -235,7 +240,7 @@ public struct InAppBrowserSheet: View {
                     controller: controller,
                     authServerBaseURL: authServerBaseURL,
                     authCookies: authCookies,
-                    authBearerToken: authBearerToken
+                    authHeaders: authHeaders
                 )
                 .background(theme.background)
 
@@ -291,13 +296,18 @@ public struct InAppBrowserSheet: View {
                 HStack(spacing: 4) {
                     let isHTTPS = controller.currentURL.scheme?.lowercased() == "https"
                     let isLAN = LinkResolver.isIntranetHost(controller.currentURL.host)
-                    Image(systemName: isHTTPS ? "lock.fill" : (isLAN ? "network" : "globe"))
+                    let isCleartextPublic = !isHTTPS && !isLAN && LinkResolver.isWebURL(controller.currentURL)
+                    Image(systemName: isHTTPS ? "lock.fill" : (isLAN ? "network" : (isCleartextPublic ? "exclamationmark.triangle.fill" : "globe")))
                         .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundColor(isHTTPS ? theme.onlineGreen : (isLAN ? theme.accent : theme.textTertiary))
+                        .foregroundColor(isHTTPS ? theme.onlineGreen : (isLAN ? theme.accent : (isCleartextPublic ? theme.warningAmber : theme.textTertiary)))
                     if isLAN {
                         Text("内网")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundColor(theme.accent)
+                    } else if isCleartextPublic {
+                        Text("明文HTTP")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(theme.warningAmber)
                     }
                     Text(controller.currentURL.host ?? controller.currentURL.absoluteString)
                         .font(.system(size: 11, design: .monospaced))
@@ -363,7 +373,7 @@ public struct InAppBrowserSheet: View {
                     await controller.downloadCurrentURL(
                         authServerBaseURL: authServerBaseURL,
                         authCookies: authCookies,
-                        authBearerToken: authBearerToken
+                        authHeaders: authHeaders
                     )
                 }
             } label: {
@@ -546,7 +556,42 @@ public final class InAppBrowserController: ObservableObject {
 
     public weak var webView: WKWebView?
 
-    public init() {}
+    public init() {
+        Self.pruneStaleTempDownloads()
+    }
+
+    public static var downloadsDirectoryURL: URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(AgentAppIdentity.current.storageDirectoryName)Downloads", isDirectory: true)
+    }
+
+    public static func sanitizeDownloadFilename(_ raw: String) -> String {
+        let base = (raw as NSString).lastPathComponent
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+            .replacingOccurrences(of: "..", with: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (base.isEmpty || base == "." || base == "_") ? "download.bin" : base
+    }
+
+    public static func pruneStaleTempDownloads(maxAgeSeconds: TimeInterval = 24 * 3600) {
+        let dir = downloadsDirectoryURL
+        DispatchQueue.global(qos: .utility).async {
+            let fm = FileManager.default
+            guard let files = try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            ) else { return }
+            let cutoff = Date().addingTimeInterval(-maxAgeSeconds)
+            for url in files {
+                let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+                if modified < cutoff {
+                    try? fm.removeItem(at: url)
+                }
+            }
+        }
+    }
 
     public func goBack() { webView?.goBack() }
     public func goForward() { webView?.goForward() }
@@ -562,9 +607,13 @@ public final class InAppBrowserController: ObservableObject {
         }
     }
 
-    /// Manually downloads the current URL (including inline JSON/images/PDFs from `/api/fs/download`) into a local file
+    /// Streams the current URL directly to disk via `URLSession.download(for:)` (zero heap spike for large archives/media)
     /// so the user can preview via QuickLook or save to the iOS Files app with one tap.
-    public func downloadCurrentURL(authServerBaseURL: URL?, authCookies: [HTTPCookie], authBearerToken: String?) async {
+    public func downloadCurrentURL(
+        authServerBaseURL: URL?,
+        authCookies: [HTTPCookie],
+        authHeaders: [String: String]
+    ) async {
         guard !isDownloadingManual else { return }
         isDownloadingManual = true
         defer { isDownloadingManual = false }
@@ -579,17 +628,23 @@ public final class InAppBrowserController: ObservableObject {
         let session = URLSession(configuration: config)
         defer { session.finishTasksAndInvalidate() }
 
-        var req = URLRequest(url: targetURL, timeoutInterval: 30)
+        var req = URLRequest(url: targetURL, timeoutInterval: 60)
         req.httpMethod = "GET"
-        if let token = authBearerToken, !token.isEmpty,
+        if !authHeaders.isEmpty,
            let serverHost = authServerBaseURL?.host?.lowercased(),
            targetURL.host?.lowercased() == serverHost {
-            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-            req.setValue(token, forHTTPHeaderField: "X-Hermes-Session-Token")
+            for (header, value) in authHeaders {
+                req.setValue(value, forHTTPHeaderField: header)
+            }
         }
 
         do {
-            let (data, resp) = try await session.data(for: req)
+            let (tempFileURL, resp) = try await session.download(for: req)
+            if let httpResp = resp as? HTTPURLResponse, !(200...299).contains(httpResp.statusCode) {
+                try? FileManager.default.removeItem(at: tempFileURL)
+                errorMessage = "下载失败：服务器返回 HTTP \(httpResp.statusCode)"
+                return
+            }
             let suggested: String = {
                 if let comps = URLComponents(url: targetURL, resolvingAgainstBaseURL: false),
                    let p = comps.queryItems?.first(where: { $0.name == "path" })?.value,
@@ -602,12 +657,13 @@ public final class InAppBrowserController: ObservableObject {
                 let last = targetURL.lastPathComponent
                 return last.isEmpty ? "download.bin" : last
             }()
-            let safeName = suggested.replacingOccurrences(of: "/", with: "_")
+            let safeName = Self.sanitizeDownloadFilename(suggested)
             let fm = FileManager.default
-            let dir = fm.temporaryDirectory.appendingPathComponent("\(AgentAppIdentity.current.storageDirectoryName)Downloads", isDirectory: true)
+            let dir = Self.downloadsDirectoryURL
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
             let dest = dir.appendingPathComponent("\(Int(Date().timeIntervalSince1970))_\(safeName)")
-            try data.write(to: dest, options: .atomic)
+            try? fm.removeItem(at: dest)
+            try fm.moveItem(at: tempFileURL, to: dest)
             Haptic.success()
             downloadedFile = DownloadedFilePayload(url: dest, filename: safeName)
         } catch {
@@ -621,10 +677,10 @@ private struct InAppWebViewRepresentable: UIViewRepresentable {
     @ObservedObject var controller: InAppBrowserController
     var authServerBaseURL: URL?
     var authCookies: [HTTPCookie]
-    var authBearerToken: String?
+    var authHeaders: [String: String]
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(controller: controller, authServerBaseURL: authServerBaseURL, authBearerToken: authBearerToken)
+        Coordinator(controller: controller, authServerBaseURL: authServerBaseURL, authHeaders: authHeaders)
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -643,7 +699,7 @@ private struct InAppWebViewRepresentable: UIViewRepresentable {
         controller.currentURL = initialURL
         context.coordinator.observe(webView: wv)
 
-        // Sync Hermes session cookies before issuing initial request for matching LAN/server host
+        // Sync session cookies before issuing initial request for matching LAN/server host
         let matchingCookies = authCookies.filter { cookie in
             guard let targetHost = initialURL.host?.lowercased() else { return false }
             let cDomain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
@@ -652,11 +708,12 @@ private struct InAppWebViewRepresentable: UIViewRepresentable {
 
         let startLoad: () -> Void = {
             var req = URLRequest(url: initialURL)
-            if let token = authBearerToken, !token.isEmpty,
+            if !authHeaders.isEmpty,
                let serverHost = authServerBaseURL?.host?.lowercased(),
                initialURL.host?.lowercased() == serverHost {
-                req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-                req.setValue(token, forHTTPHeaderField: "X-Hermes-Session-Token")
+                for (header, value) in authHeaders {
+                    req.setValue(value, forHTTPHeaderField: header)
+                }
             }
             wv.load(req)
         }
@@ -683,14 +740,14 @@ private struct InAppWebViewRepresentable: UIViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
         let controller: InAppBrowserController
         let authServerBaseURL: URL?
-        let authBearerToken: String?
+        let authHeaders: [String: String]
         private var observations: [NSKeyValueObservation] = []
         private var activeDownloadDestinations: [ObjectIdentifier: URL] = [:]
 
-        init(controller: InAppBrowserController, authServerBaseURL: URL?, authBearerToken: String?) {
+        init(controller: InAppBrowserController, authServerBaseURL: URL?, authHeaders: [String: String]) {
             self.controller = controller
             self.authServerBaseURL = authServerBaseURL
-            self.authBearerToken = authBearerToken
+            self.authHeaders = authHeaders
         }
 
         func observe(webView: WKWebView) {
@@ -725,9 +782,36 @@ private struct InAppWebViewRepresentable: UIViewRepresentable {
             windowFeatures: WKWindowFeatures
         ) -> WKWebView? {
             if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
-                webView.load(URLRequest(url: url))
+                webView.load(applyingSameOriginAuthIfNeeded(to: navigationAction.request, targetURL: url))
             }
             return nil
+        }
+
+        private func applyingSameOriginAuthIfNeeded(to request: URLRequest, targetURL: URL) -> URLRequest {
+            guard !authHeaders.isEmpty,
+                  let serverHost = authServerBaseURL?.host?.lowercased(),
+                  targetURL.host?.lowercased() == serverHost else {
+                return request
+            }
+            var copy = request
+            for (header, value) in authHeaders {
+                copy.setValue(value, forHTTPHeaderField: header)
+            }
+            return copy
+        }
+
+        private func isMissingSameOriginAuthHeaders(on request: URLRequest, targetURL: URL) -> Bool {
+            guard !authHeaders.isEmpty,
+                  let serverHost = authServerBaseURL?.host?.lowercased(),
+                  targetURL.host?.lowercased() == serverHost else {
+                return false
+            }
+            for (header, value) in authHeaders {
+                if request.value(forHTTPHeaderField: header) != value {
+                    return true
+                }
+            }
+            return false
         }
 
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
@@ -738,6 +822,16 @@ private struct InAppWebViewRepresentable: UIViewRepresentable {
             if let url = navigationAction.request.url, !LinkResolver.isWebURL(url), url.scheme != "about", url.scheme != "blob", url.scheme != "data" {
                 UIApplication.shared.open(url)
                 decisionHandler(.cancel)
+                return
+            }
+            // Re-inject same-origin auth headers on in-WebView secondary GET navigations / redirects in bearer-token mode
+            let method = (navigationAction.request.httpMethod ?? "GET").uppercased()
+            if method == "GET",
+               navigationAction.targetFrame?.isMainFrame == true,
+               let url = navigationAction.request.url,
+               isMissingSameOriginAuthHeaders(on: navigationAction.request, targetURL: url) {
+                decisionHandler(.cancel)
+                webView.load(applyingSameOriginAuthIfNeeded(to: navigationAction.request, targetURL: url))
                 return
             }
             decisionHandler(.allow)
@@ -791,10 +885,9 @@ private struct InAppWebViewRepresentable: UIViewRepresentable {
 
         func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
             let fm = FileManager.default
-            let dir = fm.temporaryDirectory.appendingPathComponent("\(AgentAppIdentity.current.storageDirectoryName)Downloads", isDirectory: true)
+            let dir = InAppBrowserController.downloadsDirectoryURL
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            let safeName = suggestedFilename.replacingOccurrences(of: "/", with: "_")
-            let base = safeName.isEmpty ? "download.bin" : safeName
+            let base = InAppBrowserController.sanitizeDownloadFilename(suggestedFilename)
             let dest = dir.appendingPathComponent("\(Int(Date().timeIntervalSince1970))_\(base)")
             try? fm.removeItem(at: dest)
             activeDownloadDestinations[ObjectIdentifier(download)] = dest

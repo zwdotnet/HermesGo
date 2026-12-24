@@ -154,4 +154,16 @@ final class ModelConfigStore: ObservableObject {
             reasoningEffort = first
         }
     }
+
+    func resetForServerSwitch() {
+        modelProviders = []
+        visibleModelKeys = nil
+        modelEffortPresets = [:]
+        currentModel = ""
+        currentProvider = ""
+        modelSearchText = ""
+        cronJobs = []
+        isLoadingModels = false
+        isLoadingCron = false
+    }
 }

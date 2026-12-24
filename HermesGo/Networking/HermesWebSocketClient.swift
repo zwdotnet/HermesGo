@@ -57,9 +57,11 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
     private let lock = NSLock()
     private var _isConnected: Bool = false
     private var isPausedForBackground: Bool = false
+    private var prefersRealtimePing: Bool = false
+    private var activeHeartbeatIntervalSeconds: Int = 12
+    private var lastAppKeepaliveUptimeNanos: UInt64 = 0
     private var isPingInFlight: Bool = false
     private var consecutivePingFailures: Int = 0
-    private var heartbeatTickCount: Int = 0
 
     var isConnected: Bool {
         lock.lock()
@@ -67,12 +69,37 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
         return _isConnected
     }
 
-    // Callbacks
-    var onEvent: ((_ type: String, _ sessionId: String?, _ executionGeneration: Int?, _ payload: [String: Any]) -> Void)?
-    var onServerRequest: ((_ rpcId: AnyCodableValue, _ method: String, _ params: [String: Any]) -> Void)?
-    var onDisconnect: ((_ error: Error?, _ reason: String) -> Void)?
-    var onLatencyMeasured: ((_ ms: Int) -> Void)?
-    var onPingSample: ((_ ok: Bool, _ rttMs: Int?, _ isAppLayer: Bool) -> Void)?
+    // Thread-safe lock-protected callbacks (mutated on MainActor, invoked from WS receive & heartbeat queues)
+    private var _onEvent: ((_ type: String, _ sessionId: String?, _ executionGeneration: Int?, _ payload: [String: Any]) -> Void)?
+    private var _onServerRequest: ((_ rpcId: AnyCodableValue, _ method: String, _ params: [String: Any]) -> Void)?
+    private var _onDisconnect: ((_ error: Error?, _ reason: String) -> Void)?
+    private var _onLatencyMeasured: ((_ ms: Int) -> Void)?
+    private var _onPingSample: ((_ ok: Bool, _ rttMs: Int?, _ isAppLayer: Bool) -> Void)?
+
+    var onEvent: ((_ type: String, _ sessionId: String?, _ executionGeneration: Int?, _ payload: [String: Any]) -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return _onEvent }
+        set { lock.lock(); _onEvent = newValue; lock.unlock() }
+    }
+
+    var onServerRequest: ((_ rpcId: AnyCodableValue, _ method: String, _ params: [String: Any]) -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return _onServerRequest }
+        set { lock.lock(); _onServerRequest = newValue; lock.unlock() }
+    }
+
+    var onDisconnect: ((_ error: Error?, _ reason: String) -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return _onDisconnect }
+        set { lock.lock(); _onDisconnect = newValue; lock.unlock() }
+    }
+
+    var onLatencyMeasured: ((_ ms: Int) -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return _onLatencyMeasured }
+        set { lock.lock(); _onLatencyMeasured = newValue; lock.unlock() }
+    }
+
+    var onPingSample: ((_ ok: Bool, _ rttMs: Int?, _ isAppLayer: Bool) -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return _onPingSample }
+        set { lock.lock(); _onPingSample = newValue; lock.unlock() }
+    }
 
     override init() {
         let q = OperationQueue()
@@ -132,7 +159,7 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
         lock.lock()
         self.webSocketTask = task
         self.consecutivePingFailures = 0
-        self.heartbeatTickCount = 0
+        self.lastAppKeepaliveUptimeNanos = 0
         self.isPingInFlight = false
         self._isConnected = true
         let startHeartbeat = !self.isPausedForBackground
@@ -175,7 +202,8 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
             AppLogger.shared.net("WS", "disconnected (local, notify=\(notify))")
         }
         if notify && wasActive {
-            onDisconnect?(nil, "主动断开")
+            let cb = onDisconnect
+            cb?(nil, "主动断开")
         }
     }
 
@@ -192,6 +220,22 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
         if paused {
             stopHeartbeatTimer()
         } else if connected, let task = task {
+            startHeartbeatLoop(for: task)
+        }
+    }
+
+    /// Switches between 2s real-time ping (sidebar open, network report open, or turn streaming)
+    /// and 12s battery-friendly idle ping (cellular radio RRC sleep friendly during quiet reading).
+    func setRealtimePingPreferred(_ preferred: Bool) {
+        let targetSeconds = preferred ? 2 : 12
+        lock.lock()
+        let changed = (prefersRealtimePing != preferred) || (activeHeartbeatIntervalSeconds != targetSeconds)
+        prefersRealtimePing = preferred
+        let shouldReschedule = changed && _isConnected && !isPausedForBackground
+        let task = webSocketTask
+        lock.unlock()
+
+        if shouldReschedule, let task = task {
             startHeartbeatLoop(for: task)
         }
     }
@@ -224,7 +268,8 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
         }
         AppLogger.shared.warn("WS", "dropped: \(reason)\(suffix)")
         failAllPending(error ?? HermesWSError.disconnected)
-        onDisconnect?(error, reason)
+        let cb = onDisconnect
+        cb?(error, reason)
     }
 
     // MARK: - Monotonic RTT Measurement (RFC 6455 Ping Control Frame)
@@ -518,11 +563,17 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
         prev?.cancel()
     }
 
-    /// Strict 2.00s DispatchSourceTimer on .userInitiated queue (avoids ~200ms Task.sleep(.utility) coalescing).
+    /// Adaptive 2.00s (active UI / streaming) or 12.00s (idle reading) DispatchSourceTimer on .userInitiated queue.
     private func startHeartbeatLoop(for task: URLSessionWebSocketTask) {
         stopHeartbeatTimer()
+        lock.lock()
+        let intervalSeconds = prefersRealtimePing ? 2 : 12
+        activeHeartbeatIntervalSeconds = intervalSeconds
+        lock.unlock()
+
         let timer = DispatchSource.makeTimerSource(queue: heartbeatQueue)
-        timer.schedule(deadline: .now() + .milliseconds(450), repeating: .seconds(2), leeway: .milliseconds(15))
+        let initialDelayMs = (intervalSeconds <= 2) ? 350 : 650
+        timer.schedule(deadline: .now() + .milliseconds(initialDelayMs), repeating: .seconds(intervalSeconds), leeway: .milliseconds(25))
         timer.setEventHandler { [weak self] in
             self?.runHeartbeatTick(for: task)
         }
@@ -535,17 +586,21 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
     }
 
     private func runHeartbeatTick(for task: URLSessionWebSocketTask) {
+        let nowNanos = DispatchTime.now().uptimeNanoseconds
+        var shouldSendAppKeepalive = false
         lock.lock()
         if !_isConnected || isPausedForBackground || webSocketTask !== task || isPingInFlight {
             lock.unlock()
             return
         }
         isPingInFlight = true
-        heartbeatTickCount += 1
-        let tick = heartbeatTickCount
+        if lastAppKeepaliveUptimeNanos == 0 || (nowNanos >= lastAppKeepaliveUptimeNanos && nowNanos - lastAppKeepaliveUptimeNanos >= 30_000_000_000) {
+            lastAppKeepaliveUptimeNanos = nowNanos
+            shouldSendAppKeepalive = true
+        }
         lock.unlock()
 
-        let start = DispatchTime.now().uptimeNanoseconds
+        let start = nowNanos
         let doneLock = NSLock()
         var done = false
 
@@ -567,6 +622,8 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
             isPingInFlight = false
             let stillCurrent = (_isConnected && webSocketTask === task)
             var failures = 0
+            let latencyCB = _onLatencyMeasured
+            let sampleCB = _onPingSample
             if stillCurrent {
                 if error != nil {
                     consecutivePingFailures += 1
@@ -580,7 +637,7 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
 
             if let error = error {
                 AppLogger.shared.warn("Ping", "WS ping failed (\(failures)/3): \(error.localizedDescription)")
-                onPingSample?(false, nil, false)
+                sampleCB?(false, nil, false)
                 if failures >= 3 {
                     triggerTaskDisconnect(for: task, error: HermesWSError.timeout("ws.ping"), reason: "连续 3 次 WS Ping 超时")
                 }
@@ -588,8 +645,8 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
                 if ms >= 120 {
                     AppLogger.shared.warn("Ping", "slow WS ping rtt=\(ms) ms")
                 }
-                onLatencyMeasured?(ms)
-                onPingSample?(true, ms, false)
+                latencyCB?(ms)
+                sampleCB?(true, ms, false)
             }
         }
 
@@ -597,8 +654,8 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
         timeout.resume()
         task.sendPing { finishPing($0) }
 
-        // Every 30s (15 ticks * 2s), send lightweight JSON-RPC gateway.ping to refresh app-layer activity
-        if tick % 15 == 1 {
+        // Every ~30s elapsed uptime, send lightweight JSON-RPC gateway.ping to refresh app-layer activity
+        if shouldSendAppKeepalive {
             Task.detached(priority: .userInitiated) { [weak self] in
                 guard let self = self else { return }
                 let rpcStart = DispatchTime.now().uptimeNanoseconds
@@ -608,10 +665,12 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
                     if rpcMs >= 250 {
                         AppLogger.shared.warn("Ping", "slow gateway.ping rpcRtt=\(rpcMs) ms")
                     }
-                    self.onPingSample?(true, rpcMs, true)
+                    let sampleCB = self.onPingSample
+                    sampleCB?(true, rpcMs, true)
                 } catch {
                     AppLogger.shared.warn("Ping", "gateway.ping keepalive failed: \(error.localizedDescription)")
-                    self.onPingSample?(false, nil, true)
+                    let sampleCB = self.onPingSample
+                    sampleCB?(false, nil, true)
                 }
             }
         }
@@ -630,7 +689,8 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
         if let method = hasMethod, let rawId = rawId, !(rawId is NSNull) {
             let params = (json["params"] as? [String: Any]) ?? [:]
             AppLogger.shared.rpc("WS", "<- serverReq \(method) id=\(rawId) \(AppLogger.summarizeParams(params))")
-            onServerRequest?(AnyCodableValue.from(rawId), method, params)
+            let cb = onServerRequest
+            cb?(AnyCodableValue.from(rawId), method, params)
             return
         }
 
@@ -645,7 +705,8 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
                     if eventType == "error" || eventType == "gateway.ready" || eventType == "message.start" || eventType == "message.complete" || eventType == "session.updated" {
                         AppLogger.shared.rpc("WS", "<- event \(eventType) sid=\(sessionId ?? "-") gen=\(execGen.map(String.init) ?? "-")")
                     }
-                    onEvent?(eventType, sessionId, execGen, payload)
+                    let cb = onEvent
+                    cb?(eventType, sessionId, execGen, payload)
                 }
             }
             return

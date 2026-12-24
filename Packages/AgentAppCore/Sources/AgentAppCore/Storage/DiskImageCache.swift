@@ -27,6 +27,7 @@ public final class DiskImageCache {
         if let customDir = directoryURL {
             self.cacheDirectoryURL = customDir
         } else {
+            AgentAppIdentity.markStorageInitialized()
             let caches = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first
                 ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
             let storageDir = AgentAppIdentity.current.storageDirectoryName

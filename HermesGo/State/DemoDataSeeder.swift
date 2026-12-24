@@ -15,6 +15,7 @@ enum DemoDataSeeder {
         )
         store.connection.servers = [demoServer]
         store.connection.activeServerId = demoServer.id
+        store.sessionList.activeServerKey = demoServer.id.uuidString
         store.connection.connectionState = .connected(version: "1.0.6")
         store.connection.serverVersion = "1.0.6"
         store.connection.serverCommit = "bfc3c81"

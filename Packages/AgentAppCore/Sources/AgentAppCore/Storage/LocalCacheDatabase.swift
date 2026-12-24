@@ -92,13 +92,27 @@ public final class LocalCacheDatabase {
     private let dbURL: URL
     private var db: OpaquePointer?
 
-    public var isDemoMode: Bool = false
+    private let demoLock = NSLock()
+    private var _isDemoMode: Bool = false
+    public var isDemoMode: Bool {
+        get {
+            demoLock.lock()
+            defer { demoLock.unlock() }
+            return _isDemoMode
+        }
+        set {
+            demoLock.lock()
+            _isDemoMode = newValue
+            demoLock.unlock()
+        }
+    }
 
     public init(databaseURL: URL? = nil) {
         if let customURL = databaseURL {
             try? fileManager.createDirectory(at: customURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             self.dbURL = customURL
         } else {
+            AgentAppIdentity.markStorageInitialized()
             let appSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
                 ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
             let dir = appSupport.appendingPathComponent(AgentAppIdentity.current.storageDirectoryName, isDirectory: true)

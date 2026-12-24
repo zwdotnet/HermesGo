@@ -35,8 +35,8 @@
 - `HermesGo/Models/`：Hermes 专属 HTTP 响应 DTO（`HermesProtocolDTOs`）。
 - `HermesGo/Networking/`：Hermes 协议适配器（`HermesBackend`、`HermesHTTPClient`、`HermesWebSocketClient`）。
 - `HermesGo/State/`：7 个重绘隔离领域 Store（`AppPreferencesStore`、`AppNavigationStore`、`ConnectionStore`、`SessionListStore`、`ChatTimelineStore`、`ComposerStore`、`ModelConfigStore`）+ 薄总控 `AppStore` + 5 个单一职责运行引擎（`ConnectionCoordinator`、`StreamEventEngine`、`SessionSyncCoordinator`、`PromptExecutionPipeline`、`AgentControlCoordinator`）+ `DemoDataSeeder`。
-- `HermesGo/Views/`：`Branding/`（`HermesLogoMark`）、`Chat/`（`ChatScreenView`、`VirtualizedChatListView`、`MarkdownRendererView`、`ComposerOverlaysView`、`InteractionCardsView`）、`Sidebar/`（`SidebarDrawerView`、`BookmarksSheetView`）、`Settings/`（`SettingsView`、`NetworkReportView`）。
-- `HermesGoTests/`：`AgentAppCore` 独立单元测试套件（`AgentAppCoreTests`）。
+- `HermesGo/Views/`：`Branding/`（`HermesLogoMark`）、`Chat/`（`ChatScreenView`、`ChatComposerSectionView`、`VirtualizedChatListView`、`MarkdownParser`、`MarkdownRendererView`、`ComposerOverlaysView`、`InteractionCardsView`）、`Sidebar/`（`SidebarDrawerView`、`BookmarksSheetView`）、`Settings/`（`SettingsView`、`NetworkReportView`）。
+- `HermesGoTests/`：`AgentAppCore` 与宿主核心业务单元测试套件（`AgentAppCoreTests`、`HermesGoBusinessTests`）。
 - `HermesGoUITests/`：自动化 XCUITest 与 12 张截图验收套件（`HermesGoSnapshotTests`）。
 
 ---

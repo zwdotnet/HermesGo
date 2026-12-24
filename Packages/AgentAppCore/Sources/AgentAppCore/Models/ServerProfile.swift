@@ -100,6 +100,6 @@ public struct ServerProfile: Identifiable, Codable, Equatable {
     }
 
     public var keychainSecretKey: String {
-        "hermesgo.server.secret.\(id.uuidString)"
+        "\(AgentAppIdentity.current.keychainSecretPrefix).\(id.uuidString)"
     }
 }

@@ -7,10 +7,12 @@ struct HermesGoApp: App {
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
-        let isDemo = ProcessInfo.processInfo.arguments.contains("--uitest-demo")
+        let isUITestDemo = ProcessInfo.processInfo.arguments.contains("--uitest-demo")
+        let isHostedUnitTest = !isUITestDemo && (ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil)
+        let isDemo = isUITestDemo || isHostedUnitTest
         AgentAppIdentity.configure(.hermesGoDefault)
         LinkResolver.fileDownloadURLBuilder = { fsPath, context in
-            LinkResolver.buildHermesDownloadURL(fsPath: fsPath, context: context)
+            HermesBackend.buildHermesDownloadURL(fsPath: fsPath, context: context)
         }
 
         let registry = AgentBackendRegistry()

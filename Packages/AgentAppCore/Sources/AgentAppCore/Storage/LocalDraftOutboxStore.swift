@@ -82,13 +82,27 @@ public final class LocalDraftOutboxStore {
     private var draftsDirty: Bool = false
     private var pendingDraftFlushWork: DispatchWorkItem?
 
-    public var isDemoMode: Bool = false
+    private let demoLock = NSLock()
+    private var _isDemoMode: Bool = false
+    public var isDemoMode: Bool {
+        get {
+            demoLock.lock()
+            defer { demoLock.unlock() }
+            return _isDemoMode
+        }
+        set {
+            demoLock.lock()
+            _isDemoMode = newValue
+            demoLock.unlock()
+        }
+    }
 
     public init(directoryURL: URL? = nil) {
         self.launchTimestamp = Date().timeIntervalSince1970
         if let customDir = directoryURL {
             self.baseDirectoryURL = customDir
         } else {
+            AgentAppIdentity.markStorageInitialized()
             let appSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
                 ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
             self.baseDirectoryURL = appSupport.appendingPathComponent(AgentAppIdentity.current.storageDirectoryName, isDirectory: true)

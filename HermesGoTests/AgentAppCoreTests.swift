@@ -208,6 +208,35 @@ final class AgentAppCoreTests: XCTestCase {
         // Unregistered kind falls back to default
         XCTAssertEqual(registry.makeBackend(for: .custom)?.backendKind, .hermes)
     }
+
+    // MARK: - Secret Redaction & Download Filename Sanitization
+
+    func testRedactSecretsHandlesSpacesHeadersCookiesAndQueries() {
+        let raw = """
+        POST /auth/password-login?ticket=tk_live_9988&api_key=ak_123
+        Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig
+        X-Hermes-Session-Token: hst_secret_value_42
+        Cookie: hermes_session=sess_cookie_abc; theme=dark
+        {"password": "my complex pass with spaces! 123", "session_token": "tok 456", "safe": "hello"}
+        """
+        let redacted = AppLogger.redactSecrets(raw)
+        XCTAssertFalse(redacted.contains("tk_live_9988"))
+        XCTAssertFalse(redacted.contains("ak_123"))
+        XCTAssertFalse(redacted.contains("eyJhbGciOiJIUzI1NiJ9"))
+        XCTAssertFalse(redacted.contains("hst_secret_value_42"))
+        XCTAssertFalse(redacted.contains("sess_cookie_abc"))
+        XCTAssertFalse(redacted.contains("my complex pass with spaces! 123"))
+        XCTAssertFalse(redacted.contains("spaces! 123"))
+        XCTAssertFalse(redacted.contains("tok 456"))
+        XCTAssertTrue(redacted.contains("\"safe\": \"hello\""))
+    }
+
+    func testDownloadFilenameSanitizationBlocksTraversal() {
+        XCTAssertEqual(InAppBrowserController.sanitizeDownloadFilename("../../etc/passwd"), "passwd")
+        XCTAssertEqual(InAppBrowserController.sanitizeDownloadFilename(".."), "download.bin")
+        XCTAssertEqual(InAppBrowserController.sanitizeDownloadFilename("   "), "download.bin")
+        XCTAssertEqual(InAppBrowserController.sanitizeDownloadFilename("/srv/logs/report 2026.pdf"), "report 2026.pdf")
+    }
 }
 
 private final class DummyBackend: AgentBackend {

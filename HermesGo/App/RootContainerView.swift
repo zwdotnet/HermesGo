@@ -110,30 +110,28 @@ struct RootContainerView: View {
             store.openLink(url)
             return .handled
         })
-        .sheet(isPresented: $navigation.isSettingsPresented) {
-            injectEnvironment(SettingsView())
-        }
-        .sheet(isPresented: $navigation.isServerSetupPresented) {
-            injectEnvironment(ServerSetupView(editingProfile: nil))
-        }
-        .sheet(isPresented: $navigation.isCronSheetPresented) {
-            injectEnvironment(CronJobsView())
-        }
-        .sheet(isPresented: $navigation.isNetworkReportPresented) {
-            injectEnvironment(NetworkReportView())
-        }
-        .sheet(isPresented: $navigation.isBookmarksPresented) {
-            injectEnvironment(BookmarksSheetView())
-        }
-        .sheet(item: $navigation.activeBrowserRequest) { req in
-            InAppBrowserSheet(
-                request: req,
-                theme: theme,
-                authServerBaseURL: store.connection.activeServer?.normalizedBaseURL,
-                authCookies: store.browserAuthCookies,
-                authBearerToken: store.browserAuthBearerToken
-            )
-            .preferredColorScheme(preferences.colorSchemePreference.colorScheme)
+        .sheet(item: $navigation.activeSheet) { sheet in
+            switch sheet {
+            case .settings:
+                injectEnvironment(SettingsView())
+            case .serverSetup(let editingProfile):
+                injectEnvironment(ServerSetupView(editingProfile: editingProfile))
+            case .cron:
+                injectEnvironment(CronJobsView())
+            case .networkReport:
+                injectEnvironment(NetworkReportView())
+            case .bookmarks:
+                injectEnvironment(BookmarksSheetView())
+            case .browser(let req):
+                InAppBrowserSheet(
+                    request: req,
+                    theme: theme,
+                    authServerBaseURL: store.connection.activeServer?.normalizedBaseURL,
+                    authCookies: store.browserAuthCookies,
+                    authHeaders: store.browserAuthHeaders
+                )
+                .preferredColorScheme(preferences.colorSchemePreference.colorScheme)
+            }
         }
     }
 

@@ -8,7 +8,11 @@ final class HermesBackend: AgentBackend {
     let ws: HermesWebSocketClient
 
     let backendKind: AgentBackendKind = .hermes
-    let capabilities: BackendCapabilities = .hermesDefault
+    let capabilities: BackendCapabilities = .fullFeatured
+
+    static func buildHermesDownloadURL(fsPath: String, context: LinkContext) -> URL? {
+        LinkResolver.buildStandardDownloadURL(fsPath: fsPath, context: context)
+    }
 
     init(http: HermesHTTPClient = HermesHTTPClient(), ws: HermesWebSocketClient = HermesWebSocketClient()) {
         self.http = http
@@ -22,7 +26,16 @@ final class HermesBackend: AgentBackend {
     }
 
     var authBearerToken: String? {
-        http.bearerToken.isEmpty ? nil : http.bearerToken
+        let token = http.bearerToken
+        return token.isEmpty ? nil : token
+    }
+
+    var sameOriginAuthHeaders: [String: String] {
+        guard let token = authBearerToken, !token.isEmpty else { return [:] }
+        return [
+            "Authorization": "Bearer \(token)",
+            "X-Hermes-Session-Token": token
+        ]
     }
 
     var onEvent: ((_ type: String, _ sessionId: String?, _ executionGeneration: Int?, _ payload: [String: Any]) -> Void)? {
@@ -151,6 +164,10 @@ final class HermesBackend: AgentBackend {
 
     func setPausedForBackground(_ paused: Bool) {
         ws.setPausedForBackground(paused)
+    }
+
+    func setRealtimePingPreferred(_ preferred: Bool) {
+        ws.setRealtimePingPreferred(preferred)
     }
 
     func sendProtocolPing(timeoutSeconds: Double) async throws -> Int {

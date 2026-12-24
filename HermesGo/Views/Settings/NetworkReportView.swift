@@ -336,7 +336,7 @@ struct NetworkReportContentView: View {
                 }
             }
 
-            Text("注：2.0 秒延迟监测使用 DispatchSourceTimer（.responsiveData）发送 RFC 6455 Ping/Pong 帧，侧边栏显示原始单次 RTT 不做平滑；每 30 秒额外发一次 gateway.ping 保活。")
+            Text("注：展开侧栏、查看报告或流式生成时以 2.0 秒间隔发送 RFC 6455 Ping/Pong 帧实时测量原始单次 RTT；静置阅读时自动降频至 12 秒以降低蜂窝基带功耗，每 30 秒额外发一次应用层保活。")
                 .font(.system(size: 12.5))
                 .foregroundColor(theme.textTertiary)
                 .lineSpacing(3.5)

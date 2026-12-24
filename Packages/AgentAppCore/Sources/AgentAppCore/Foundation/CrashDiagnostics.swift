@@ -50,7 +50,8 @@ public final class CrashDiagnostics: NSObject, MXMetricManagerSubscriber {
     }
 
     public static func appendSynchronously(_ text: String) {
-        guard let data = text.data(using: .utf8) else { return }
+        let sanitized = AppLogger.redactSecrets(text)
+        guard let data = sanitized.data(using: .utf8) else { return }
         let fm = FileManager.default
         let dir = AppLogger.shared.logsDirectoryURL
         if !fm.fileExists(atPath: dir.path) {

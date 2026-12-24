@@ -23,13 +23,15 @@ public struct BackendCapabilities: Equatable, Sendable {
         self.supportsQueuedPromptControl = supportsQueuedPromptControl
     }
 
-    public static let hermesDefault = BackendCapabilities(
+    public static let fullFeatured = BackendCapabilities(
         supportsCron: true,
         supportsWorkspaces: true,
         supportsCursorPagination: true,
         supportsSessionFork: true,
         supportsQueuedPromptControl: true
     )
+
+    public static let hermesDefault = fullFeatured
 
     public static let minimalChat = BackendCapabilities(
         supportsCron: false,
@@ -165,6 +167,7 @@ public protocol AgentBackend: AnyObject {
     var isConnected: Bool { get }
     var authCookies: [HTTPCookie] { get }
     var authBearerToken: String? { get }
+    var sameOriginAuthHeaders: [String: String] { get }
 
     var onEvent: ((_ type: String, _ sessionId: String?, _ executionGeneration: Int?, _ payload: [String: Any]) -> Void)? { get set }
     var onServerRequest: ((_ rpcId: AnyCodableValue, _ method: String, _ params: [String: Any]) -> Void)? { get set }
@@ -182,6 +185,7 @@ public protocol AgentBackend: AnyObject {
     ) async throws -> BackendConnectionHandshake
     func disconnect(notify: Bool, clearCookies: Bool)
     func setPausedForBackground(_ paused: Bool)
+    func setRealtimePingPreferred(_ preferred: Bool)
     func sendProtocolPing(timeoutSeconds: Double) async throws -> Int
     func advertiseClientCapabilities(appVersion: String) async
     func measureDiagnostics(baseURL: URL?, channel: NetworkChannelKind, isVPNActive: Bool) async -> LiveDiagnosticResult
@@ -264,6 +268,15 @@ public protocol AgentBackend: AnyObject {
     func triggerCronJob(jobId: String) async throws
 }
 
+public extension AgentBackend {
+    var sameOriginAuthHeaders: [String: String] {
+        guard let token = authBearerToken, !token.isEmpty else { return [:] }
+        return ["Authorization": "Bearer \(token)"]
+    }
+
+    func setRealtimePingPreferred(_ preferred: Bool) {}
+}
+
 // MARK: - Multi-Agent Backend Registry
 
 /// Factory registry allowing host apps (`HermesGo`, future `Agent-Hub`) to register concrete
@@ -273,14 +286,14 @@ public final class AgentBackendRegistry {
 
     private let lock = NSLock()
     private var builders: [AgentBackendKind: Builder] = [:]
-    private var defaultKind: AgentBackendKind = .hermes
+    private var defaultKind: AgentBackendKind? = nil
 
     public init() {}
 
     public func register(_ kind: AgentBackendKind, isDefault: Bool = false, builder: @escaping Builder) {
         lock.lock()
         builders[kind] = builder
-        if isDefault || builders.count == 1 {
+        if isDefault || defaultKind == nil {
             defaultKind = kind
         }
         lock.unlock()
@@ -295,7 +308,7 @@ public final class AgentBackendRegistry {
 
     public func makeBackend(for kind: AgentBackendKind) -> AgentBackend? {
         lock.lock()
-        let builder = builders[kind] ?? builders[defaultKind]
+        let builder = builders[kind] ?? defaultKind.flatMap { builders[$0] }
         lock.unlock()
         return builder?()
     }

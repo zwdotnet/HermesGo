@@ -13,6 +13,7 @@ final class SessionSyncCoordinator {
     private var pendingSessionsRefresh: Bool = false
     private var pendingIncludeArchived: Bool = false
     private var sessionsRefreshDebounceTask: Task<Void, Never>?
+    private var anchorPersistDebounceTask: Task<Void, Never>?
     private var inFlightAttachTasks: [String: Task<String?, Never>] = [:]
     private var sessionOpenToken: Int = 0
 
@@ -31,6 +32,8 @@ final class SessionSyncCoordinator {
     func resetOnDisconnect() {
         sessionsRefreshDebounceTask?.cancel()
         sessionsRefreshDebounceTask = nil
+        anchorPersistDebounceTask?.cancel()
+        anchorPersistDebounceTask = nil
         cancelInFlightAttachTasks()
         hasLoadedArchivedOnce = false
         pendingSessionsRefresh = false
@@ -49,6 +52,7 @@ final class SessionSyncCoordinator {
     func hydrateOfflineSnapshot(for server: ServerProfile) {
         guard let store = store else { return }
         let serverId = server.id.uuidString
+        store.sessionList.activeServerKey = serverId
         store.sessionList.hydrateFromCache(serverId: serverId)
         store.timeline.hydrateBookmarks(serverId: serverId, currentSessionId: nil)
 
@@ -66,6 +70,8 @@ final class SessionSyncCoordinator {
                 store.timeline.oldestCursor = uiState?.oldestCursor
                 store.timeline.hasMoreHistory = uiState?.hasMoreRemote ?? false
                 store.timeline.loadedRemoteRowCount = uiState?.loadedRemoteRowCount ?? 0
+                store.timeline.currentIsPinnedToBottom = uiState?.isPinnedToBottom ?? true
+                store.timeline.currentAnchorMessageId = uiState?.anchorMessageId
                 store.timeline.refreshBookmarkIdSet(forSessionId: lastSessionId)
                 if let summary = store.sessionList.selectedSession {
                     if let cwd = summary.cwd, !cwd.isEmpty {
@@ -74,11 +80,24 @@ final class SessionSyncCoordinator {
                     applySummaryUsage(summary)
                 }
                 store.composer.updateDraftContext(serverId: server.id, sessionId: lastSessionId, restoreSaved: true)
-                store.timeline.requestScrollToBottom(animated: false)
+                if let ui = uiState,
+                   !ui.isPinnedToBottom,
+                   let anchorId = ui.anchorMessageId,
+                   store.timeline.messages.contains(where: { $0.id == anchorId }) {
+                    store.timeline.requestScrollToMessage(id: anchorId, animated: false, highlight: false)
+                } else {
+                    store.timeline.requestScrollToBottom(animated: false)
+                }
                 return
             }
         }
 
+        // Recover any unconfirmed/failed first-turn prompts sent on an unsaved new session (`"__new__"`)
+        let orphanNewSessionOutbox = mergeOutboxEntries(into: [], sessionId: "__new__")
+        if !orphanNewSessionOutbox.isEmpty {
+            store.timeline.messages = orphanNewSessionOutbox
+            store.timeline.updateTurnCount()
+        }
         store.composer.updateDraftContext(serverId: server.id, sessionId: nil, restoreSaved: true)
     }
 
@@ -203,7 +222,11 @@ final class SessionSyncCoordinator {
                 store.timeline.loadedRemoteRowCount = page.rawRowCount
             }
             store.timeline.hasSyncedCurrentSession = true
-            persistSessionUIState(sessionId: sessionId, isPinnedToBottom: true)
+            persistSessionUIState(
+                sessionId: sessionId,
+                isPinnedToBottom: store.timeline.currentIsPinnedToBottom,
+                anchorMessageId: store.timeline.currentAnchorMessageId
+            )
 
             if hasTranscriptChanged(old: store.timeline.messages, new: combined) {
                 store.timeline.messages = combined
@@ -237,20 +260,39 @@ final class SessionSyncCoordinator {
             || old.last?.durationSeconds != new.last?.durationSeconds
     }
 
+    /// Determines whether an unconfirmed `OutboxEntry` has already been committed to the server transcript.
+    /// Matches either explicit `submission_id` or a user message recorded at/after `entry.createdAt - 3s`
+    /// with identical normalized text and attachment count (preventing older identical short replies like "继续"
+    /// from falsely deleting a newer unsent message).
+    static func isOutboxEntryDelivered(_ entry: OutboxEntry, in serverMessages: [ChatMessage]) -> Bool {
+        if serverMessages.contains(where: { $0.submissionId != nil && $0.submissionId == entry.submissionId }) {
+            return true
+        }
+        let trimmedEntry = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expectedTexts: Set<String> = trimmedEntry.isEmpty
+            ? ["", "请查看我发送的图片"]
+            : [trimmedEntry]
+        let minAllowedTimestamp = entry.createdAt - 3.0
+
+        return serverMessages.suffix(16).contains { msg in
+            guard msg.role == .user else { return false }
+            guard msg.timestamp.timeIntervalSince1970 >= minAllowedTimestamp else { return false }
+            let msgText = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard expectedTexts.contains(msgText) else { return false }
+            if !entry.attachments.isEmpty && msg.images.count != entry.attachments.count {
+                return false
+            }
+            return true
+        }
+    }
+
     func mergeOutboxEntries(into serverMessages: [ChatMessage], sessionId: String) -> [ChatMessage] {
         guard let store = store else { return serverMessages }
         let pending = LocalDraftOutboxStore.shared.entries(forServer: store.connection.activeServerId, sessionId: sessionId)
         guard !pending.isEmpty else { return serverMessages }
         var combined = serverMessages
-        let recentUserTexts = Set(
-            serverMessages
-                .suffix(8)
-                .filter { $0.role == .user }
-                .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
-        )
         for entry in pending {
-            let trimmed = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty && recentUserTexts.contains(trimmed) {
+            if Self.isOutboxEntryDelivered(entry, in: serverMessages) {
                 LocalDraftOutboxStore.shared.removeOutboxEntry(id: entry.id)
                 continue
             }
@@ -285,14 +327,40 @@ final class SessionSyncCoordinator {
         }
     }
 
-    func persistSessionUIState(sessionId: String, isPinnedToBottom: Bool) {
+    func updateReadingPosition(isPinnedToBottom: Bool, anchorMessageId: String?) {
+        guard let store = store else { return }
+        store.timeline.currentIsPinnedToBottom = isPinnedToBottom
+        if let anchor = anchorMessageId, !anchor.isEmpty {
+            store.timeline.currentAnchorMessageId = anchor
+        } else if isPinnedToBottom {
+            store.timeline.currentAnchorMessageId = store.timeline.messages.last?.id
+        }
+        guard !store.isDemoMode, let sid = store.sessionList.selectedSessionId else { return }
+        anchorPersistDebounceTask?.cancel()
+        anchorPersistDebounceTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            guard !Task.isCancelled, let self = self, let store = self.store else { return }
+            self.anchorPersistDebounceTask = nil
+            guard store.sessionList.selectedSessionId == sid else { return }
+            self.persistSessionUIState(
+                sessionId: sid,
+                isPinnedToBottom: store.timeline.currentIsPinnedToBottom,
+                anchorMessageId: store.timeline.currentAnchorMessageId
+            )
+        }
+    }
+
+    func persistSessionUIState(sessionId: String, isPinnedToBottom: Bool, anchorMessageId: String? = nil) {
         guard let store = store, !store.isDemoMode else { return }
+        let resolvedAnchor = isPinnedToBottom
+            ? store.timeline.messages.last?.id
+            : (anchorMessageId ?? store.timeline.currentAnchorMessageId ?? store.timeline.messages.last?.id)
         let state = SessionUIStateRecord(
             serverId: store.connection.activeServerKey,
             sessionId: sessionId,
             lastOpenedAt: Date().timeIntervalSince1970,
             isPinnedToBottom: isPinnedToBottom,
-            anchorMessageId: store.timeline.messages.last?.id,
+            anchorMessageId: resolvedAnchor,
             oldestCursor: store.timeline.oldestCursor,
             hasMoreRemote: store.timeline.hasMoreHistory,
             loadedRemoteRowCount: store.timeline.loadedRemoteRowCount,
@@ -318,6 +386,11 @@ final class SessionSyncCoordinator {
             model: store.modelConfig.currentModel,
             provider: store.modelConfig.currentProvider
         )
+        let orphanNewOutbox = mergeOutboxEntries(into: [], sessionId: "__new__")
+        if !orphanNewOutbox.isEmpty {
+            store.timeline.messages = orphanNewOutbox
+            store.timeline.updateTurnCount()
+        }
         if let cwd = cwd, !cwd.isEmpty {
             store.composer.selectedWorkspaceCwd = cwd
         } else if store.composer.selectedWorkspaceCwd.isEmpty && !store.sessionList.defaultWorkspaceCwd.isEmpty {
@@ -386,6 +459,11 @@ final class SessionSyncCoordinator {
         let serverId = store.connection.activeServerKey
         let cached = store.timeline.cachedMessages(serverId: serverId, sessionId: id)
         let savedUIState = LocalCacheDatabase.shared.loadSessionUIStateSync(serverId: serverId, sessionId: id)
+        let restoredPinned = isSameSession ? store.timeline.currentIsPinnedToBottom : (savedUIState?.isPinnedToBottom ?? true)
+        let restoredAnchor = isSameSession ? store.timeline.currentAnchorMessageId : savedUIState?.anchorMessageId
+        store.timeline.currentIsPinnedToBottom = restoredPinned
+        store.timeline.currentAnchorMessageId = restoredAnchor
+
         if let cached = cached {
             if !isSameSession {
                 store.timeline.messages = mergeOutboxEntries(into: cached, sessionId: id)
@@ -395,12 +473,18 @@ final class SessionSyncCoordinator {
                 store.timeline.loadedRemoteRowCount = savedUIState?.loadedRemoteRowCount ?? 0
             }
             store.timeline.isLoadingMessages = false
-            store.timeline.requestScrollToBottom()
+            if !restoredPinned,
+               let anchorId = restoredAnchor,
+               store.timeline.messages.contains(where: { $0.id == anchorId }) {
+                store.timeline.requestScrollToMessage(id: anchorId, animated: false, highlight: false)
+            } else {
+                store.timeline.requestScrollToBottom()
+            }
         } else if !isSameSession {
             store.timeline.messages = []
             store.timeline.isLoadingMessages = true
         }
-        persistSessionUIState(sessionId: id, isPinnedToBottom: true)
+        persistSessionUIState(sessionId: id, isPinnedToBottom: restoredPinned, anchorMessageId: restoredAnchor)
 
         if store.backend.isConnected && store.timeline.activeRuntimeSessionId == nil {
             Task { [weak self] in
@@ -415,18 +499,31 @@ final class SessionSyncCoordinator {
                   store.sessionList.selectedSessionId == id,
                   store.timeline.lastStreamMessageId == nil else { return }
             let loaded = mergeOutboxEntries(into: page.messages, sessionId: id)
+            let combined = cached != nil ? preserveAlreadyLoadedOlderPrefix(existing: store.timeline.messages, freshLatest: loaded) : loaded
             let elapsed = max(1, Int((Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000.0).rounded()))
-            store.timeline.persistMessages(loaded, serverId: serverId, sessionId: id)
-            store.timeline.oldestCursor = page.nextBeforeCursor
-            store.timeline.hasMoreHistory = page.hasMore
-            store.timeline.loadedRemoteRowCount = page.rawRowCount
+            store.timeline.persistMessages(combined, serverId: serverId, sessionId: id)
+            if combined.count == loaded.count {
+                store.timeline.oldestCursor = page.nextBeforeCursor
+                store.timeline.hasMoreHistory = page.hasMore
+                store.timeline.loadedRemoteRowCount = page.rawRowCount
+            }
             store.timeline.hasSyncedCurrentSession = true
-            persistSessionUIState(sessionId: id, isPinnedToBottom: true)
+            persistSessionUIState(
+                sessionId: id,
+                isPinnedToBottom: store.timeline.currentIsPinnedToBottom,
+                anchorMessageId: store.timeline.currentAnchorMessageId
+            )
 
-            if cached == nil || hasTranscriptChanged(old: store.timeline.messages, new: loaded) {
-                store.timeline.messages = loaded
+            if cached == nil || hasTranscriptChanged(old: store.timeline.messages, new: combined) {
+                store.timeline.messages = combined
                 store.timeline.updateTurnCount()
-                store.timeline.requestScrollToBottom()
+                if !store.timeline.currentIsPinnedToBottom,
+                   let anchorId = store.timeline.currentAnchorMessageId,
+                   combined.contains(where: { $0.id == anchorId }) {
+                    store.timeline.requestScrollToMessage(id: anchorId, animated: false, highlight: false)
+                } else {
+                    store.timeline.requestScrollToBottom(onlyIfPinned: cached != nil)
+                }
             }
             store.timeline.isLoadingMessages = false
             AppLogger.shared.info("Session", "opened sid=\(id.prefix(16)) msgs=\(loaded.count) hasMore=\(page.hasMore) cached=\(cached != nil) (\(elapsed) ms)")
@@ -825,7 +922,36 @@ final class SessionSyncCoordinator {
     func openBookmarkedSession(_ record: BookmarkedMessageRecord) async {
         guard let store = store else { return }
         store.navigation.isBookmarksPresented = false
+
+        if record.serverId != store.connection.activeServerKey {
+            if let matchingServer = store.connection.servers.first(where: { $0.id.uuidString == record.serverId }),
+               !store.isDemoMode {
+                await store.connect(to: matchingServer, userInitiated: true, silentToast: true)
+            } else if !store.isDemoMode {
+                store.showToast("该收藏所属主机已不存在")
+                return
+            }
+        }
+
         await openSession(id: record.sessionId)
+
+        // If the bookmarked message sits in an older history page, walk upward up to 3 pages to locate it
+        if !store.isDemoMode && !store.timeline.messages.contains(where: { $0.id == record.messageId }) {
+            for _ in 0..<3 {
+                guard store.timeline.hasMoreHistory,
+                      store.sessionList.selectedSessionId == record.sessionId else { break }
+                await loadOlderMessages(beforePrepend: {})
+                if store.timeline.messages.contains(where: { $0.id == record.messageId }) {
+                    break
+                }
+            }
+        }
+
+        if store.timeline.messages.contains(where: { $0.id == record.messageId }) {
+            store.timeline.requestScrollToMessage(id: record.messageId, animated: true, highlight: true)
+        } else {
+            store.showToast("已打开会话，可向上翻阅查找该收藏")
+        }
     }
 
     func clearLocalCache() {

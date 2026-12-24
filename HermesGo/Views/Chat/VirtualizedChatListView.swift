@@ -332,10 +332,12 @@ struct VirtualizedChatListView: UIViewControllerRepresentable {
     let scrollRequestId: Int
     let scrollRequestAnimated: Bool
     let scrollRequestOnlyIfPinned: Bool
+    var scrollToMessageRequest: ScrollToMessageRequest? = nil
     let backgroundColor: UIColor
     let horizontalInset: CGFloat
     let handle: ChatScrollHandle
     let onPinnedChanged: (Bool) -> Void
+    var onReadingPositionChanged: ((_ isPinned: Bool, _ anchorMessageId: String?) -> Void)? = nil
     let onReadingScrollChanged: (Bool) -> Void
     let onContentWidthChanged: (CGFloat) -> Void
     let onBackgroundTap: () -> Void
@@ -347,6 +349,7 @@ struct VirtualizedChatListView: UIViewControllerRepresentable {
             backgroundColor: backgroundColor
         )
         vc.onPinnedChanged = onPinnedChanged
+        vc.onReadingPositionChanged = onReadingPositionChanged
         vc.onReadingScrollChanged = onReadingScrollChanged
         vc.onContentWidthChanged = onContentWidthChanged
         vc.onBackgroundTap = onBackgroundTap
@@ -357,6 +360,7 @@ struct VirtualizedChatListView: UIViewControllerRepresentable {
 
     func updateUIViewController(_ uiViewController: ChatCollectionViewController, context: Context) {
         uiViewController.onPinnedChanged = onPinnedChanged
+        uiViewController.onReadingPositionChanged = onReadingPositionChanged
         uiViewController.onReadingScrollChanged = onReadingScrollChanged
         uiViewController.onContentWidthChanged = onContentWidthChanged
         uiViewController.onBackgroundTap = onBackgroundTap
@@ -368,7 +372,8 @@ struct VirtualizedChatListView: UIViewControllerRepresentable {
             sessionKey: sessionKey,
             scrollRequestId: scrollRequestId,
             scrollRequestAnimated: scrollRequestAnimated,
-            scrollRequestOnlyIfPinned: scrollRequestOnlyIfPinned
+            scrollRequestOnlyIfPinned: scrollRequestOnlyIfPinned,
+            scrollToMessageRequest: scrollToMessageRequest
         )
     }
 }
@@ -386,6 +391,7 @@ final class ChatCollectionViewController: UIViewController, UICollectionViewData
     private var items: [ChatListRowDescriptor] = []
     private var currentSessionKey: String = ""
     private var lastScrollRequestId: Int = -1
+    private var lastMessageScrollToken: Int = -1
     private var isPinnedToBottom: Bool = true
     private var lastReportedPinned: Bool = true
     private var isReadingScrollActive: Bool = false
@@ -403,6 +409,7 @@ final class ChatCollectionViewController: UIViewController, UICollectionViewData
     private var isMeasuredHeightFlushScheduled: Bool = false
 
     var onPinnedChanged: ((Bool) -> Void)?
+    var onReadingPositionChanged: ((_ isPinned: Bool, _ anchorMessageId: String?) -> Void)?
     var onReadingScrollChanged: ((Bool) -> Void)?
     var onContentWidthChanged: ((CGFloat) -> Void)?
     var onBackgroundTap: (() -> Void)?
@@ -427,6 +434,9 @@ final class ChatCollectionViewController: UIViewController, UICollectionViewData
     func attach(to handle: ChatScrollHandle) {
         handle.onScrollToBottom = { [weak self] animated in
             self?.scrollToBottom(animated: animated)
+        }
+        handle.onScrollToItem = { [weak self] itemId, animated in
+            self?.scrollToMessageOrRow(id: itemId, animated: animated) ?? false
         }
         handle.onPreserveAnchorOnNextResize = { [weak self] in
             self?.preserveAnchorOnNextResize = true
@@ -546,7 +556,8 @@ final class ChatCollectionViewController: UIViewController, UICollectionViewData
         sessionKey: String,
         scrollRequestId: Int,
         scrollRequestAnimated: Bool,
-        scrollRequestOnlyIfPinned: Bool
+        scrollRequestOnlyIfPinned: Bool,
+        scrollToMessageRequest: ScrollToMessageRequest? = nil
     ) {
         view.backgroundColor = backgroundColor
         collectionView.backgroundColor = backgroundColor
@@ -554,6 +565,11 @@ final class ChatCollectionViewController: UIViewController, UICollectionViewData
         let previousSession = currentSessionKey
         let sessionChanged = (sessionKey != previousSession)
         let hasNewScrollRequest = (lastScrollRequestId != -1 && scrollRequestId != lastScrollRequestId)
+        let pendingTargetScroll: ScrollToMessageRequest? = {
+            guard let req = scrollToMessageRequest, req.token != lastMessageScrollToken else { return nil }
+            lastMessageScrollToken = req.token
+            return req
+        }()
         currentSessionKey = sessionKey
         lastScrollRequestId = scrollRequestId
 
@@ -570,18 +586,24 @@ final class ChatCollectionViewController: UIViewController, UICollectionViewData
             UIView.performWithoutAnimation {
                 layout.updateItems(newItems, clearCache: !isFirstMessagePromotion)
                 collectionView.reloadData()
-                setPinnedToBottom(true)
-                if collectionView.bounds.height > 1 {
+                if let targetReq = pendingTargetScroll,
+                   collectionView.bounds.height > 1,
+                   scrollToMessageOrRow(id: targetReq.messageId, animated: false) {
                     hasPerformedInitialScroll = true
-                    // Jump directly to estimated bottom before first layoutIfNeeded so opening a 220-message
-                    // conversation only instantiates the bottom viewport cells, never cells 0...210.
-                    jumpToLayoutBottomBeforeLayout()
-                    collectionView.layoutIfNeeded()
-                    settleVisibleHeights(pinBottom: true)
                 } else {
-                    isApplyingOffset = true
-                    collectionView.setContentOffset(CGPoint(x: 0, y: minOffsetY), animated: false)
-                    isApplyingOffset = false
+                    setPinnedToBottom(true)
+                    if collectionView.bounds.height > 1 {
+                        hasPerformedInitialScroll = true
+                        // Jump directly to estimated bottom before first layoutIfNeeded so opening a 220-message
+                        // conversation only instantiates the bottom viewport cells, never cells 0...210.
+                        jumpToLayoutBottomBeforeLayout()
+                        collectionView.layoutIfNeeded()
+                        settleVisibleHeights(pinBottom: true)
+                    } else {
+                        isApplyingOffset = true
+                        collectionView.setContentOffset(CGPoint(x: 0, y: minOffsetY), animated: false)
+                        isApplyingOffset = false
+                    }
                 }
             }
             return
@@ -591,7 +613,9 @@ final class ChatCollectionViewController: UIViewController, UICollectionViewData
         let sameStructure = (oldItems.count == newItems.count) && zip(oldItems, newItems).allSatisfy { $0.id == $1.id }
         if sameStructure {
             applyInPlaceUpdate(oldItems: oldItems, newItems: newItems)
-            if hasNewScrollRequest && (!scrollRequestOnlyIfPinned || (isPinnedToBottom && !isUserInteracting)) {
+            if let targetReq = pendingTargetScroll {
+                _ = scrollToMessageOrRow(id: targetReq.messageId, animated: targetReq.animated)
+            } else if hasNewScrollRequest && (!scrollRequestOnlyIfPinned || (isPinnedToBottom && !isUserInteracting)) {
                 scrollToBottom(animated: scrollRequestAnimated)
             }
             return
@@ -646,7 +670,9 @@ final class ChatCollectionViewController: UIViewController, UICollectionViewData
             }
         }
 
-        if hasNewScrollRequest && scrollRequestAnimated && (!scrollRequestOnlyIfPinned || (isPinnedToBottom && !isUserInteracting)) {
+        if let targetReq = pendingTargetScroll {
+            _ = scrollToMessageOrRow(id: targetReq.messageId, animated: targetReq.animated)
+        } else if hasNewScrollRequest && scrollRequestAnimated && (!scrollRequestOnlyIfPinned || (isPinnedToBottom && !isUserInteracting)) {
             scrollToBottom(animated: true)
         }
     }
@@ -756,6 +782,57 @@ final class ChatCollectionViewController: UIViewController, UICollectionViewData
             } else if let anchorId = pinnedAnchorId, let newFrame = layout.frame(forId: anchorId) {
                 applyOffsetY(newFrame.minY - pinnedAnchorScreenY, animated: false)
             }
+        }
+    }
+
+    @discardableResult
+    func scrollToMessageOrRow(id rawId: String, animated: Bool) -> Bool {
+        let candidates = [rawId, "body-\(rawId)", "msg-\(rawId)", "proc-\(rawId)"]
+        guard let matchedRowId = candidates.first(where: { layout.frame(forId: $0) != nil }),
+              let targetFrame = layout.frame(forId: matchedRowId) else {
+            return false
+        }
+
+        preserveAnchorOnNextResize = false
+        isUserInteracting = false
+        setReadingScrollActive(false)
+
+        let topMargin: CGFloat = 20
+        let desiredOffsetY = clampOffsetY(targetFrame.minY - topMargin)
+        if animated && abs(collectionView.contentOffset.y - desiredOffsetY) <= max(1400, collectionView.bounds.height * 4) {
+            applyOffsetY(desiredOffsetY, animated: true)
+            setPinnedToBottom(maxOffsetY - desiredOffsetY <= pinThreshold)
+        } else {
+            UIView.performWithoutAnimation {
+                applyOffsetY(desiredOffsetY, animated: false)
+                collectionView.layoutIfNeeded()
+                let anchorScreenY = (layout.frame(forId: matchedRowId)?.minY ?? targetFrame.minY) - collectionView.contentOffset.y
+                settleVisibleHeights(pinBottom: false, pinnedAnchorId: matchedRowId, pinnedAnchorScreenY: anchorScreenY)
+                setPinnedToBottom(maxOffsetY <= minOffsetY + 1 || distanceFromBottom <= pinThreshold)
+            }
+        }
+        reportReadingPosition()
+        return true
+    }
+
+    private func resolveTopVisibleMessageId() -> String? {
+        let visibleTopY = collectionView.contentOffset.y + collectionView.adjustedContentInset.top + 8
+        let sortedIPs = collectionView.indexPathsForVisibleItems.sorted { $0.item < $1.item }
+        for ip in sortedIPs where ip.item < items.count {
+            let rowId = items[ip.item].id
+            guard let frame = layout.frame(forIndex: ip.item), frame.maxY >= visibleTopY else { continue }
+            if rowId.hasPrefix("msg-") { return String(rowId.dropFirst(4)) }
+            if rowId.hasPrefix("body-") { return String(rowId.dropFirst(5)) }
+            if rowId.hasPrefix("proc-") { return String(rowId.dropFirst(5)) }
+        }
+        return nil
+    }
+
+    private func reportReadingPosition() {
+        let pinned = isPinnedToBottom
+        let anchor = pinned ? nil : resolveTopVisibleMessageId()
+        DispatchQueue.main.async { [weak self] in
+            self?.onReadingPositionChanged?(pinned, anchor)
         }
     }
 
@@ -1000,6 +1077,7 @@ final class ChatCollectionViewController: UIViewController, UICollectionViewData
         if !decelerate {
             isUserInteracting = false
             setPinnedToBottom(distanceFromBottom <= pinThreshold)
+            reportReadingPosition()
             scheduleReadingScrollRelease()
         }
     }
@@ -1007,6 +1085,7 @@ final class ChatCollectionViewController: UIViewController, UICollectionViewData
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
         isUserInteracting = false
         setPinnedToBottom(distanceFromBottom <= pinThreshold)
+        reportReadingPosition()
         scheduleReadingScrollRelease()
     }
 

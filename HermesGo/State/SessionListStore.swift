@@ -50,8 +50,19 @@ final class SessionListStore: ObservableObject {
 
     @Published private(set) var groupedWorkspaces: [WorkspaceSessionGroup] = []
 
+    var activeServerKey: String = "default" {
+        didSet {
+            if oldValue != activeServerKey {
+                rebuildDerivedGroups()
+            }
+        }
+    }
     var locallyReadSessionAt: [String: Double] = [:]
     var isDemoMode: Bool = false
+
+    private func scopedKey(for sessionId: String) -> String {
+        "\(activeServerKey)::\(sessionId)"
+    }
 
     var selectedSession: SessionSummary? {
         guard let id = selectedSessionId else { return nil }
@@ -139,14 +150,18 @@ final class SessionListStore: ObservableObject {
     }
 
     func isPinned(_ session: SessionSummary) -> Bool {
-        pinnedSessionIds.contains(session.id) || (session.pinned == true)
+        pinnedSessionIds.contains(scopedKey(for: session.id))
+            || pinnedSessionIds.contains(session.id)
+            || (session.pinned == true)
     }
 
     func togglePin(_ session: SessionSummary) {
-        if pinnedSessionIds.contains(session.id) {
+        let scoped = scopedKey(for: session.id)
+        if pinnedSessionIds.contains(scoped) || pinnedSessionIds.contains(session.id) {
+            pinnedSessionIds.remove(scoped)
             pinnedSessionIds.remove(session.id)
         } else {
-            pinnedSessionIds.insert(session.id)
+            pinnedSessionIds.insert(scoped)
         }
         if !isDemoMode {
             UserDefaults.standard.set(Array(pinnedSessionIds), forKey: Keys.pinnedIds)
@@ -164,7 +179,8 @@ final class SessionListStore: ObservableObject {
               session.id != selectedSessionId else { return false }
         if unreadSessionIds.contains(session.id) { return true }
         guard session.unread == true else { return false }
-        if let readAt = locallyReadSessionAt[session.id], session.sortTimestamp <= readAt + 1.0 {
+        let readAt = locallyReadSessionAt[scopedKey(for: session.id)] ?? locallyReadSessionAt[session.id]
+        if let readAt = readAt, session.sortTimestamp <= readAt + 1.0 {
             return false
         }
         return true
@@ -175,7 +191,7 @@ final class SessionListStore: ObservableObject {
         let summaryTs = sessions.first(where: { $0.id == id })?.sortTimestamp
             ?? archivedSessions.first(where: { $0.id == id })?.sortTimestamp
             ?? 0
-        locallyReadSessionAt[id] = max(Date().timeIntervalSince1970, summaryTs)
+        locallyReadSessionAt[scopedKey(for: id)] = max(Date().timeIntervalSince1970, summaryTs)
         persistReadTimestamps()
         if let idx = sessions.firstIndex(where: { $0.id == id }) {
             sessions[idx].unread = false
