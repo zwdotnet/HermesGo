@@ -560,12 +560,12 @@ public final class InAppBrowserController: ObservableObject {
         Self.pruneStaleTempDownloads()
     }
 
-    public static var downloadsDirectoryURL: URL {
+    nonisolated public static var downloadsDirectoryURL: URL {
         FileManager.default.temporaryDirectory
             .appendingPathComponent("\(AgentAppIdentity.current.storageDirectoryName)Downloads", isDirectory: true)
     }
 
-    public static func sanitizeDownloadFilename(_ raw: String) -> String {
+    nonisolated public static func sanitizeDownloadFilename(_ raw: String) -> String {
         let base = (raw as NSString).lastPathComponent
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "\\", with: "_")
@@ -574,7 +574,7 @@ public final class InAppBrowserController: ObservableObject {
         return (base.isEmpty || base == "." || base == "_") ? "download.bin" : base
     }
 
-    public static func pruneStaleTempDownloads(maxAgeSeconds: TimeInterval = 24 * 3600) {
+    nonisolated public static func pruneStaleTempDownloads(maxAgeSeconds: TimeInterval = 24 * 3600) {
         let dir = downloadsDirectoryURL
         DispatchQueue.global(qos: .utility).async {
             let fm = FileManager.default

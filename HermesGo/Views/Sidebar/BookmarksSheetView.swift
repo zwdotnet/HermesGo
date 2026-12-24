@@ -97,6 +97,7 @@ struct BookmarksSheetView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") {
+                        store.navigation.isBookmarksPresented = false
                         presentationMode.wrappedValue.dismiss()
                     }
                     .accessibilityIdentifier("bookmarks_close_button")
