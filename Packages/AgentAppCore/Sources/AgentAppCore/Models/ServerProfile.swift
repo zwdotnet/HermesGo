@@ -102,4 +102,27 @@ public struct ServerProfile: Identifiable, Codable, Equatable {
     public var keychainSecretKey: String {
         "\(AgentAppIdentity.current.keychainSecretPrefix).\(id.uuidString)"
     }
+
+    /// Canonical service + account scope governing whether an existing stored secret may be reused
+    /// when editing a server profile with an empty secret field.
+    public var credentialScopeIdentity: String? {
+        guard let url = normalizedBaseURL,
+              let origin = LinkResolver.originKey(for: url) else {
+            return nil
+        }
+        let cleanPath = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let userPart = (authMode == .password) ? username.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        return "\(backendKind.rawValue)|\(authMode.rawValue)|\(origin)/\(cleanPath)|\(userPart)"
+    }
+
+    public func canReuseStoredSecret(from previous: ServerProfile?) -> Bool {
+        guard authMode != .none,
+              let prev = previous,
+              prev.authMode != .none,
+              let curScope = credentialScopeIdentity,
+              let prevScope = prev.credentialScopeIdentity else {
+            return false
+        }
+        return curScope == prevScope
+    }
 }

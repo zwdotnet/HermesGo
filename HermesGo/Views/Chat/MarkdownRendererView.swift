@@ -754,6 +754,7 @@ struct MarkdownRendererView: View, Equatable {
                         urlString: resolvedURL,
                         theme: theme,
                         isInlineCard: true,
+                        cacheScope: linkContext.cacheScope,
                         loadData: loader,
                         onPreview: { img in
                             onPreviewImage?(img)

@@ -23,6 +23,7 @@ final class ComposerStore: ObservableObject {
     var isDemoMode: Bool = false
     private var isRestoringDraft: Bool = false
     private(set) var activeDraftKey: String = LocalDraftOutboxStore.draftKey(serverId: nil, sessionId: nil)
+    private var stagedImagesByDraftKey: [String: [StagedImageAttachment]] = [:]
 
     var isUploadingAnyImage: Bool {
         stagedImages.contains(where: { $0.isUploading })
@@ -42,7 +43,16 @@ final class ComposerStore: ObservableObject {
     }
 
     func updateDraftContext(serverId: UUID?, sessionId: String?, restoreSaved: Bool) {
+        let prevKey = activeDraftKey
         let nextKey = LocalDraftOutboxStore.draftKey(serverId: serverId, sessionId: sessionId)
+        if prevKey != nextKey {
+            if stagedImages.isEmpty {
+                stagedImagesByDraftKey.removeValue(forKey: prevKey)
+            } else {
+                stagedImagesByDraftKey[prevKey] = stagedImages
+            }
+            stagedImages = stagedImagesByDraftKey[nextKey] ?? []
+        }
         activeDraftKey = nextKey
         if restoreSaved {
             restoreDraft(for: nextKey)
@@ -52,6 +62,43 @@ final class ComposerStore: ObservableObject {
     func flushCurrentDraftImmediately() {
         guard !isDemoMode else { return }
         LocalDraftOutboxStore.shared.saveDraft(composerText, for: activeDraftKey, immediate: true)
+    }
+
+    func discardDraftAndAttachments(for key: String) {
+        stagedImagesByDraftKey.removeValue(forKey: key)
+        if activeDraftKey == key {
+            speechInput.stopRecording()
+            setComposerTextSilently("")
+            stagedImages = []
+        }
+        if !isDemoMode {
+            LocalDraftOutboxStore.shared.clearDraft(for: key)
+        }
+    }
+
+    func clearStagedImages(forServerId serverId: UUID?) {
+        if let serverId = serverId {
+            let prefix = "\(serverId.uuidString)::"
+            stagedImagesByDraftKey = stagedImagesByDraftKey.filter { !$0.key.hasPrefix(prefix) }
+            if activeDraftKey.hasPrefix(prefix) {
+                stagedImages = []
+            }
+        } else {
+            stagedImagesByDraftKey.removeAll()
+            stagedImages = []
+        }
+    }
+
+    func updateStagedImage(id: UUID, inDraftKey targetKey: String, mutate: (inout StagedImageAttachment) -> Void) {
+        if activeDraftKey == targetKey {
+            if let idx = stagedImages.firstIndex(where: { $0.id == id }) {
+                mutate(&stagedImages[idx])
+            }
+        } else if var list = stagedImagesByDraftKey[targetKey],
+                  let idx = list.firstIndex(where: { $0.id == id }) {
+            mutate(&list[idx])
+            stagedImagesByDraftKey[targetKey] = list
+        }
     }
 
     func restoreDraft(for key: String) {
@@ -75,9 +122,11 @@ final class ComposerStore: ObservableObject {
         setComposerTextSilently("")
         LocalDraftOutboxStore.shared.clearDraft(for: key)
         stagedImages = []
+        stagedImagesByDraftKey.removeValue(forKey: key)
     }
 
     func removeStagedImage(_ item: StagedImageAttachment) {
         stagedImages.removeAll(where: { $0.id == item.id })
+        stagedImagesByDraftKey[activeDraftKey] = stagedImages.isEmpty ? nil : stagedImages
     }
 }

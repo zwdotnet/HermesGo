@@ -4,19 +4,64 @@ import Foundation
 /// Official Hermes Gateway adapter implementing `AgentBackend` over HTTP + `/api/ws` JSON-RPC 2.0.
 /// Zero server plugins required; preserves 100% of Hermes protocol & auth behavior.
 final class HermesBackend: AgentBackend {
-    let http: HermesHTTPClient
-    let ws: HermesWebSocketClient
+    private let stateLock = NSLock()
+    private var _http: HermesHTTPClient
+    private var _ws: HermesWebSocketClient
+    private var activeCredentialScope: String?
+    private var connectAttemptId: UInt64 = 0
+    private var prefersRealtimePing: Bool = false
+
+    private var _onEvent: ((_ type: String, _ sessionId: String?, _ executionGeneration: Int?, _ payload: [String: Any]) -> Void)?
+    private var _onServerRequest: ((_ rpcId: AnyCodableValue, _ method: String, _ params: [String: Any]) -> Void)?
+    private var _onDisconnect: ((_ error: Error?, _ reason: String) -> Void)?
+    private var _onLatencyMeasured: ((_ ms: Int) -> Void)?
+    private var _onPingSample: ((_ ok: Bool, _ rttMs: Int?, _ isAppLayer: Bool) -> Void)?
+
+    var http: HermesHTTPClient {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _http
+    }
+
+    var ws: HermesWebSocketClient {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _ws
+    }
 
     let backendKind: AgentBackendKind = .hermes
     let capabilities: BackendCapabilities = .fullFeatured
 
+    /// Rewrites a server filesystem path (`MEDIA:/...` or `@image:/...`) into the Hermes Gateway
+    /// download endpoint: `<baseURL>/api/fs/download?path=<encoded>&profile=<profile>&session_id=<sid>`.
     static func buildHermesDownloadURL(fsPath: String, context: LinkContext) -> URL? {
-        LinkResolver.buildStandardDownloadURL(fsPath: fsPath, context: context)
+        guard let base = context.baseURL else { return nil }
+        let cleanPath = fsPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanPath.isEmpty else { return nil }
+
+        let baseStr = base.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let allowed = LinkResolver.queryValueAllowed
+        let encodedPath = cleanPath.addingPercentEncoding(withAllowedCharacters: allowed) ?? cleanPath
+        let profile = context.profileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveProfile = profile.isEmpty ? "default" : profile
+        let encodedProfile = effectiveProfile.addingPercentEncoding(withAllowedCharacters: allowed) ?? effectiveProfile
+
+        var query = "path=\(encodedPath)&profile=\(encodedProfile)"
+        if let sid = context.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
+            let encodedSid = sid.addingPercentEncoding(withAllowedCharacters: allowed) ?? sid
+            query += "&session_id=\(encodedSid)"
+        }
+        return URL(string: "\(baseStr)/api/fs/download?\(query)")
     }
 
     init(http: HermesHTTPClient = HermesHTTPClient(), ws: HermesWebSocketClient = HermesWebSocketClient()) {
-        self.http = http
-        self.ws = ws
+        self._http = http
+        self._ws = ws
+    }
+
+    deinit {
+        _ws.invalidate()
+        _http.invalidate()
     }
 
     var isConnected: Bool { ws.isConnected }
@@ -39,28 +84,71 @@ final class HermesBackend: AgentBackend {
     }
 
     var onEvent: ((_ type: String, _ sessionId: String?, _ executionGeneration: Int?, _ payload: [String: Any]) -> Void)? {
-        get { ws.onEvent }
-        set { ws.onEvent = newValue }
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _onEvent }
+        set {
+            stateLock.lock()
+            _onEvent = newValue
+            let currentWS = _ws
+            stateLock.unlock()
+            currentWS.onEvent = newValue
+        }
     }
 
     var onServerRequest: ((_ rpcId: AnyCodableValue, _ method: String, _ params: [String: Any]) -> Void)? {
-        get { ws.onServerRequest }
-        set { ws.onServerRequest = newValue }
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _onServerRequest }
+        set {
+            stateLock.lock()
+            _onServerRequest = newValue
+            let currentWS = _ws
+            stateLock.unlock()
+            currentWS.onServerRequest = newValue
+        }
     }
 
     var onDisconnect: ((_ error: Error?, _ reason: String) -> Void)? {
-        get { ws.onDisconnect }
-        set { ws.onDisconnect = newValue }
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _onDisconnect }
+        set {
+            stateLock.lock()
+            _onDisconnect = newValue
+            let currentWS = _ws
+            stateLock.unlock()
+            currentWS.onDisconnect = newValue
+        }
     }
 
     var onLatencyMeasured: ((_ ms: Int) -> Void)? {
-        get { ws.onLatencyMeasured }
-        set { ws.onLatencyMeasured = newValue }
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _onLatencyMeasured }
+        set {
+            stateLock.lock()
+            _onLatencyMeasured = newValue
+            let currentWS = _ws
+            stateLock.unlock()
+            currentWS.onLatencyMeasured = newValue
+        }
     }
 
     var onPingSample: ((_ ok: Bool, _ rttMs: Int?, _ isAppLayer: Bool) -> Void)? {
-        get { ws.onPingSample }
-        set { ws.onPingSample = newValue }
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _onPingSample }
+        set {
+            stateLock.lock()
+            _onPingSample = newValue
+            let currentWS = _ws
+            stateLock.unlock()
+            currentWS.onPingSample = newValue
+        }
+    }
+
+    private func claimConnectAttempt() -> UInt64 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        connectAttemptId &+= 1
+        return connectAttemptId
+    }
+
+    private func isCurrentAttempt(_ id: UInt64) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return connectAttemptId == id && !Task.isCancelled
     }
 
     // MARK: - Connection & Diagnostics
@@ -69,27 +157,54 @@ final class HermesBackend: AgentBackend {
         guard let url = profile.normalizedBaseURL else {
             throw AgentBackendError.invalidURL
         }
-        let tempClient = HermesHTTPClient()
-        tempClient.configure(baseURL: url, authMode: profile.authMode, secret: secret, profileName: profile.profileName)
+        let cfg = HermesHTTPClient.ClientConfig(
+            baseURL: url,
+            authMode: profile.authMode,
+            bearerToken: (profile.authMode == .bearerToken) ? secret : "",
+            profileName: profile.profileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        let tempClient = HermesHTTPClient(config: cfg)
+        let tempWS = HermesWebSocketClient()
+        defer {
+            tempWS.invalidate()
+            tempClient.invalidate()
+        }
         do {
             let (health, ms) = try await tempClient.checkHealth(overrideBaseURL: url)
             let authRequired = health.authRequired ?? false
+            var wsTicket: String? = nil
             if authRequired {
                 switch profile.authMode {
                 case .password:
+                    if secret.isEmpty {
+                        throw AgentBackendError.unauthorized("请输入登录密码")
+                    }
                     let providers = (try? await tempClient.fetchAuthProviders()) ?? []
                     let pwProvider = providers.first(where: { $0.supportsPassword == true })?.name ?? "basic"
                     try await tempClient.loginWithPassword(provider: pwProvider, username: profile.username, password: secret)
                     _ = try await tempClient.checkMe()
+                    wsTicket = try await tempClient.mintWSTicket()
                 case .bearerToken:
+                    if secret.isEmpty {
+                        throw AgentBackendError.unauthorized("请输入 Session Token")
+                    }
                     _ = try await tempClient.checkMe()
+                    wsTicket = try await tempClient.mintWSTicket()
                 case .none:
                     throw AgentBackendError.unauthorized("服务器已启用登录验证，请选择账号密码或 Token 认证")
                 }
             }
+            try await tempWS.connect(
+                baseURL: url,
+                ticket: wsTicket,
+                bearerToken: (profile.authMode == .bearerToken) ? secret : nil,
+                handshakeTimeout: 6
+            )
             return (health.displayVersion ?? health.version ?? "ok", ms, authRequired)
         } catch let httpErr as HermesHTTPError {
             throw httpErr.asBackendError
+        } catch let wsErr as HermesWSError {
+            throw AgentBackendError.networkError("HTTP 正常，但 WebSocket 握手失败: \(wsErr.localizedDescription)")
         }
     }
 
@@ -100,48 +215,137 @@ final class HermesBackend: AgentBackend {
         reuseAuthCookie: Bool,
         isInBackground: Bool
     ) async throws -> BackendConnectionHandshake {
-        http.configure(baseURL: baseURL, authMode: profile.authMode, secret: secret, profileName: profile.profileName)
+        let attemptId = claimConnectAttempt()
+        let targetScope = profile.credentialScopeIdentity
+
+        let reusableCookies: [HTTPCookie] = {
+            stateLock.lock()
+            let sameScope = (targetScope != nil && targetScope == activeCredentialScope)
+            let prevHTTP = _http
+            stateLock.unlock()
+            guard reuseAuthCookie && sameScope else { return [] }
+            return prevHTTP.session.configuration.httpCookieStorage?.cookies ?? []
+        }()
+
+        let candidateConfig = HermesHTTPClient.ClientConfig(
+            baseURL: baseURL,
+            authMode: profile.authMode,
+            bearerToken: (profile.authMode == .bearerToken) ? secret : "",
+            profileName: profile.profileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        let candidateHTTP = HermesHTTPClient(config: candidateConfig, initialCookies: reusableCookies)
+        let candidateWS = HermesWebSocketClient()
+
+        var promoted = false
+        defer {
+            if !promoted {
+                candidateWS.invalidate()
+                candidateHTTP.invalidate()
+            }
+        }
+
         do {
-            let (health, ms) = try await http.checkHealth(timeout: 6)
+            let (health, ms) = try await candidateHTTP.checkHealth(timeout: 6)
+            guard isCurrentAttempt(attemptId) else { throw CancellationError() }
+
             let version = health.displayVersion ?? health.version ?? ""
             let commit = String((health.commit ?? "").prefix(7))
             let authRequired = health.authRequired ?? false
             var wsTicket: String? = nil
             var userDisplay: String? = nil
-            var hasCookie = reuseAuthCookie
+            var hasCookie = !reusableCookies.isEmpty
 
             if authRequired {
                 if profile.authMode == .password {
-                    if reuseAuthCookie {
-                        if let reused = try? await http.mintWSTicket() {
+                    if !reusableCookies.isEmpty {
+                        if let reused = try? await candidateHTTP.mintWSTicket() {
                             wsTicket = reused
                             AppLogger.shared.net("Conn", "reused existing session cookie for ws-ticket")
                         }
+                        guard isCurrentAttempt(attemptId) else { throw CancellationError() }
                     }
                     if wsTicket == nil {
-                        let providers = (try? await http.fetchAuthProviders()) ?? []
+                        if secret.isEmpty {
+                            throw HermesHTTPError.unauthorized
+                        }
+                        let providers = (try? await candidateHTTP.fetchAuthProviders()) ?? []
+                        guard isCurrentAttempt(attemptId) else { throw CancellationError() }
                         let pwProvider = providers.first(where: { $0.supportsPassword == true })?.name ?? "basic"
-                        try await http.loginWithPassword(provider: pwProvider, username: profile.username, password: secret)
+                        try await candidateHTTP.loginWithPassword(provider: pwProvider, username: profile.username, password: secret)
+                        guard isCurrentAttempt(attemptId) else { throw CancellationError() }
                         hasCookie = true
-                        if let me = try? await http.checkMe() {
+                        if let me = try? await candidateHTTP.checkMe() {
                             userDisplay = me.displayName ?? me.userId ?? profile.username
                         }
-                        wsTicket = try await http.mintWSTicket()
+                        guard isCurrentAttempt(attemptId) else { throw CancellationError() }
+                        wsTicket = try await candidateHTTP.mintWSTicket()
+                        guard isCurrentAttempt(attemptId) else { throw CancellationError() }
                     }
                 } else if profile.authMode == .bearerToken {
-                    if let me = try? await http.checkMe() {
+                    if secret.isEmpty {
+                        throw HermesHTTPError.unauthorized
+                    }
+                    if let me = try? await candidateHTTP.checkMe() {
                         userDisplay = me.displayName ?? me.userId ?? "Token"
                     }
-                    wsTicket = try await http.mintWSTicket()
+                    guard isCurrentAttempt(attemptId) else { throw CancellationError() }
+                    wsTicket = try await candidateHTTP.mintWSTicket()
+                    guard isCurrentAttempt(attemptId) else { throw CancellationError() }
+                } else {
+                    throw HermesHTTPError.unauthorized
                 }
             }
 
-            try ws.connect(
+            // Bind non-disconnect callbacks before opening so early `gateway.ready` frames are never missed,
+            // gated on this candidate having been promoted or still being the active attempt.
+            stateLock.lock()
+            let evCB = _onEvent
+            let reqCB = _onServerRequest
+            let latCB = _onLatencyMeasured
+            let pingCB = _onPingSample
+            let rtPref = prefersRealtimePing
+            stateLock.unlock()
+
+            candidateWS.onEvent = { [weak self, weak candidateWS] type, sid, gen, payload in
+                guard let self = self, let candidateWS = candidateWS else { return }
+                self.stateLock.lock()
+                let active = (self._ws === candidateWS) || (self.connectAttemptId == attemptId)
+                let cb = self._onEvent
+                self.stateLock.unlock()
+                if active { cb?(type, sid, gen, payload) }
+            }
+            candidateWS.onServerRequest = reqCB
+            candidateWS.onLatencyMeasured = latCB
+            candidateWS.onPingSample = pingCB
+            candidateWS.setRealtimePingPreferred(rtPref)
+            candidateWS.setPausedForBackground(isInBackground)
+
+            try await candidateWS.connect(
                 baseURL: baseURL,
                 ticket: wsTicket,
                 bearerToken: (profile.authMode == .bearerToken) ? secret : nil
             )
-            ws.setPausedForBackground(isInBackground)
+
+            stateLock.lock()
+            guard connectAttemptId == attemptId && !Task.isCancelled else {
+                stateLock.unlock()
+                throw CancellationError()
+            }
+            let oldHTTP = _http
+            let oldWS = _ws
+            _http = candidateHTTP
+            _ws = candidateWS
+            activeCredentialScope = targetScope
+            let discCB = _onDisconnect
+            promoted = true
+            stateLock.unlock()
+
+            candidateWS.onEvent = evCB
+            candidateWS.onDisconnect = discCB
+
+            oldWS.onDisconnect = nil
+            oldWS.invalidate()
+            oldHTTP.invalidate()
 
             return BackendConnectionHandshake(
                 version: version,
@@ -152,14 +356,25 @@ final class HermesBackend: AgentBackend {
             )
         } catch let httpErr as HermesHTTPError {
             throw httpErr.asBackendError
+        } catch let wsErr as HermesWSError {
+            throw AgentBackendError.networkError(wsErr.localizedDescription)
         }
     }
 
     func disconnect(notify: Bool, clearCookies: Bool) {
+        stateLock.lock()
+        connectAttemptId &+= 1
         if clearCookies {
-            http.clearCookies()
+            activeCredentialScope = nil
         }
-        ws.disconnect(notify: notify)
+        let currentHTTP = _http
+        let currentWS = _ws
+        stateLock.unlock()
+
+        if clearCookies {
+            currentHTTP.clearCookies()
+        }
+        currentWS.disconnect(notify: notify)
     }
 
     func setPausedForBackground(_ paused: Bool) {
@@ -167,7 +382,11 @@ final class HermesBackend: AgentBackend {
     }
 
     func setRealtimePingPreferred(_ preferred: Bool) {
-        ws.setRealtimePingPreferred(preferred)
+        stateLock.lock()
+        prefersRealtimePing = preferred
+        let currentWS = _ws
+        stateLock.unlock()
+        currentWS.setRealtimePingPreferred(preferred)
     }
 
     func sendProtocolPing(timeoutSeconds: Double) async throws -> Int {

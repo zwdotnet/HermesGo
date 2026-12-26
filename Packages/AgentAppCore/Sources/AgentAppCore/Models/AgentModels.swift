@@ -168,6 +168,9 @@ public struct StagedImageAttachment: Identifiable, Equatable {
     public var compress: Bool
     public var isUploading: Bool
     public var errorMessage: String?
+    public var serverId: String?
+    public var draftKey: String?
+    public var diskCacheKey: String?
 
     public init(
         id: UUID = UUID(),
@@ -176,7 +179,10 @@ public struct StagedImageAttachment: Identifiable, Equatable {
         mimeType: String = "image/jpeg",
         compress: Bool = true,
         isUploading: Bool = true,
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        serverId: String? = nil,
+        draftKey: String? = nil,
+        diskCacheKey: String? = nil
     ) {
         self.id = id
         self.image = image
@@ -185,6 +191,9 @@ public struct StagedImageAttachment: Identifiable, Equatable {
         self.compress = compress
         self.isUploading = isUploading
         self.errorMessage = errorMessage
+        self.serverId = serverId
+        self.draftKey = draftKey
+        self.diskCacheKey = diskCacheKey
     }
 
     public static func == (lhs: StagedImageAttachment, rhs: StagedImageAttachment) -> Bool {
@@ -193,6 +202,9 @@ public struct StagedImageAttachment: Identifiable, Equatable {
             && lhs.compress == rhs.compress
             && lhs.isUploading == rhs.isUploading
             && lhs.errorMessage == rhs.errorMessage
+            && lhs.serverId == rhs.serverId
+            && lhs.draftKey == rhs.draftKey
+            && lhs.diskCacheKey == rhs.diskCacheKey
     }
 }
 

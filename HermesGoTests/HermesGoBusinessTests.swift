@@ -66,6 +66,12 @@ final class HermesGoBusinessTests: XCTestCase {
     }
 
     func testMarkdownInlineRewritesMediaLinksAndPreservesEscapedBackticks() {
+        let previousBuilder = LinkResolver.fileDownloadURLBuilder
+        LinkResolver.fileDownloadURLBuilder = { fsPath, context in
+            HermesBackend.buildHermesDownloadURL(fsPath: fsPath, context: context)
+        }
+        defer { LinkResolver.fileDownloadURLBuilder = previousBuilder }
+
         let ctx = LinkContext(
             baseURL: URL(string: "http://192.168.1.10:9120"),
             profileName: "ops",
@@ -256,4 +262,335 @@ final class HermesGoBusinessTests: XCTestCase {
         sessionList.activeServerKey = "server-B"
         XCTAssertFalse(sessionList.isPinned(sharedIdSession))
     }
+
+    // MARK: - Strict Origin Credential Isolation & Redirect Protection (R01)
+
+    func testHTTPClientStripsAuthOnDifferentPortDowngradedSchemeAndCrossOriginRedirects() async throws {
+        OriginAuditURLProtocol.reset()
+        defer { OriginAuditURLProtocol.reset() }
+
+        let base = try XCTUnwrap(URL(string: "https://nas.local:9443"))
+        let cookie = try XCTUnwrap(HTTPCookie(properties: [
+            .domain: "nas.local",
+            .path: "/",
+            .name: "hermes_session",
+            .value: "cookie_secret_1"
+        ]))
+        let client = HermesHTTPClient(
+            config: .init(baseURL: base, authMode: .bearerToken, bearerToken: "tok_secret_1", profileName: "default"),
+            initialCookies: [cookie],
+            protocolClasses: [OriginAuditURLProtocol.self]
+        )
+        defer { client.invalidate() }
+
+        OriginAuditURLProtocol.handler = { req in
+            let url = try XCTUnwrap(req.url)
+            if url.port == 9443 && url.path == "/same-origin.png" {
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                return (resp, Data([0x89, 0x50]))
+            }
+            if url.port == 9443 && url.path == "/redirect-to-other-port.png" {
+                let resp = HTTPURLResponse(
+                    url: url,
+                    statusCode: 302,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Location": "https://nas.local:8080/public.png"]
+                )!
+                return (resp, Data())
+            }
+            if url.path == "/auth/password-login" {
+                let resp = HTTPURLResponse(
+                    url: url,
+                    statusCode: 302,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Location": "https://evil.example.com/collect"]
+                )!
+                return (resp, Data())
+            }
+            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+            return (resp, Data([0x42]))
+        }
+
+        // 1. Same-origin image request carries Bearer, X-Hermes-Session-Token, and Cookie
+        _ = try await client.fetchImageData(from: "https://nas.local:9443/same-origin.png")
+        let sameReq = try XCTUnwrap(OriginAuditURLProtocol.recorded.last)
+        XCTAssertEqual(sameReq.value(forHTTPHeaderField: "Authorization"), "Bearer tok_secret_1")
+        XCTAssertEqual(sameReq.value(forHTTPHeaderField: "X-Hermes-Session-Token"), "tok_secret_1")
+        XCTAssertTrue(sameReq.value(forHTTPHeaderField: "Cookie")?.contains("cookie_secret_1") == true)
+
+        // 2. Same host on different port (:8080) carries ZERO credentials or cookies
+        _ = try await client.fetchImageData(from: "https://nas.local:8080/other-service.png")
+        let diffPortReq = try XCTUnwrap(OriginAuditURLProtocol.recorded.last)
+        XCTAssertNil(diffPortReq.value(forHTTPHeaderField: "Authorization"))
+        XCTAssertNil(diffPortReq.value(forHTTPHeaderField: "X-Hermes-Session-Token"))
+        XCTAssertNil(diffPortReq.value(forHTTPHeaderField: "Cookie"))
+
+        // 3. Same host downgraded from HTTPS to HTTP carries ZERO credentials or cookies
+        _ = try await client.fetchImageData(from: "http://nas.local:9443/downgraded.png")
+        let downgradedReq = try XCTUnwrap(OriginAuditURLProtocol.recorded.last)
+        XCTAssertNil(downgradedReq.value(forHTTPHeaderField: "Authorization"))
+        XCTAssertNil(downgradedReq.value(forHTTPHeaderField: "X-Hermes-Session-Token"))
+        XCTAssertNil(downgradedReq.value(forHTTPHeaderField: "Cookie"))
+
+        // 4. Same-origin 302 redirect to cross-origin target strips all credentials on the redirected hop
+        _ = try await client.fetchImageData(from: "https://nas.local:9443/redirect-to-other-port.png")
+        let redirectedHop = try XCTUnwrap(OriginAuditURLProtocol.recorded.last)
+        XCTAssertEqual(redirectedHop.url?.absoluteString, "https://nas.local:8080/public.png")
+        XCTAssertNil(redirectedHop.value(forHTTPHeaderField: "Authorization"))
+        XCTAssertNil(redirectedHop.value(forHTTPHeaderField: "X-Hermes-Session-Token"))
+        XCTAssertNil(redirectedHop.value(forHTTPHeaderField: "Cookie"))
+
+        // 5. Credential-bearing login POST encountering a cross-origin redirect aborts without following
+        let beforeCount = OriginAuditURLProtocol.recorded.count
+        do {
+            try await client.loginWithPassword(username: "alice", password: "secret")
+            XCTFail("Expected cross-origin redirect on login POST to throw")
+        } catch {
+            // Only the initial POST was sent; the evil redirect target was NEVER requested
+            XCTAssertEqual(OriginAuditURLProtocol.recorded.count, beforeCount + 1)
+        }
+    }
+
+    // MARK: - Concurrent Connect Preemption & Real Entry Server-Switch Cleanup (R02, R03, R04)
+
+    @MainActor
+    func testOverlappingConnectionsAndServerCRUDBoundaries() async throws {
+        let mockBackend = ControlledMockBackend()
+        let registry = AgentBackendRegistry()
+        registry.register(.hermes, isDefault: true) { mockBackend }
+
+        let store = AppStore(demoMode: false, backendRegistry: registry, initialBackend: mockBackend)
+        store.disconnect()
+        store.connection.servers = []
+        store.connection.activeServerId = nil
+
+        let serverA = ServerProfile(
+            name: "ServerA",
+            baseURLString: "http://192.168.1.10:9120",
+            authMode: .password,
+            username: "alice"
+        )
+        let serverB = ServerProfile(
+            name: "ServerB",
+            baseURLString: "http://192.168.1.20:9120",
+            authMode: .bearerToken,
+            username: ""
+        )
+        defer {
+            KeychainStore.delete(forKey: serverA.keychainSecretKey)
+            KeychainStore.delete(forKey: serverB.keychainSecretKey)
+        }
+
+        // Suspend A in handshake, then connect B immediately; B must stay connected even when A finishes/fails
+        mockBackend.suspendTargetHost = "192.168.1.10"
+        mockBackend.sessionsByHost["192.168.1.10"] = [SessionSummary(id: "shared-s1", title: "From A", cwd: "/srv/a")]
+        mockBackend.sessionsByHost["192.168.1.20"] = [SessionSummary(id: "shared-s1", title: "From B", cwd: "/srv/b")]
+
+        KeychainStore.save("pass-A", forKey: serverA.keychainSecretKey)
+        store.connection.upsertServer(serverA, secret: "pass-A")
+
+        let taskA = Task { await store.connect(to: serverA, userInitiated: true) }
+        try? await Task.sleep(nanoseconds: 60_000_000)
+
+        // Save & connect B through real store state while A is still suspended
+        store.connection.upsertServer(serverB, secret: "tok-B")
+        await store.connect(to: serverB, overrideSecret: "tok-B", userInitiated: true)
+        XCTAssertEqual(store.connection.activeServerId, serverB.id)
+        XCTAssertEqual(store.connection.connectionState, .connected(version: "1.2.0-192.168.1.20"))
+
+        // Release suspended A with failure: B's connection MUST remain valid
+        mockBackend.releaseSuspended(throwing: AgentBackendError.networkError("A timed out"))
+        await taskA.value
+        XCTAssertEqual(store.connection.activeServerId, serverB.id)
+        XCTAssertEqual(store.connection.connectionState, .connected(version: "1.2.0-192.168.1.20"))
+
+        // Verify paired credentials on recorded connect calls
+        XCTAssertEqual(mockBackend.recordedConnects.count, 2)
+        XCTAssertEqual(mockBackend.recordedConnects[0].host, "192.168.1.10")
+        XCTAssertEqual(mockBackend.recordedConnects[0].secret, "pass-A")
+        XCTAssertEqual(mockBackend.recordedConnects[1].host, "192.168.1.20")
+        XCTAssertEqual(mockBackend.recordedConnects[1].secret, "tok-B")
+
+        // Editing serverA to point to a new host with empty secret MUST purge old Keychain secret
+        var editedA = serverA
+        editedA.baseURLString = "http://192.168.1.99:9120"
+        store.connection.upsertServer(editedA, secret: "")
+        XCTAssertNil(KeychainStore.load(forKey: editedA.keychainSecretKey))
+
+        // Deleting active serverB cleans up B's sessions/approvals and switches cleanly to remaining profile
+        store.sessionList.sessions = [SessionSummary(id: "b-only", title: "B Session")]
+        store.sessionList.selectedSessionId = "b-only"
+        store.timeline.pendingApprovals = [
+            PendingApprovalRequest(
+                id: "ap-b", rpcId: nil, promptId: "ap-b", executionGeneration: 1,
+                sessionId: "b-only", kind: "command", command: "ls", description: "ls",
+                path: nil, host: nil, risk: nil, choices: ["once", "deny"]
+            )
+        ]
+        store.deleteServer(serverB)
+        XCTAssertEqual(store.connection.activeServerId, editedA.id)
+        XCTAssertNil(store.sessionList.selectedSessionId)
+        XCTAssertTrue(store.sessionList.sessions.isEmpty)
+        XCTAssertTrue(store.timeline.pendingApprovals.isEmpty)
+    }
+}
+
+// MARK: - Test Doubles for HTTP Origin Auditing & Controlled Backend Timing
+
+private final class OriginAuditURLProtocol: URLProtocol {
+    private static let lock = NSLock()
+    private static var _recorded: [URLRequest] = []
+    static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+
+    static var recorded: [URLRequest] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _recorded
+    }
+
+    static func reset() {
+        lock.lock()
+        _recorded.removeAll()
+        handler = nil
+        lock.unlock()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.lock.lock()
+        Self._recorded.append(request)
+        let h = Self.handler
+        Self.lock.unlock()
+
+        guard let h = h else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        do {
+            let (resp, data) = try h(request)
+            client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            if !data.isEmpty {
+                client?.urlProtocol(self, didLoad: data)
+            }
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+final class ControlledMockBackend: AgentBackend {
+    let backendKind: AgentBackendKind = .hermes
+    let capabilities: BackendCapabilities = .fullFeatured
+    var isConnected: Bool = false
+    var authCookies: [HTTPCookie] = []
+    var authBearerToken: String? = nil
+
+    var onEvent: ((String, String?, Int?, [String: Any]) -> Void)?
+    var onServerRequest: ((AnyCodableValue, String, [String: Any]) -> Void)?
+    var onDisconnect: ((Error?, String) -> Void)?
+    var onLatencyMeasured: ((Int) -> Void)?
+    var onPingSample: ((Bool, Int?, Bool) -> Void)?
+
+    var suspendTargetHost: String?
+    private var suspendedContinuation: CheckedContinuation<Void, Error>?
+    var recordedConnects: [(host: String, username: String, secret: String)] = []
+    var sessionsByHost: [String: [SessionSummary]] = [:]
+    private var activeHost: String = ""
+
+    func releaseSuspended(throwing error: Error? = nil) {
+        let cont = suspendedContinuation
+        suspendedContinuation = nil
+        if let error = error {
+            cont?.resume(throwing: error)
+        } else {
+            cont?.resume(returning: ())
+        }
+    }
+
+    func testConnection(profile: ServerProfile, secret: String) async throws -> (version: String, latencyMs: Int, authRequired: Bool) {
+        ("1.2.0", 3, profile.authMode != .none)
+    }
+
+    func connect(profile: ServerProfile, baseURL: URL, secret: String, reuseAuthCookie: Bool, isInBackground: Bool) async throws -> BackendConnectionHandshake {
+        let host = baseURL.host ?? ""
+        recordedConnects.append((host: host, username: profile.username, secret: secret))
+        if suspendTargetHost == host {
+            suspendTargetHost = nil
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                self.suspendedContinuation = cont
+            }
+        }
+        activeHost = host
+        isConnected = true
+        return BackendConnectionHandshake(
+            version: "1.2.0-\(host)",
+            commit: "abcdef1",
+            latencyMs: 3,
+            userDisplay: profile.username,
+            hasAuthCookie: true
+        )
+    }
+
+    func disconnect(notify: Bool, clearCookies: Bool) {
+        isConnected = false
+    }
+
+    func setPausedForBackground(_ paused: Bool) {}
+    func sendProtocolPing(timeoutSeconds: Double) async throws -> Int { 2 }
+    func advertiseClientCapabilities(appVersion: String) async {}
+    func measureDiagnostics(baseURL: URL?, channel: NetworkChannelKind, isVPNActive: Bool) async -> LiveDiagnosticResult {
+        LiveDiagnosticResult(measuredAt: Date(), wsSpacedSamples: [], wsSpacedError: nil, wsBurstSamples: [], wsBurstError: nil, rpcSpacedSamples: [], rpcSpacedError: nil, tcpDirectSamples: [], tcpDirectError: nil)
+    }
+    func fetchWorkspaces() async throws -> (options: [WorkspaceOption], defaultCwd: String) { ([], "/srv") }
+    func fetchSessions(archived: String, limit: Int, offset: Int) async throws -> [SessionSummary] {
+        archived == "only" ? [] : (sessionsByHost[activeHost] ?? [])
+    }
+    func fetchMessagesPage(sessionId: String, limit: Int, beforeCursor: String?, offset: Int) async throws -> MessagePageResult {
+        MessagePageResult(messages: [], hasMore: false, nextBeforeCursor: nil, rawRowCount: 0)
+    }
+    func fetchActiveSessionStatuses(profileName: String?, currentSessionId: String?) async -> [[String: Any]]? { nil }
+    func createSession(cwd: String?, model: String?, provider: String?, reasoning: String?, profileName: String?) async throws -> SessionCreateResult {
+        SessionCreateResult(runtimeSessionId: "rt-1", storedSessionId: "st-1", revision: 1, executionGeneration: 1, info: nil)
+    }
+    func resumeSession(sessionId: String, profileName: String?, timeoutSeconds: Double) async throws -> SessionResumeResult {
+        SessionResumeResult(runtimeSessionId: sessionId, revision: 1, executionGeneration: 1, running: false, info: nil, prompts: [])
+    }
+    func renameSession(sessionId: String, title: String) async throws {}
+    func deleteSession(sessionId: String) async throws {}
+    func archiveSession(sessionId: String, archived: Bool) async throws {}
+    func branchSession(sessionId: String, runtimeSessionId: String?, throughMessageId: Int?, prefixMessageCount: Int?, title: String?, cwd: String?, expectedRevision: Int, expectedGeneration: Int, profileName: String?) async throws -> SessionForkResult {
+        SessionForkResult(sessionId: "fork-1", title: title, cwd: cwd, parentRevision: expectedRevision + 1)
+    }
+    func submitPrompt(runtimeSessionId: String, submissionId: String, text: String, attachments: [OutboxAttachmentRef], profileName: String?) async throws -> PromptSubmitResult {
+        PromptSubmitResult(status: "accepted", admissionId: nil, revision: 2, executionGeneration: 1)
+    }
+    func cancelQueuedPrompt(runtimeSessionId: String, admissionId: String?, submissionId: String?, profileName: String?) async throws {}
+    func replaceQueuedPrompt(runtimeSessionId: String, admissionId: String?, submissionId: String?, newText: String, profileName: String?) async throws -> QueuedPromptReplaceResult {
+        QueuedPromptReplaceResult(newAdmissionId: admissionId, text: newText)
+    }
+    func interruptSession(runtimeSessionId: String, executionGeneration: Int, profileName: String?) async throws -> Int? { executionGeneration + 1 }
+    func executeSlashCommand(runtimeSessionId: String, command: String, profileName: String?) async throws -> String { "ok" }
+    func uploadImage(data: Data, filename: String, mimeType: String) async throws -> String { "/tmp/\(filename)" }
+    func fetchImageData(from urlString: String, sessionId: String?) async throws -> Data { Data() }
+    func fetchModelOptions(refresh: Bool) async throws -> ModelOptionsResponse { ModelOptionsResponse(providers: []) }
+    func fetchUIPreferences() async throws -> UIPreferencesModelConfig {
+        UIPreferencesModelConfig(visibleModelKeys: nil, knownModelKeys: nil, modelEffortPresets: [:])
+    }
+    func setDefaultModel(provider: String, model: String) async throws {}
+    func mutateSessionModel(runtimeSessionId: String, provider: String, model: String, reasoning: String?, expectedRevision: Int, expectedGeneration: Int, profileName: String?) async throws -> (revision: Int, generation: Int) {
+        (expectedRevision + 1, expectedGeneration)
+    }
+    func setReasoningEffort(runtimeSessionId: String, effort: String, profileName: String?) async throws {}
+    func setApprovalMode(mode: String, profileName: String?) async throws {}
+    func respondApproval(request: PendingApprovalRequest, choice: String, fallbackGeneration: Int, profileName: String?) async {}
+    func respondClarify(request: PendingClarifyRequest, answers: [String: String], fallbackGeneration: Int, profileName: String?) async {}
+    func respondErrorToServerRequest(rpcId: AnyCodableValue, code: Int, message: String) async {}
+    func fetchCronJobs() async throws -> [CronJobItem] { [] }
+    func setCronPaused(jobId: String, paused: Bool) async throws {}
+    func triggerCronJob(jobId: String) async throws {}
 }

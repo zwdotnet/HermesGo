@@ -1083,7 +1083,7 @@ private struct ChatMessageListSection: View {
                 if !message.images.isEmpty {
                     HStack(spacing: 8) {
                         ForEach(message.images) { imgItem in
-                            messageImageThumbnail(imgItem)
+                            messageImageThumbnail(imgItem, linkContext: linkContext)
                         }
                     }
                 }
@@ -1136,7 +1136,7 @@ private struct ChatMessageListSection: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(message.images) { imgItem in
-                            messageImageThumbnail(imgItem)
+                            messageImageThumbnail(imgItem, linkContext: linkContext)
                         }
                     }
                 }
@@ -1278,7 +1278,7 @@ private struct ChatMessageListSection: View {
     }
 
     @ViewBuilder
-    private func messageImageThumbnail(_ item: ChatImageItem) -> some View {
+    private func messageImageThumbnail(_ item: ChatImageItem, linkContext: LinkContext) -> some View {
         if let uiImg = item.uiImage {
             Button {
                 Haptic.light()
@@ -1299,6 +1299,7 @@ private struct ChatMessageListSection: View {
             AuthenticatedRemoteImageView(
                 urlString: urlStr,
                 theme: theme,
+                cacheScope: linkContext.cacheScope,
                 loadData: { targetURL in
                     try await store.fetchAuthenticatedImageData(from: targetURL)
                 },

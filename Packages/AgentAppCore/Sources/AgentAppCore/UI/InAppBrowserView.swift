@@ -9,14 +9,21 @@ public struct LinkContext: Equatable {
     public var baseURL: URL?
     public var profileName: String
     public var sessionId: String?
+    public var cacheScope: String
 
-    public init(baseURL: URL?, profileName: String = "default", sessionId: String? = nil) {
+    public init(
+        baseURL: URL?,
+        profileName: String = "default",
+        sessionId: String? = nil,
+        cacheScope: String = ""
+    ) {
         self.baseURL = baseURL
         self.profileName = profileName
         self.sessionId = sessionId
+        self.cacheScope = cacheScope
     }
 
-    public static let empty = LinkContext(baseURL: nil, profileName: "default", sessionId: nil)
+    public static let empty = LinkContext(baseURL: nil, profileName: "default", sessionId: nil, cacheScope: "")
 }
 
 public struct BrowserLaunchRequest: Identifiable, Equatable {
@@ -32,39 +39,52 @@ public struct BrowserLaunchRequest: Identifiable, Equatable {
 
 public enum LinkResolver {
     /// Pluggable server file-download URL rewriter for `MEDIA:`, `@image:`, `@file:`, and `file://` links.
-    /// Defaults to the standard `/api/fs/download` query format; other backends may register their own builder.
-    public static var fileDownloadURLBuilder: (_ fsPath: String, _ context: LinkContext) -> URL? = { fsPath, context in
-        buildStandardDownloadURL(fsPath: fsPath, context: context)
+    /// Host adapters (such as `HermesBackend`) inject their own protocol-specific URL builder at startup.
+    public static var fileDownloadURLBuilder: (_ fsPath: String, _ context: LinkContext) -> URL? = { _, _ in
+        nil
     }
 
     private static let trailingTrimChars = CharacterSet(charactersIn: ".,;!?)]}>\"'，。！？；：、】）》」』")
 
     /// Strict RFC 3986 query-value character set (matching JS `encodeURIComponent`, encoding `/` as `%2F`).
-    private static let queryValueAllowed: CharacterSet = {
+    public static let queryValueAllowed: CharacterSet = {
         var cs = CharacterSet.alphanumerics
         cs.insert(charactersIn: "-_.!~*'()")
         return cs
     }()
 
-    /// Rewrites a server filesystem path (from `MEDIA:/...` or `@image:/...`) into the standard
-    /// download endpoint: `<baseURL>/api/fs/download?path=<encoded>&profile=<profile>&session_id=<sid>`.
-    public static func buildStandardDownloadURL(fsPath: String, context: LinkContext) -> URL? {
-        guard let base = context.baseURL else { return nil }
-        let cleanPath = fsPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanPath.isEmpty else { return nil }
-
-        let baseStr = base.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let encodedPath = cleanPath.addingPercentEncoding(withAllowedCharacters: queryValueAllowed) ?? cleanPath
-        let profile = context.profileName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveProfile = profile.isEmpty ? "default" : profile
-        let encodedProfile = effectiveProfile.addingPercentEncoding(withAllowedCharacters: queryValueAllowed) ?? effectiveProfile
-
-        var query = "path=\(encodedPath)&profile=\(encodedProfile)"
-        if let sid = context.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
-            let encodedSid = sid.addingPercentEncoding(withAllowedCharacters: queryValueAllowed) ?? sid
-            query += "&session_id=\(encodedSid)"
+    public static func effectivePort(for url: URL) -> Int? {
+        if let port = url.port { return port }
+        switch url.scheme?.lowercased() {
+        case "http", "ws": return 80
+        case "https", "wss": return 443
+        default: return nil
         }
-        return URL(string: "\(baseStr)/api/fs/download?\(query)")
+    }
+
+    /// Canonical `(scheme, lowercase host, effective port)` origin identifier.
+    /// `ws`/`wss` map to `http`/`https`, and default ports (`80`/`443`) match explicit `:80`/`:443`.
+    public static func originKey(for url: URL?) -> String? {
+        guard let url = url,
+              let rawScheme = url.scheme?.lowercased(),
+              let host = url.host?.lowercased(), !host.isEmpty,
+              let port = effectivePort(for: url) else {
+            return nil
+        }
+        let normalizedScheme: String
+        switch rawScheme {
+        case "http", "ws": normalizedScheme = "http"
+        case "https", "wss": normalizedScheme = "https"
+        default: return nil
+        }
+        return "\(normalizedScheme)://\(host):\(port)"
+    }
+
+    public static func isSameOrigin(_ targetURL: URL?, as serverBaseURL: URL?) -> Bool {
+        guard let a = originKey(for: targetURL), let b = originKey(for: serverBaseURL) else {
+            return false
+        }
+        return a == b
     }
 
     public static func resolve(_ raw: String, baseURL: URL?) -> URL? {
@@ -121,7 +141,7 @@ public enum LinkResolver {
             }
         }
 
-        // Relative path against active gateway server (e.g. `/api/fs/download?...` or `/downloads/...`)
+        // Relative path against active gateway server (e.g. `/files/download?...` or `/downloads/...`)
         if trimmed.hasPrefix("/"), let base = baseURL {
             if let rel = URL(string: trimmed, relativeTo: base)?.absoluteURL {
                 return rel
@@ -609,6 +629,7 @@ public final class InAppBrowserController: ObservableObject {
 
     /// Streams the current URL directly to disk via `URLSession.download(for:)` (zero heap spike for large archives/media)
     /// so the user can preview via QuickLook or save to the iOS Files app with one tap.
+    /// Strictly attaches credentials only to same-origin (`scheme + host + effectivePort`) targets and strips them on cross-origin redirects.
     public func downloadCurrentURL(
         authServerBaseURL: URL?,
         authCookies: [HTTPCookie],
@@ -618,28 +639,57 @@ public final class InAppBrowserController: ObservableObject {
         isDownloadingManual = true
         defer { isDownloadingManual = false }
 
-        let targetURL = currentURL
-        let config = URLSessionConfiguration.ephemeral
-        config.httpShouldSetCookies = true
-        config.httpCookieAcceptPolicy = .always
-        for cookie in authCookies {
-            config.httpCookieStorage?.setCookie(cookie)
-        }
-        let session = URLSession(configuration: config)
-        defer { session.finishTasksAndInvalidate() }
+        let startURL = currentURL
+        let cleanConfig = URLSessionConfiguration.ephemeral
+        cleanConfig.httpShouldSetCookies = false
+        cleanConfig.httpCookieAcceptPolicy = .never
+        cleanConfig.httpCookieStorage = nil
+        let cleanSession = URLSession(configuration: cleanConfig)
+        defer { cleanSession.finishTasksAndInvalidate() }
 
-        var req = URLRequest(url: targetURL, timeoutInterval: 60)
-        req.httpMethod = "GET"
-        if !authHeaders.isEmpty,
-           let serverHost = authServerBaseURL?.host?.lowercased(),
-           targetURL.host?.lowercased() == serverHost {
-            for (header, value) in authHeaders {
-                req.setValue(value, forHTTPHeaderField: header)
-            }
+        let authConfig = URLSessionConfiguration.ephemeral
+        authConfig.httpShouldSetCookies = true
+        authConfig.httpCookieAcceptPolicy = .always
+        for cookie in authCookies {
+            authConfig.httpCookieStorage?.setCookie(cookie)
         }
+        let redirectGuard = SameOriginRedirectGuard(originBaseURL: authServerBaseURL)
+        let authSession = URLSession(configuration: authConfig, delegate: redirectGuard, delegateQueue: nil)
+        defer { authSession.finishTasksAndInvalidate() }
+
+        var targetURL = startURL
+        var finalTempURL: URL?
+        var finalResponse: URLResponse?
 
         do {
-            let (tempFileURL, resp) = try await session.download(for: req)
+            for _ in 0..<4 {
+                let sameOrigin = LinkResolver.isSameOrigin(targetURL, as: authServerBaseURL)
+                var req = URLRequest(url: targetURL, timeoutInterval: 60)
+                req.httpMethod = "GET"
+                if sameOrigin && !authHeaders.isEmpty {
+                    for (header, value) in authHeaders {
+                        req.setValue(value, forHTTPHeaderField: header)
+                    }
+                }
+                let activeSession = sameOrigin ? authSession : cleanSession
+                let (tempFileURL, resp) = try await activeSession.download(for: req)
+                if let httpResp = resp as? HTTPURLResponse,
+                   (301...308).contains(httpResp.statusCode),
+                   let loc = httpResp.value(forHTTPHeaderField: "Location"),
+                   let nextURL = URL(string: loc, relativeTo: targetURL)?.absoluteURL {
+                    try? FileManager.default.removeItem(at: tempFileURL)
+                    targetURL = nextURL
+                    continue
+                }
+                finalTempURL = tempFileURL
+                finalResponse = resp
+                break
+            }
+
+            guard let tempFileURL = finalTempURL, let resp = finalResponse else {
+                errorMessage = "下载失败：重定向次数过多"
+                return
+            }
             if let httpResp = resp as? HTTPURLResponse, !(200...299).contains(httpResp.statusCode) {
                 try? FileManager.default.removeItem(at: tempFileURL)
                 errorMessage = "下载失败：服务器返回 HTTP \(httpResp.statusCode)"
@@ -672,6 +722,32 @@ public final class InAppBrowserController: ObservableObject {
     }
 }
 
+/// Blocks automatic credential-carrying redirects when a response crosses `(scheme, host, effectivePort)` boundaries.
+public final class SameOriginRedirectGuard: NSObject, URLSessionTaskDelegate {
+    public let originBaseURL: URL?
+
+    public init(originBaseURL: URL?) {
+        self.originBaseURL = originBaseURL
+    }
+
+    public func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        let referenceURL = originBaseURL ?? task.originalRequest?.url
+        guard let nextURL = request.url,
+              LinkResolver.isSameOrigin(nextURL, as: referenceURL) else {
+            // Stop following on the authenticated session so cookies and custom headers never leak cross-origin.
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
+}
+
 private struct InAppWebViewRepresentable: UIViewRepresentable {
     let initialURL: URL
     @ObservedObject var controller: InAppBrowserController
@@ -680,13 +756,18 @@ private struct InAppWebViewRepresentable: UIViewRepresentable {
     var authHeaders: [String: String]
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(controller: controller, authServerBaseURL: authServerBaseURL, authHeaders: authHeaders)
+        Coordinator(
+            controller: controller,
+            authServerBaseURL: authServerBaseURL,
+            authCookies: authCookies,
+            authHeaders: authHeaders
+        )
     }
 
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
-        config.websiteDataStore = .default()
+        config.websiteDataStore = .nonPersistent()
 
         let wv = WKWebView(frame: .zero, configuration: config)
         wv.navigationDelegate = context.coordinator
@@ -699,18 +780,17 @@ private struct InAppWebViewRepresentable: UIViewRepresentable {
         controller.currentURL = initialURL
         context.coordinator.observe(webView: wv)
 
-        // Sync session cookies before issuing initial request for matching LAN/server host
-        let matchingCookies = authCookies.filter { cookie in
+        // Sync session cookies ONLY when initialURL shares the exact `(scheme, host, effectivePort)` origin
+        let isInitialSameOrigin = LinkResolver.isSameOrigin(initialURL, as: authServerBaseURL)
+        let matchingCookies: [HTTPCookie] = isInitialSameOrigin ? authCookies.filter { cookie in
             guard let targetHost = initialURL.host?.lowercased() else { return false }
             let cDomain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
             return targetHost == cDomain || targetHost.hasSuffix("." + cDomain)
-        }
+        } : []
 
         let startLoad: () -> Void = {
             var req = URLRequest(url: initialURL)
-            if !authHeaders.isEmpty,
-               let serverHost = authServerBaseURL?.host?.lowercased(),
-               initialURL.host?.lowercased() == serverHost {
+            if isInitialSameOrigin && !authHeaders.isEmpty {
                 for (header, value) in authHeaders {
                     req.setValue(value, forHTTPHeaderField: header)
                 }
@@ -721,6 +801,7 @@ private struct InAppWebViewRepresentable: UIViewRepresentable {
         if matchingCookies.isEmpty {
             startLoad()
         } else {
+            context.coordinator.hasInjectedAuthCookies = true
             let group = DispatchGroup()
             for c in matchingCookies {
                 group.enter()
@@ -740,13 +821,21 @@ private struct InAppWebViewRepresentable: UIViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
         let controller: InAppBrowserController
         let authServerBaseURL: URL?
+        let authCookies: [HTTPCookie]
         let authHeaders: [String: String]
+        var hasInjectedAuthCookies: Bool = false
         private var observations: [NSKeyValueObservation] = []
         private var activeDownloadDestinations: [ObjectIdentifier: URL] = [:]
 
-        init(controller: InAppBrowserController, authServerBaseURL: URL?, authHeaders: [String: String]) {
+        init(
+            controller: InAppBrowserController,
+            authServerBaseURL: URL?,
+            authCookies: [HTTPCookie],
+            authHeaders: [String: String]
+        ) {
             self.controller = controller
             self.authServerBaseURL = authServerBaseURL
+            self.authCookies = authCookies
             self.authHeaders = authHeaders
         }
 
@@ -788,28 +877,37 @@ private struct InAppWebViewRepresentable: UIViewRepresentable {
         }
 
         private func applyingSameOriginAuthIfNeeded(to request: URLRequest, targetURL: URL) -> URLRequest {
-            guard !authHeaders.isEmpty,
-                  let serverHost = authServerBaseURL?.host?.lowercased(),
-                  targetURL.host?.lowercased() == serverHost else {
-                return request
-            }
             var copy = request
-            for (header, value) in authHeaders {
-                copy.setValue(value, forHTTPHeaderField: header)
+            if LinkResolver.isSameOrigin(targetURL, as: authServerBaseURL) {
+                for (header, value) in authHeaders {
+                    copy.setValue(value, forHTTPHeaderField: header)
+                }
+            } else {
+                for header in authHeaders.keys {
+                    copy.setValue(nil, forHTTPHeaderField: header)
+                }
+                copy.setValue(nil, forHTTPHeaderField: "Authorization")
             }
             return copy
         }
 
         private func isMissingSameOriginAuthHeaders(on request: URLRequest, targetURL: URL) -> Bool {
             guard !authHeaders.isEmpty,
-                  let serverHost = authServerBaseURL?.host?.lowercased(),
-                  targetURL.host?.lowercased() == serverHost else {
+                  LinkResolver.isSameOrigin(targetURL, as: authServerBaseURL) else {
                 return false
             }
             for (header, value) in authHeaders {
                 if request.value(forHTTPHeaderField: header) != value {
                     return true
                 }
+            }
+            return false
+        }
+
+        private func hasLeakedAuthHeadersOnCrossOrigin(on request: URLRequest, targetURL: URL) -> Bool {
+            guard !LinkResolver.isSameOrigin(targetURL, as: authServerBaseURL) else { return false }
+            for header in authHeaders.keys where request.value(forHTTPHeaderField: header) != nil {
+                return true
             }
             return false
         }
@@ -824,12 +922,33 @@ private struct InAppWebViewRepresentable: UIViewRepresentable {
                 decisionHandler(.cancel)
                 return
             }
-            // Re-inject same-origin auth headers on in-WebView secondary GET navigations / redirects in bearer-token mode
+            // Purge injected session cookies if navigating to the same host on a different port or downgraded scheme
+            if hasInjectedAuthCookies,
+               let url = navigationAction.request.url,
+               !LinkResolver.isSameOrigin(url, as: authServerBaseURL),
+               let serverHost = authServerBaseURL?.host?.lowercased(),
+               url.host?.lowercased() == serverHost {
+                hasInjectedAuthCookies = false
+                let store = webView.configuration.websiteDataStore.httpCookieStore
+                let cookiesToRemove = authCookies
+                let group = DispatchGroup()
+                for c in cookiesToRemove {
+                    group.enter()
+                    store.delete(c) { group.leave() }
+                }
+                let sanitized = applyingSameOriginAuthIfNeeded(to: navigationAction.request, targetURL: url)
+                decisionHandler(.cancel)
+                group.notify(queue: .main) {
+                    webView.load(sanitized)
+                }
+                return
+            }
             let method = (navigationAction.request.httpMethod ?? "GET").uppercased()
             if method == "GET",
                navigationAction.targetFrame?.isMainFrame == true,
                let url = navigationAction.request.url,
-               isMissingSameOriginAuthHeaders(on: navigationAction.request, targetURL: url) {
+               (isMissingSameOriginAuthHeaders(on: navigationAction.request, targetURL: url)
+                || hasLeakedAuthHeadersOnCrossOrigin(on: navigationAction.request, targetURL: url)) {
                 decisionHandler(.cancel)
                 webView.load(applyingSameOriginAuthIfNeeded(to: navigationAction.request, targetURL: url))
                 return

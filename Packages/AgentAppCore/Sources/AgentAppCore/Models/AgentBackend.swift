@@ -31,8 +31,6 @@ public struct BackendCapabilities: Equatable, Sendable {
         supportsQueuedPromptControl: true
     )
 
-    public static let hermesDefault = fullFeatured
-
     public static let minimalChat = BackendCapabilities(
         supportsCron: false,
         supportsWorkspaces: false,
@@ -306,9 +304,23 @@ public final class AgentBackendRegistry {
         return AgentBackendKind.allCases.filter { keys.contains($0) }
     }
 
+    public func isRegistered(_ kind: AgentBackendKind) -> Bool {
+        lock.lock()
+        let exists = builders[kind] != nil
+        lock.unlock()
+        return exists
+    }
+
     public func makeBackend(for kind: AgentBackendKind) -> AgentBackend? {
         lock.lock()
-        let builder = builders[kind] ?? defaultKind.flatMap { builders[$0] }
+        let builder = builders[kind]
+        lock.unlock()
+        return builder?()
+    }
+
+    public func makeDefaultBackend() -> AgentBackend? {
+        lock.lock()
+        let builder = defaultKind.flatMap { builders[$0] }
         lock.unlock()
         return builder?()
     }

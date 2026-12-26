@@ -579,10 +579,22 @@ struct ServerSetupView: View {
                                 Divider().background(theme.divider)
                                 labeledInput("用户名", placeholder: "Dashboard 登录用户名", text: $username, isURL: true)
                                 Divider().background(theme.divider)
-                                labeledSecure("密码", placeholder: editingProfile == nil ? "Dashboard 登录密码" : "留空保持原密码", text: $secret)
+                                labeledSecure(
+                                    "密码",
+                                    placeholder: editingProfile == nil
+                                        ? "Dashboard 登录密码"
+                                        : (canReuseExistingSecret ? "留空保持原密码" : "已更改地址或账号，请重新输入"),
+                                    text: $secret
+                                )
                             } else if authMode == .bearerToken {
                                 Divider().background(theme.divider)
-                                labeledSecure("Token", placeholder: "Hermes Session Token", text: $secret)
+                                labeledSecure(
+                                    "Token",
+                                    placeholder: (editingProfile != nil && canReuseExistingSecret)
+                                        ? "留空保持原 Token"
+                                        : "Hermes Session Token",
+                                    text: $secret
+                                )
                             }
                         }
 
@@ -705,9 +717,28 @@ struct ServerSetupView: View {
         )
     }
 
+    private var canReuseExistingSecret: Bool {
+        buildProfile().canReuseStoredSecret(from: editingProfile)
+    }
+
+    private func resolveEffectiveSecret(for profile: ServerProfile) -> String {
+        if !secret.isEmpty {
+            return secret
+        }
+        if profile.canReuseStoredSecret(from: editingProfile) {
+            return KeychainStore.load(forKey: profile.keychainSecretKey) ?? ""
+        }
+        return ""
+    }
+
     private func runTest() {
         let profile = buildProfile()
-        let effectiveSecret = secret.isEmpty ? (KeychainStore.load(forKey: profile.keychainSecretKey) ?? "") : secret
+        let effectiveSecret = resolveEffectiveSecret(for: profile)
+        if editingProfile != nil && profile.authMode != .none && secret.isEmpty && !profile.canReuseStoredSecret(from: editingProfile) {
+            testSucceeded = false
+            testResultText = "服务地址、认证方式或用户名已变更，请重新输入凭据后再测试"
+            return
+        }
         isTesting = true
         testResultText = nil
         Task {

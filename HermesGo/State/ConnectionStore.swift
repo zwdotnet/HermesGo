@@ -53,19 +53,19 @@ final class ConnectionStore: ObservableObject {
     }
 
     func upsertServer(_ profile: ServerProfile, secret: String) {
-        if !secret.isEmpty || profile.authMode == .none {
-            if secret.isEmpty {
-                KeychainStore.delete(forKey: profile.keychainSecretKey)
-            } else {
-                KeychainStore.save(secret, forKey: profile.keychainSecretKey)
-            }
+        let previous = servers.first(where: { $0.id == profile.id })
+        if profile.authMode == .none {
+            KeychainStore.delete(forKey: profile.keychainSecretKey)
+        } else if !secret.isEmpty {
+            KeychainStore.save(secret, forKey: profile.keychainSecretKey)
+        } else if previous != nil && !profile.canReuseStoredSecret(from: previous) {
+            KeychainStore.delete(forKey: profile.keychainSecretKey)
         }
         if let idx = servers.firstIndex(where: { $0.id == profile.id }) {
             servers[idx] = profile
         } else {
             servers.append(profile)
         }
-        activeServerId = profile.id
         saveServers()
     }
 
@@ -77,9 +77,6 @@ final class ConnectionStore: ObservableObject {
         LocalCacheDatabase.shared.deleteServer(serverId: profile.id.uuidString)
         let wasActive = (activeServerId == profile.id)
         servers.removeAll(where: { $0.id == profile.id })
-        if wasActive {
-            activeServerId = servers.first?.id
-        }
         saveServers()
         return wasActive
     }

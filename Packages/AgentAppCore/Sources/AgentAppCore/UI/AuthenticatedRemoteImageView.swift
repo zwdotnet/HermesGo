@@ -27,6 +27,7 @@ public struct AuthenticatedRemoteImageView: View {
     public let urlString: String
     public let theme: AppTheme
     public var isInlineCard: Bool
+    public var cacheScope: String
     public let loadData: (String) async throws -> Data
     public let onPreview: (UIImage) -> Void
 
@@ -39,14 +40,20 @@ public struct AuthenticatedRemoteImageView: View {
         urlString: String,
         theme: AppTheme,
         isInlineCard: Bool = false,
+        cacheScope: String = "",
         loadData: @escaping (String) async throws -> Data,
         onPreview: @escaping (UIImage) -> Void
     ) {
         self.urlString = urlString
         self.theme = theme
         self.isInlineCard = isInlineCard
+        self.cacheScope = cacheScope
         self.loadData = loadData
         self.onPreview = onPreview
+    }
+
+    private var scopedCacheIdentifier: String {
+        cacheScope.isEmpty ? urlString : "\(cacheScope)|\(urlString)"
     }
 
     private var thumbnailMaxPixels: CGFloat {
@@ -58,7 +65,7 @@ public struct AuthenticatedRemoteImageView: View {
             if let uiImg = image {
                 Button {
                     Haptic.light()
-                    let diskKey = DiskImageCache.cacheKey(for: urlString)
+                    let diskKey = DiskImageCache.cacheKey(for: scopedCacheIdentifier)
                     Task {
                         let full = await DiskImageCache.shared.loadImage(forKey: diskKey, maxPixelSize: nil)
                         onPreview(full ?? uiImg)
@@ -129,14 +136,14 @@ public struct AuthenticatedRemoteImageView: View {
                     )
             }
         }
-        .task(id: "\(urlString)#\(reloadToken)") {
+        .task(id: "\(scopedCacheIdentifier)#\(reloadToken)") {
             await loadIfNeeded()
         }
     }
 
     @MainActor
     private func loadIfNeeded() async {
-        let diskKey = DiskImageCache.cacheKey(for: urlString)
+        let diskKey = DiskImageCache.cacheKey(for: scopedCacheIdentifier)
         let targetPx = thumbnailMaxPixels
 
         if let memHit = DiskImageCache.shared.cachedImage(forKey: diskKey, maxPixelSize: targetPx) {

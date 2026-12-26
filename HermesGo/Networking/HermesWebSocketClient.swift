@@ -52,8 +52,15 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
         let timeoutTask: Task<Void, Never>
     }
 
+    private struct PendingHandshake {
+        let task: URLSessionWebSocketTask
+        let continuation: CheckedContinuation<Void, Error>
+        let timeoutTimer: DispatchSourceTimer
+    }
+
     private var nextRequestId: Int = 1
     private var pendingRequests: [Int: PendingRPC] = [:]
+    private var pendingHandshake: PendingHandshake?
     private let lock = NSLock()
     private var _isConnected: Bool = false
     private var isPausedForBackground: Bool = false
@@ -117,7 +124,17 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
         self.urlSession = URLSession(configuration: config, delegate: self, delegateQueue: q)
     }
 
-    func connect(baseURL: URL, ticket: String?, bearerToken: String?) throws {
+    func invalidate() {
+        disconnect(notify: false)
+        urlSession?.invalidateAndCancel()
+    }
+
+    func connect(
+        baseURL: URL,
+        ticket: String?,
+        bearerToken: String?,
+        handshakeTimeout: TimeInterval = 10
+    ) async throws {
         disconnect(notify: false)
 
         guard var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
@@ -156,19 +173,53 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
         let task = urlSession.webSocketTask(with: request)
         // iOS 15 default is 1 MB; large snapshots/tool outputs overflow and emit close 1005
         task.maximumMessageSize = 32 * 1024 * 1024
-        lock.lock()
-        self.webSocketTask = task
-        self.consecutivePingFailures = 0
-        self.lastAppKeepaliveUptimeNanos = 0
-        self.isPingInFlight = false
-        self._isConnected = true
-        let startHeartbeat = !self.isPausedForBackground
-        lock.unlock()
-        task.resume()
-        startReceiveLoop(for: task)
-        if startHeartbeat {
-            startHeartbeatLoop(for: task)
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    task.cancel(with: .goingAway, reason: nil)
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                let timer = DispatchSource.makeTimerSource(queue: self.heartbeatQueue)
+                timer.schedule(deadline: .now() + max(1.0, handshakeTimeout))
+                timer.setEventHandler { [weak self] in
+                    self?.failPendingHandshake(for: task, error: HermesWSError.timeout("ws.handshake"))
+                }
+
+                self.lock.lock()
+                self.webSocketTask = task
+                self.consecutivePingFailures = 0
+                self.lastAppKeepaliveUptimeNanos = 0
+                self.isPingInFlight = false
+                self._isConnected = false
+                self.pendingHandshake = PendingHandshake(task: task, continuation: continuation, timeoutTimer: timer)
+                self.lock.unlock()
+
+                timer.resume()
+                task.resume()
+            }
+        } onCancel: { [weak self] in
+            self?.failPendingHandshake(for: task, error: CancellationError())
         }
+    }
+
+    private func failPendingHandshake(for task: URLSessionWebSocketTask, error: Error) {
+        lock.lock()
+        guard let handshake = pendingHandshake, handshake.task === task else {
+            lock.unlock()
+            return
+        }
+        pendingHandshake = nil
+        if webSocketTask === task {
+            webSocketTask = nil
+            _isConnected = false
+        }
+        lock.unlock()
+
+        handshake.timeoutTimer.cancel()
+        task.cancel(with: .goingAway, reason: nil)
+        handshake.continuation.resume(throwing: error)
     }
 
     private func stopHeartbeatTimer() {
@@ -184,6 +235,8 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
         lock.lock()
         let wasActive = _isConnected || webSocketTask != nil
         _isConnected = false
+        let handshake = pendingHandshake
+        pendingHandshake = nil
         let timer = heartbeatTimer
         heartbeatTimer = nil
         isPingInFlight = false
@@ -194,6 +247,8 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
         webSocketTask = nil
         lock.unlock()
 
+        handshake?.timeoutTimer.cancel()
+        handshake?.continuation.resume(throwing: HermesWSError.disconnected)
         timer?.cancel()
         recv?.cancel()
         task?.cancel(with: .normalClosure, reason: nil)
@@ -779,10 +834,31 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
-    // MARK: - URLSessionWebSocketDelegate
+    // MARK: - URLSessionWebSocketDelegate & URLSessionTaskDelegate
 
     func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
+        lock.lock()
+        guard self.webSocketTask === webSocketTask else {
+            lock.unlock()
+            webSocketTask.cancel(with: .goingAway, reason: nil)
+            return
+        }
+        let handshake = pendingHandshake
+        pendingHandshake = nil
+        _isConnected = true
+        consecutivePingFailures = 0
+        lastAppKeepaliveUptimeNanos = 0
+        isPingInFlight = false
+        let startHeartbeat = !isPausedForBackground
+        lock.unlock()
+
+        handshake?.timeoutTimer.cancel()
         AppLogger.shared.net("WS", "opened (protocol=\(`protocol` ?? "none"))")
+        startReceiveLoop(for: webSocketTask)
+        if startHeartbeat {
+            startHeartbeatLoop(for: webSocketTask)
+        }
+        handshake?.continuation.resume(returning: ())
     }
 
     func urlSession(
@@ -792,10 +868,32 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
         reason: Data?
     ) {
         let reasonStr = reason.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        failPendingHandshake(
+            for: webSocketTask,
+            error: HermesWSError.disconnected
+        )
         triggerTaskDisconnect(
             for: webSocketTask,
             error: HermesWSError.disconnected,
             reason: "服务端关闭 code=\(closeCode.rawValue)" + (reasonStr.isEmpty ? "" : " (\(reasonStr))")
         )
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let wsTask = task as? URLSessionWebSocketTask else { return }
+        let effectiveError = error ?? HermesWSError.disconnected
+        lock.lock()
+        let isPending = (pendingHandshake?.task === wsTask)
+        lock.unlock()
+        if isPending {
+            AppLogger.shared.warn("WS", "handshake failed: \(effectiveError.localizedDescription)")
+            failPendingHandshake(for: wsTask, error: effectiveError)
+        } else {
+            triggerTaskDisconnect(
+                for: wsTask,
+                error: effectiveError,
+                reason: "连接中断: \(effectiveError.localizedDescription)"
+            )
+        }
     }
 }

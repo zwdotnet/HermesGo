@@ -39,22 +39,60 @@ final class HermesHTTPClient {
     }
 
     let session: URLSession
+    let unauthenticatedSession: URLSession
+    private let redirectGuard: DynamicOriginRedirectGuard
     private let configLock = NSLock()
-    private var config = ClientConfig()
+    private var config: ClientConfig
 
     var baseURL: URL? { snapshotConfig().baseURL }
     var authMode: ServerAuthMode { snapshotConfig().authMode }
     var bearerToken: String { snapshotConfig().bearerToken }
     var profileName: String { snapshotConfig().profileName }
 
-    init() {
+    init(
+        config initialConfig: ClientConfig = ClientConfig(),
+        initialCookies: [HTTPCookie] = [],
+        protocolClasses: [AnyClass]? = nil
+    ) {
+        self.config = initialConfig
+        let guardDelegate = DynamicOriginRedirectGuard(originBaseURL: initialConfig.baseURL)
+        self.redirectGuard = guardDelegate
+
         let sessionConfig = URLSessionConfiguration.ephemeral
         sessionConfig.networkServiceType = .responsiveData
         sessionConfig.timeoutIntervalForRequest = 20
         sessionConfig.timeoutIntervalForResource = 60
         sessionConfig.httpShouldSetCookies = true
         sessionConfig.httpCookieAcceptPolicy = .always
-        self.session = URLSession(configuration: sessionConfig)
+        if let protocolClasses = protocolClasses {
+            sessionConfig.protocolClasses = protocolClasses
+        }
+        for cookie in initialCookies {
+            sessionConfig.httpCookieStorage?.setCookie(cookie)
+        }
+        self.session = URLSession(configuration: sessionConfig, delegate: guardDelegate, delegateQueue: nil)
+
+        let cleanConfig = URLSessionConfiguration.ephemeral
+        cleanConfig.networkServiceType = .responsiveData
+        cleanConfig.timeoutIntervalForRequest = 25
+        cleanConfig.timeoutIntervalForResource = 60
+        cleanConfig.httpShouldSetCookies = false
+        cleanConfig.httpCookieAcceptPolicy = .never
+        cleanConfig.httpCookieStorage = nil
+        if let protocolClasses = protocolClasses {
+            cleanConfig.protocolClasses = protocolClasses
+        }
+        self.unauthenticatedSession = URLSession(configuration: cleanConfig)
+    }
+
+    deinit {
+        session.finishTasksAndInvalidate()
+        unauthenticatedSession.finishTasksAndInvalidate()
+    }
+
+    func invalidate() {
+        session.invalidateAndCancel()
+        unauthenticatedSession.invalidateAndCancel()
     }
 
     private func snapshotConfig() -> ClientConfig {
@@ -73,6 +111,7 @@ final class HermesHTTPClient {
         configLock.lock()
         self.config = next
         configLock.unlock()
+        redirectGuard.updateOrigin(baseURL)
     }
 
     func clearCookies() {
@@ -150,6 +189,10 @@ final class HermesHTTPClient {
         if http.statusCode == 401 || http.statusCode == 403 {
             AppLogger.shared.warn("HTTP", "\(method) \(path) -> \(http.statusCode) (\(ms) ms)")
             throw HermesHTTPError.unauthorized
+        }
+        if (300...399).contains(http.statusCode) {
+            AppLogger.shared.warn("HTTP", "\(method) \(path) -> blocked cross-origin redirect (\(http.statusCode))")
+            throw HermesHTTPError.httpStatus(http.statusCode, "已阻止跨源重定向以保护登录凭据")
         }
         guard (200...299).contains(http.statusCode) else {
             let detail = Self.extractErrorDetail(from: data)
@@ -461,7 +504,9 @@ final class HermesHTTPClient {
         return path
     }
 
-    /// Fetches remote image bytes via the authenticated ephemeral URLSession (carries login cookies and, for same-host URLs, Bearer headers).
+    /// Fetches remote image bytes: attaches session cookies and Bearer headers ONLY for strict same-origin
+    /// (`scheme + host + effectivePort`) URLs, switching to an isolated credential-free session for external
+    /// origins or cross-origin redirects.
     func fetchImageData(from urlString: String, sessionId: String? = nil) async throws -> Data {
         let cfg = snapshotConfig()
         let ctx = LinkContext(
@@ -469,22 +514,47 @@ final class HermesHTTPClient {
             profileName: cfg.profileName.isEmpty ? "default" : cfg.profileName,
             sessionId: sessionId
         )
-        guard let resolvedURL = LinkResolver.resolve(urlString, context: ctx) else {
+        guard let initialURL = LinkResolver.resolve(urlString, context: ctx) else {
             throw HermesHTTPError.invalidURL
         }
 
-        var req = URLRequest(url: resolvedURL, timeoutInterval: 25)
-        req.httpMethod = "GET"
-        req.setValue("image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
-        if cfg.authMode == .bearerToken, !cfg.bearerToken.isEmpty,
-           let baseHost = cfg.baseURL?.host?.lowercased(),
-           let targetHost = resolvedURL.host?.lowercased(),
-           baseHost == targetHost {
-            req.setValue("Bearer \(cfg.bearerToken)", forHTTPHeaderField: "Authorization")
-            req.setValue(cfg.bearerToken, forHTTPHeaderField: "X-Hermes-Session-Token")
+        var currentURL = initialURL
+        for _ in 0..<4 {
+            let sameOrigin = LinkResolver.isSameOrigin(currentURL, as: cfg.baseURL)
+            var req = URLRequest(url: currentURL, timeoutInterval: 25)
+            req.httpMethod = "GET"
+            req.setValue("image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
+            if sameOrigin, cfg.authMode == .bearerToken, !cfg.bearerToken.isEmpty {
+                req.setValue("Bearer \(cfg.bearerToken)", forHTTPHeaderField: "Authorization")
+                req.setValue(cfg.bearerToken, forHTTPHeaderField: "X-Hermes-Session-Token")
+            }
+
+            let activeSession = sameOrigin ? session : unauthenticatedSession
+            let data: Data
+            let response: URLResponse
+            do {
+                (data, response) = try await activeSession.data(for: req)
+            } catch {
+                throw HermesHTTPError.networkError(error.localizedDescription)
+            }
+            guard let http = response as? HTTPURLResponse else {
+                throw HermesHTTPError.networkError("无效的 HTTP 响应")
+            }
+            if (301...308).contains(http.statusCode),
+               let location = http.value(forHTTPHeaderField: "Location"),
+               let redirected = URL(string: location, relativeTo: currentURL)?.absoluteURL {
+                currentURL = redirected
+                continue
+            }
+            if http.statusCode == 401 || http.statusCode == 403 {
+                throw HermesHTTPError.unauthorized
+            }
+            guard (200...299).contains(http.statusCode) else {
+                throw HermesHTTPError.httpStatus(http.statusCode, Self.extractErrorDetail(from: data))
+            }
+            return data
         }
-        let (data, _) = try await perform(req)
-        return data
+        throw HermesHTTPError.networkError("图片重定向次数过多")
     }
 
     // MARK: - Cron Jobs (GET /api/cron/jobs returns a top-level JSON array)
@@ -824,5 +894,44 @@ final class HermesHTTPClient {
             .filter { !$0.isEmpty }
             .joined(separator: "\n")
         return (cleaned, images)
+    }
+}
+
+/// Prevents `URLSession` from following any HTTP redirect that leaves the configured `(scheme, host, effectivePort)` origin.
+private final class DynamicOriginRedirectGuard: NSObject, URLSessionTaskDelegate {
+    private let lock = NSLock()
+    private var originBaseURL: URL?
+
+    init(originBaseURL: URL?) {
+        self.originBaseURL = originBaseURL
+    }
+
+    func updateOrigin(_ url: URL?) {
+        lock.lock()
+        originBaseURL = url
+        lock.unlock()
+    }
+
+    private func currentOrigin() -> URL? {
+        lock.lock()
+        defer { lock.unlock() }
+        return originBaseURL
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        let reference = currentOrigin() ?? task.originalRequest?.url
+        guard let nextURL = request.url,
+              LinkResolver.isSameOrigin(nextURL, as: reference) else {
+            completionHandler(nil)
+            return
+        }
+        // Even within same-origin redirects, never forward POST/non-GET login bodies on 307/308 to unexpected paths
+        completionHandler(request)
     }
 }

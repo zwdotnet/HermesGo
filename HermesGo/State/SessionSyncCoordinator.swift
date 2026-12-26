@@ -105,14 +105,17 @@ final class SessionSyncCoordinator {
 
     func refreshWorkspaces() async {
         guard let store = store, !store.isDemoMode else { return }
+        let targetServerKey = store.connection.activeServerKey
         do {
             let (fetched, defCwd) = try await store.backend.fetchWorkspaces()
+            guard store.connection.activeServerKey == targetServerKey else { return }
             store.sessionList.defaultWorkspaceCwd = defCwd
             store.sessionList.mergeWorkspaces(fetched: fetched)
             if store.composer.selectedWorkspaceCwd.isEmpty && !defCwd.isEmpty {
                 store.composer.selectedWorkspaceCwd = defCwd
             }
         } catch {
+            guard store.connection.activeServerKey == targetServerKey else { return }
             store.sessionList.mergeWorkspaces(fetched: [])
         }
     }
@@ -138,6 +141,8 @@ final class SessionSyncCoordinator {
             pendingIncludeArchived = pendingIncludeArchived || includeArchived
             return
         }
+        let targetServerKey = store.connection.activeServerKey
+        let targetBackend = store.backend
         store.sessionList.isLoadingSessions = true
         defer {
             store.sessionList.isLoadingSessions = false
@@ -152,23 +157,44 @@ final class SessionSyncCoordinator {
         }
         do {
             if includeArchived {
-                async let active = store.backend.fetchSessions(archived: "exclude", limit: 100, offset: 0)
-                async let archived = store.backend.fetchSessions(archived: "only", limit: 50, offset: 0)
-                store.sessionList.sessions = try await active
-                store.sessionList.archivedSessions = (try? await archived) ?? []
-                hasLoadedArchivedOnce = true
+                async let active = targetBackend.fetchSessions(archived: "exclude", limit: 100, offset: 0)
+                async let archivedTask = targetBackend.fetchSessions(archived: "only", limit: 50, offset: 0)
+                let fetchedActive = try await active
+                let fetchedArchived: [SessionSummary]?
+                do {
+                    fetchedArchived = try await archivedTask
+                } catch {
+                    fetchedArchived = nil
+                }
+                guard store.connection.activeServerKey == targetServerKey else { return }
+                store.sessionList.sessions = fetchedActive
+                if let fetchedArchived = fetchedArchived {
+                    store.sessionList.archivedSessions = fetchedArchived
+                    hasLoadedArchivedOnce = true
+                }
+                store.sessionList.mergeWorkspaces(fetched: store.sessionList.workspaces)
+                if store.sessionList.expandedWorkspaces.isEmpty, let first = store.sessionList.groupedWorkspaces.first {
+                    store.sessionList.expandedWorkspaces.insert(first.name)
+                }
+                store.sessionList.persistSessionsToCache(
+                    serverId: targetServerKey,
+                    includeArchived: fetchedArchived != nil
+                )
             } else {
-                store.sessionList.sessions = try await store.backend.fetchSessions(archived: "exclude", limit: 100, offset: 0)
+                let fetchedActive = try await targetBackend.fetchSessions(archived: "exclude", limit: 100, offset: 0)
+                guard store.connection.activeServerKey == targetServerKey else { return }
+                store.sessionList.sessions = fetchedActive
+                store.sessionList.mergeWorkspaces(fetched: store.sessionList.workspaces)
+                if store.sessionList.expandedWorkspaces.isEmpty, let first = store.sessionList.groupedWorkspaces.first {
+                    store.sessionList.expandedWorkspaces.insert(first.name)
+                }
+                store.sessionList.persistSessionsToCache(serverId: targetServerKey, includeArchived: false)
             }
-            store.sessionList.mergeWorkspaces(fetched: store.sessionList.workspaces)
-            if store.sessionList.expandedWorkspaces.isEmpty, let first = store.sessionList.groupedWorkspaces.first {
-                store.sessionList.expandedWorkspaces.insert(first.name)
-            }
-            store.sessionList.persistSessionsToCache(serverId: store.connection.activeServerKey, includeArchived: includeArchived)
             if store.backend.isConnected {
                 Task { await refreshActiveSessionStatuses() }
             }
         } catch {
+            guard store.connection.activeServerKey == targetServerKey else { return }
             if store.sessionList.sessions.isEmpty {
                 store.showToast("加载会话失败: \(error.localizedDescription)")
             }
@@ -177,10 +203,12 @@ final class SessionSyncCoordinator {
 
     func refreshActiveSessionStatuses() async {
         guard let store = store, !store.isDemoMode, store.backend.isConnected else { return }
+        let targetServerKey = store.connection.activeServerKey
         guard let rows = await store.backend.fetchActiveSessionStatuses(
             profileName: store.connection.activeServer?.profileName,
             currentSessionId: store.sessionList.selectedSessionId
         ) else { return }
+        guard store.connection.activeServerKey == targetServerKey else { return }
 
         var nextRunning = Set<String>()
         for row in rows {

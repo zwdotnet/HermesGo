@@ -41,24 +41,92 @@ final class AgentAppCoreTests: XCTestCase {
         XCTAssertEqual(decoded.normalizedBaseURL?.absoluteString, "https://api.example.com/v1")
     }
 
-    // MARK: - LinkResolver & Download URL Rewriting
+    // MARK: - LinkResolver, Strict Origin Matching & Pluggable Download URLs
 
-    func testLinkResolverRewritesMediaAndAtImagePaths() {
+    func testSameOriginMatcherEnforcesSchemeHostAndEffectivePort() {
+        let baseHTTPS = URL(string: "https://nas.example.com")
+        XCTAssertTrue(LinkResolver.isSameOrigin(URL(string: "https://NAS.example.com:443/api/img.png"), as: baseHTTPS))
+        XCTAssertFalse(LinkResolver.isSameOrigin(URL(string: "http://nas.example.com/api/img.png"), as: baseHTTPS))
+        XCTAssertFalse(LinkResolver.isSameOrigin(URL(string: "https://nas.example.com:8443/api/img.png"), as: baseHTTPS))
+
+        let baseLAN = URL(string: "http://192.168.124.14:9120")
+        XCTAssertTrue(LinkResolver.isSameOrigin(URL(string: "http://192.168.124.14:9120/api/fs/download"), as: baseLAN))
+        XCTAssertTrue(LinkResolver.isSameOrigin(URL(string: "ws://192.168.124.14:9120/api/ws"), as: baseLAN))
+        XCTAssertFalse(LinkResolver.isSameOrigin(URL(string: "http://192.168.124.14:8080/other"), as: baseLAN))
+        XCTAssertFalse(LinkResolver.isSameOrigin(URL(string: "http://192.168.124.14/default80"), as: baseLAN))
+    }
+
+    func testServerProfileCredentialReuseScopeChecksTargetAuthModeAndAccount() {
+        let base = ServerProfile(
+            name: "HomeNAS",
+            baseURLString: "https://nas.example.com:443/hermes/",
+            authMode: .password,
+            username: "alice",
+            profileName: "default",
+            backendKind: .hermes
+        )
+
+        var renamedOnly = base
+        renamedOnly.name = "My Main NAS"
+        renamedOnly.baseURLString = "https://NAS.example.com/hermes"
+        XCTAssertTrue(renamedOnly.canReuseStoredSecret(from: base))
+
+        var differentPort = base
+        differentPort.baseURLString = "https://nas.example.com:9120/hermes"
+        XCTAssertFalse(differentPort.canReuseStoredSecret(from: base))
+
+        var differentBasePath = base
+        differentBasePath.baseURLString = "https://nas.example.com/other-gateway"
+        XCTAssertFalse(differentBasePath.canReuseStoredSecret(from: base))
+
+        var differentUser = base
+        differentUser.username = "bob"
+        XCTAssertFalse(differentUser.canReuseStoredSecret(from: base))
+
+        var switchedToToken = base
+        switchedToToken.authMode = .bearerToken
+        XCTAssertFalse(switchedToToken.canReuseStoredSecret(from: base))
+
+        var switchedBackend = base
+        switchedBackend.backendKind = .openAICompatible
+        XCTAssertFalse(switchedBackend.canReuseStoredSecret(from: base))
+    }
+
+    func testLinkResolverSupportsPluggableBackendDownloadBuilders() {
+        let previousBuilder = LinkResolver.fileDownloadURLBuilder
+        defer { LinkResolver.fileDownloadURLBuilder = previousBuilder }
+
         let ctx = LinkContext(
             baseURL: URL(string: "http://192.168.124.14:9120"),
             profileName: "default",
             sessionId: "sess-42"
         )
+
+        // Default unconfigured core builder returns nil (zero Hermes endpoint hardcoding in AgentAppCore)
+        LinkResolver.fileDownloadURLBuilder = { _, _ in nil }
+        XCTAssertNil(LinkResolver.resolve("MEDIA:/srv/data/report.png", context: ctx))
+
+        // Backend A custom builder
+        LinkResolver.fileDownloadURLBuilder = { fsPath, context in
+            guard let base = context.baseURL else { return nil }
+            let enc = fsPath.addingPercentEncoding(withAllowedCharacters: LinkResolver.queryValueAllowed) ?? fsPath
+            return URL(string: "\(base.absoluteString)/api/fs/download?path=\(enc)&profile=\(context.profileName)&session_id=\(context.sessionId ?? "")")
+        }
         let mediaURL = LinkResolver.resolve("MEDIA:/srv/data/中文 报告.png", context: ctx)
-        XCTAssertNotNil(mediaURL)
         XCTAssertEqual(mediaURL?.path, "/api/fs/download")
         XCTAssertTrue(mediaURL?.query?.contains("profile=default") == true)
         XCTAssertTrue(mediaURL?.query?.contains("session_id=sess-42") == true)
         XCTAssertTrue(mediaURL?.query?.contains("%2Fsrv%2Fdata%2F") == true)
 
+        // Backend B custom builder
+        LinkResolver.fileDownloadURLBuilder = { fsPath, context in
+            guard let base = context.baseURL else { return nil }
+            let enc = fsPath.addingPercentEncoding(withAllowedCharacters: LinkResolver.queryValueAllowed) ?? fsPath
+            return URL(string: "\(base.absoluteString)/v2/artifacts?file=\(enc)")
+        }
         let atImageURL = LinkResolver.resolve("@image:/tmp/shot.jpg", context: ctx)
-        XCTAssertEqual(atImageURL?.path, "/api/fs/download")
-        XCTAssertTrue(atImageURL?.query?.contains("path=%2Ftmp%2Fshot.jpg") == true)
+        XCTAssertEqual(atImageURL?.path, "/v2/artifacts")
+        XCTAssertTrue(atImageURL?.query?.contains("file=%2Ftmp%2Fshot.jpg") == true)
 
         let bareLAN = LinkResolver.resolve("192.168.124.14:8080/logs", context: ctx)
         XCTAssertEqual(bareLAN?.absoluteString, "http://192.168.124.14:8080/logs")
@@ -193,11 +261,12 @@ final class AgentAppCoreTests: XCTestCase {
         XCTAssertEqual(entries.first?.submissionId, "sub-1")
     }
 
-    // MARK: - AgentBackendRegistry
+    // MARK: - AgentBackendRegistry & AppVersion Metadata
 
-    func testBackendRegistryResolvesRegisteredAndDefaultBackends() {
+    func testBackendRegistryDoesNotSilentlyFallbackForUnregisteredKind() {
         let registry = AgentBackendRegistry()
         XCTAssertTrue(registry.supportedKinds().isEmpty)
+        XCTAssertFalse(registry.isRegistered(.hermes))
 
         registry.register(.hermes, isDefault: true) { DummyBackend(kind: .hermes) }
         registry.register(.openAICompatible) { DummyBackend(kind: .openAICompatible) }
@@ -205,8 +274,25 @@ final class AgentAppCoreTests: XCTestCase {
         XCTAssertEqual(registry.supportedKinds(), [.hermes, .openAICompatible])
         XCTAssertEqual(registry.makeBackend(for: .hermes)?.backendKind, .hermes)
         XCTAssertEqual(registry.makeBackend(for: .openAICompatible)?.backendKind, .openAICompatible)
-        // Unregistered kind falls back to default
-        XCTAssertEqual(registry.makeBackend(for: .custom)?.backendKind, .hermes)
+        // Explicit unregistered kind MUST return nil instead of silently speaking the wrong protocol
+        XCTAssertNil(registry.makeBackend(for: .custom))
+        XCTAssertEqual(registry.makeDefaultBackend()?.backendKind, .hermes)
+    }
+
+    func testAppVersionReadsBundleDictionaryAndReportsUnknownWhenMissing() {
+        let validInfo: [String: Any] = [
+            "CFBundleShortVersionString": "0.4.0",
+            "CFBundleVersion": "14"
+        ]
+        XCTAssertEqual(AppVersion.shortVersion(from: validInfo), "0.4.0")
+        XCTAssertEqual(AppVersion.buildNumber(from: validInfo), "14")
+        XCTAssertEqual(AppVersion.displayString(from: validInfo), "v0.4.0")
+        XCTAssertEqual(AppVersion.fullDisplayString(from: validInfo), "v0.4.0 (14)")
+
+        XCTAssertEqual(AppVersion.shortVersion(from: nil), "unknown")
+        XCTAssertEqual(AppVersion.buildNumber(from: [:]), "unknown")
+        XCTAssertEqual(AppVersion.displayString(from: [:]), "未知版本")
+        XCTAssertEqual(AppVersion.fullDisplayString(from: ["CFBundleShortVersionString": "0.4.0"]), "v0.4.0")
     }
 
     // MARK: - Secret Redaction & Download Filename Sanitization

@@ -8,9 +8,14 @@ import UIKit
 @MainActor
 final class PromptExecutionPipeline {
     private weak var store: AppStore?
+    private var uploadGeneration: UInt64 = 0
 
     func attach(to store: AppStore) {
         self.store = store
+    }
+
+    func cancelUploadsForServerSwitch() {
+        uploadGeneration &+= 1
     }
 
     // MARK: - Sending & Retrying
@@ -30,7 +35,10 @@ final class PromptExecutionPipeline {
         store.navigation.activeOverlay = .none
 
         let outgoingText = trimmed
-        let readyImages = store.composer.stagedImages.filter { $0.serverPath != nil }
+        let currentServerKey = store.connection.activeServerKey
+        let readyImages = store.composer.stagedImages.filter {
+            $0.serverPath != nil && ($0.serverId == nil || $0.serverId == currentServerKey)
+        }
         store.composer.clearAfterSend()
 
         if outgoingText.hasPrefix("/") && readyImages.isEmpty {
@@ -482,59 +490,124 @@ final class PromptExecutionPipeline {
     // MARK: - Image Uploads
 
     func uploadImages(_ images: [UIImage], compress: Bool = true) async {
+        guard let store = store else { return }
+        let targetServerKey = store.connection.activeServerKey
+        let targetGen = uploadGeneration
         for image in images {
+            guard uploadGeneration == targetGen,
+                  store.connection.activeServerKey == targetServerKey else {
+                break
+            }
             await uploadImage(image, compress: compress)
         }
     }
 
     func uploadImage(_ image: UIImage, compress: Bool = true) async {
         guard let store = store else { return }
-        let item = StagedImageAttachment(image: image, compress: compress, isUploading: true)
+        let serverKey = store.connection.activeServerKey
+        let draftKey = store.composer.activeDraftKey
+        let item = StagedImageAttachment(
+            image: image,
+            compress: compress,
+            isUploading: true,
+            serverId: serverKey,
+            draftKey: draftKey
+        )
         store.composer.stagedImages.append(item)
-        await performImageUpload(id: item.id, image: image, compress: compress)
+        await performImageUpload(
+            id: item.id,
+            image: image,
+            compress: compress,
+            targetServerKey: serverKey,
+            targetDraftKey: draftKey
+        )
     }
 
     func retryUploadStagedImage(_ item: StagedImageAttachment) async {
         guard let store = store,
               let idx = store.composer.stagedImages.firstIndex(where: { $0.id == item.id }),
               !store.composer.stagedImages[idx].isUploading else { return }
+        let serverKey = store.connection.activeServerKey
+        let draftKey = store.composer.activeDraftKey
         store.composer.stagedImages[idx].isUploading = true
         store.composer.stagedImages[idx].errorMessage = nil
-        await performImageUpload(id: item.id, image: item.image, compress: item.compress)
+        store.composer.stagedImages[idx].serverId = serverKey
+        store.composer.stagedImages[idx].draftKey = draftKey
+        await performImageUpload(
+            id: item.id,
+            image: item.image,
+            compress: item.compress,
+            targetServerKey: serverKey,
+            targetDraftKey: draftKey
+        )
     }
 
-    private func performImageUpload(id: UUID, image: UIImage, compress: Bool) async {
+    private func performImageUpload(
+        id: UUID,
+        image: UIImage,
+        compress: Bool,
+        targetServerKey: String,
+        targetDraftKey: String
+    ) async {
         guard let store = store else { return }
+        let myUploadGen = uploadGeneration
+        let targetBackend = store.backend
+
         if store.isDemoMode {
             try? await Task.sleep(nanoseconds: 250_000_000)
-            if let idx = store.composer.stagedImages.firstIndex(where: { $0.id == id }) {
-                store.composer.stagedImages[idx].isUploading = false
-                store.composer.stagedImages[idx].errorMessage = nil
-                store.composer.stagedImages[idx].serverPath = "/tmp/demo_\(id.uuidString.prefix(6)).jpg"
+            guard uploadGeneration == myUploadGen, store.connection.activeServerKey == targetServerKey else { return }
+            store.composer.updateStagedImage(id: id, inDraftKey: targetDraftKey) { item in
+                item.isUploading = false
+                item.errorMessage = nil
+                item.serverPath = "/tmp/demo_\(id.uuidString.prefix(6)).jpg"
             }
             return
         }
 
         guard let data = await ImagePreparer.prepareJPEGData(from: image, compress: compress) else {
-            if let idx = store.composer.stagedImages.firstIndex(where: { $0.id == id }) {
-                store.composer.stagedImages[idx].isUploading = false
-                store.composer.stagedImages[idx].errorMessage = "图片编码失败"
+            guard uploadGeneration == myUploadGen, store.connection.activeServerKey == targetServerKey else { return }
+            store.composer.updateStagedImage(id: id, inDraftKey: targetDraftKey) { item in
+                item.isUploading = false
+                item.errorMessage = "图片编码失败"
             }
             store.showToast("图片编码失败")
             return
         }
+
+        // Pre-verify server context before sending bytes over the wire so host switches never upload to server B
+        guard !Task.isCancelled,
+              uploadGeneration == myUploadGen,
+              store.connection.activeServerKey == targetServerKey else {
+            return
+        }
+
+        let cacheKey = DiskImageCache.cacheKey(for: data)
+        DiskImageCache.shared.storeData(data, forKey: cacheKey)
+
         do {
             let filename = "ios_\(Int(Date().timeIntervalSince1970))_\(id.uuidString.prefix(4)).jpg"
-            let path = try await store.backend.uploadImage(data: data, filename: filename, mimeType: "image/jpeg")
-            if let idx = store.composer.stagedImages.firstIndex(where: { $0.id == id }) {
-                store.composer.stagedImages[idx].serverPath = path
-                store.composer.stagedImages[idx].errorMessage = nil
-                store.composer.stagedImages[idx].isUploading = false
+            let path = try await targetBackend.uploadImage(data: data, filename: filename, mimeType: "image/jpeg")
+            guard !Task.isCancelled,
+                  uploadGeneration == myUploadGen,
+                  store.connection.activeServerKey == targetServerKey else {
+                return
+            }
+            store.composer.updateStagedImage(id: id, inDraftKey: targetDraftKey) { item in
+                item.serverPath = path
+                item.diskCacheKey = cacheKey
+                item.errorMessage = nil
+                item.isUploading = false
             }
         } catch {
-            if let idx = store.composer.stagedImages.firstIndex(where: { $0.id == id }) {
-                store.composer.stagedImages[idx].isUploading = false
-                store.composer.stagedImages[idx].errorMessage = error.localizedDescription
+            guard !Task.isCancelled,
+                  uploadGeneration == myUploadGen,
+                  store.connection.activeServerKey == targetServerKey else {
+                return
+            }
+            store.composer.updateStagedImage(id: id, inDraftKey: targetDraftKey) { item in
+                item.isUploading = false
+                item.diskCacheKey = cacheKey
+                item.errorMessage = error.localizedDescription
             }
             store.showToast("图片上传失败，点击缩略图可重试")
         }

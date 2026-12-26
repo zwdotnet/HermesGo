@@ -18,15 +18,26 @@ final class ConnectionCoordinator {
     private(set) var shouldAutoReconnect: Bool = false
     private(set) var isInBackground: Bool = false
     private(set) var lastConnectedAt: Date?
+    private(set) var connectGeneration: UInt64 = 0
 
     private var isConnectInFlight: Bool = false
+    private var activeConnectTask: Task<Void, Never>?
+    private var activeServerContextSignature: String?
     private var hasExistingAuthCookie: Bool = false
     private var reconnectTask: Task<Void, Never>?
     private var reconnectAttempt: Int = 0
     private var enteredBackgroundAt: Date?
 
+    static func contextSignature(for profile: ServerProfile) -> String {
+        "\(profile.id.uuidString)|\(profile.credentialScopeIdentity ?? profile.baseURLString)|\(profile.profileName)"
+    }
+
     func attach(to store: AppStore) {
         self.store = store
+    }
+
+    func recordInitialServerContext(_ profile: ServerProfile) {
+        activeServerContextSignature = Self.contextSignature(for: profile)
     }
 
     func resetReconnectBackoff() {
@@ -183,29 +194,124 @@ final class ConnectionCoordinator {
         self.pathMonitor = monitor
     }
 
-    // MARK: - Server CRUD & Connection
+    // MARK: - Server CRUD, Context Isolation & Generation-Guarded Connection
+
+    /// Single authoritative entry point for switching server profiles or applying destructive target edits.
+    /// Flushes the outgoing server context (unless deleted), cancels all in-flight tasks/uploads, purges
+    /// cross-server UI/session/model/attachment state, and hydrates the incoming server's offline snapshot.
+    func switchServerContextIfNeeded(to target: ServerProfile?, previousWasDeleted: Bool = false) {
+        guard let store = store else { return }
+        let nextSig = target.map { Self.contextSignature(for: $0) }
+        let serverIdChanged = (store.connection.activeServerId != target?.id)
+        let scopeChanged = (activeServerContextSignature != nil && activeServerContextSignature != nextSig)
+
+        guard serverIdChanged || scopeChanged || previousWasDeleted else {
+            if activeServerContextSignature == nil {
+                activeServerContextSignature = nextSig
+            }
+            return
+        }
+
+        if !previousWasDeleted && store.connection.activeServerId != nil {
+            store.composer.flushCurrentDraftImmediately()
+        }
+
+        // If the same profile UUID was edited to point to a different origin/account/profileName, purge stale cached transcripts
+        if !serverIdChanged, scopeChanged, let target = target {
+            LocalCacheDatabase.shared.deleteServer(serverId: target.id.uuidString)
+            store.composer.clearStagedImages(forServerId: target.id)
+        }
+
+        store.promptPipeline.cancelUploadsForServerSwitch()
+        store.sessionCoordinator.resetOnDisconnect()
+        store.sessionCoordinator.resetOnServerSwitch()
+        store.timeline.discardPendingStreamDeltas()
+        store.streamEngine.stopStreamWatchdog()
+        store.streamEngine.clearTurnStartTimes()
+        store.timeline.clearMemoryCache()
+        RemoteImageMemoryCache.shared.clear()
+        store.modelConfig.resetForServerSwitch()
+        hasExistingAuthCookie = false
+        store.sessionList.runningSessionIds.removeAll()
+        store.sessionList.unreadSessionIds.removeAll()
+        store.backend.disconnect(notify: false, clearCookies: true)
+        store.sessionList.sessions = []
+        store.sessionList.archivedSessions = []
+        store.sessionList.selectedSessionId = nil
+        store.composer.selectedWorkspaceCwd = ""
+        store.connection.serverVersion = ""
+        store.connection.serverCommit = ""
+        store.connection.currentUserDisplay = ""
+        store.timeline.resetForNewSession(
+            model: store.modelConfig.currentModel,
+            provider: store.modelConfig.currentProvider
+        )
+
+        store.connection.activeServerId = target?.id
+        store.sessionList.activeServerKey = target?.id.uuidString ?? "default"
+        activeServerContextSignature = nextSig
+        store.connection.saveServers()
+
+        if let target = target {
+            store.sessionCoordinator.hydrateOfflineSnapshot(for: target)
+        } else {
+            store.timeline.hydrateBookmarks(serverId: "default", currentSessionId: nil)
+            store.composer.updateDraftContext(serverId: nil, sessionId: nil, restoreSaved: true)
+        }
+    }
 
     func saveServer(_ profile: ServerProfile, secret: String, connectImmediately: Bool = true) {
         guard let store = store else { return }
+        let previous = store.connection.servers.first(where: { $0.id == profile.id })
+        let canReuseSecret = profile.canReuseStoredSecret(from: previous)
+        let effectiveOverrideSecret: String?
+        if !secret.isEmpty {
+            effectiveOverrideSecret = secret
+        } else if canReuseSecret {
+            effectiveOverrideSecret = nil
+        } else {
+            effectiveOverrideSecret = ""
+        }
+
         store.connection.upsertServer(profile, secret: secret)
         if connectImmediately && !store.isDemoMode {
-            Task { await connect(to: profile, overrideSecret: secret.isEmpty ? nil : secret, userInitiated: true) }
+            Task { await connect(to: profile, overrideSecret: effectiveOverrideSecret, userInitiated: true) }
+        } else if store.connection.activeServerId == nil || store.connection.activeServerId == profile.id {
+            switchServerContextIfNeeded(to: profile)
         }
     }
 
     func deleteServer(_ profile: ServerProfile) {
         guard let store = store else { return }
-        let wasActive = store.connection.removeServer(profile)
+        let wasActive = (store.connection.activeServerId == profile.id)
         if wasActive {
+            let currentKey = store.composer.activeDraftKey
+            store.composer.discardDraftAndAttachments(for: currentKey)
+            store.composer.clearStagedImages(forServerId: profile.id)
             disconnect()
+        } else {
+            store.composer.clearStagedImages(forServerId: profile.id)
+        }
+        _ = store.connection.removeServer(profile)
+        if wasActive {
+            let nextServer = store.connection.servers.first
+            switchServerContextIfNeeded(to: nextServer, previousWasDeleted: true)
+            if nextServer == nil {
+                store.navigation.isServerSetupPresented = true
+            }
         }
     }
 
     func testConnection(profile: ServerProfile, secret: String) async throws -> (version: String, latencyMs: Int, authRequired: Bool) {
         guard let store = store else { throw AgentBackendError.notConnected }
-        let targetBackend = (profile.backendKind == store.backend.backendKind)
-            ? store.backend
-            : (store.backendRegistry.makeBackend(for: profile.backendKind) ?? store.backend)
+        let targetBackend: AgentBackend
+        if profile.backendKind == store.backend.backendKind {
+            targetBackend = store.backend
+        } else if let resolved = store.backendRegistry.makeBackend(for: profile.backendKind) {
+            targetBackend = resolved
+        } else {
+            throw AgentBackendError.unsupported("当前客户端未注册 \(profile.backendKind.displayName) 协议适配器")
+        }
         return try await targetBackend.testConnection(profile: profile, secret: secret)
     }
 
@@ -216,121 +322,132 @@ final class ConnectionCoordinator {
         silentToast: Bool = false,
         cancelPendingReconnect: Bool = true
     ) async {
-        guard let store = store else { return }
+        guard store != nil else { return }
         if isConnectInFlight && !userInitiated { return }
-        isConnectInFlight = true
-        defer { isConnectInFlight = false }
+
+        connectGeneration &+= 1
+        let myGen = connectGeneration
+        activeConnectTask?.cancel()
 
         if cancelPendingReconnect {
             reconnectTask?.cancel()
             reconnectTask = nil
         }
-        if userInitiated {
-            reconnectAttempt = 0
-        }
-        shouldAutoReconnect = true
-        store.sessionCoordinator.cancelInFlightAttachTasks()
-        store.ensureBackend(for: profile.backendKind)
-        store.backend.disconnect(notify: false, clearCookies: false)
-        store.timeline.activeRuntimeSessionId = nil
 
-        guard let baseURL = profile.normalizedBaseURL else {
-            shouldAutoReconnect = false
-            store.connection.connectionState = .error("服务器地址无效")
-            return
-        }
-
-        let secret = overrideSecret ?? KeychainStore.load(forKey: profile.keychainSecretKey) ?? ""
-        let serverChanged = (store.connection.activeServerId != profile.id)
-        if serverChanged {
-            store.composer.flushCurrentDraftImmediately()
-        }
-        store.connection.activeServerId = profile.id
-        store.sessionList.activeServerKey = profile.id.uuidString
-        if serverChanged {
-            store.timeline.clearMemoryCache()
-            RemoteImageMemoryCache.shared.clear()
-            store.sessionCoordinator.resetOnServerSwitch()
-            store.modelConfig.resetForServerSwitch()
-            hasExistingAuthCookie = false
-            store.sessionList.runningSessionIds.removeAll()
-            store.sessionList.unreadSessionIds.removeAll()
-            store.backend.disconnect(notify: false, clearCookies: true)
-            store.sessionList.sessions = []
-            store.sessionList.archivedSessions = []
-            store.sessionList.selectedSessionId = nil
-            store.timeline.resetForNewSession(
-                model: store.modelConfig.currentModel,
-                provider: store.modelConfig.currentProvider
-            )
-            store.sessionCoordinator.hydrateOfflineSnapshot(for: profile)
-        }
-        if overrideSecret != nil {
-            hasExistingAuthCookie = false
-        }
-        store.connection.saveServers()
-        store.connection.connectionState = reconnectAttempt > 0 ? .reconnecting(attempt: reconnectAttempt) : .connecting
-        AppLogger.shared.net("Conn", "connect attempt=\(reconnectAttempt) userInitiated=\(userInitiated) server=\(profile.name) kind=\(profile.backendKind.rawValue) auth=\(profile.authMode.rawValue)")
-
-        do {
-            let handshake = try await store.backend.connect(
-                profile: profile,
-                baseURL: baseURL,
-                secret: secret,
-                reuseAuthCookie: !userInitiated && hasExistingAuthCookie && overrideSecret == nil,
-                isInBackground: isInBackground
-            )
-            store.telemetry.latencyMs = handshake.latencyMs
-            store.connection.serverVersion = handshake.version
-            store.connection.serverCommit = handshake.commit
-            if let user = handshake.userDisplay {
-                store.connection.currentUserDisplay = user
+        let task = Task { @MainActor [weak self] in
+            guard let self = self, let store = self.store, self.connectGeneration == myGen else { return }
+            self.isConnectInFlight = true
+            defer {
+                if self.connectGeneration == myGen {
+                    self.isConnectInFlight = false
+                    self.activeConnectTask = nil
+                }
             }
-            hasExistingAuthCookie = handshake.hasAuthCookie
 
-            if reconnectAttempt > 0 {
-                store.telemetry.reconnectCount += 1
+            if userInitiated {
+                self.reconnectAttempt = 0
             }
-            reconnectAttempt = 0
-            lastConnectedAt = Date()
-            store.connection.connectionState = .connected(version: handshake.version)
-            store.navigation.isServerSetupPresented = false
-            store.syncRealtimePingPreference()
-            AppLogger.shared.net("Conn", "connected \(profile.backendKind.rawValue) v\(handshake.version) (\(handshake.commit))")
+            self.shouldAutoReconnect = true
+            store.sessionCoordinator.cancelInFlightAttachTasks()
+            self.switchServerContextIfNeeded(to: profile)
 
-            let needArchived = !store.sessionCoordinator.hasLoadedArchivedOnce || store.navigation.sidebarTab == .archived
-            Task { await store.sessionCoordinator.refreshSessions(includeArchived: needArchived) }
-            Task { await store.sessionCoordinator.refreshWorkspaces() }
-            Task { await store.controlCoordinator.refreshModels() }
-            Task { await store.sessionCoordinator.refreshActiveSessionStatuses() }
+            guard store.ensureBackend(for: profile.backendKind) else {
+                let msg = "当前客户端未注册 \(profile.backendKind.displayName) 协议适配器"
+                self.shouldAutoReconnect = false
+                store.connection.connectionState = .error(msg)
+                if !silentToast { store.showToast(msg) }
+                return
+            }
 
-            if let existing = store.sessionList.selectedSessionId {
-                Task { await store.streamEngine.reconcileAfterReconnect(sessionId: existing) }
+            store.backend.disconnect(notify: false, clearCookies: false)
+            store.timeline.activeRuntimeSessionId = nil
+
+            guard let baseURL = profile.normalizedBaseURL else {
+                self.shouldAutoReconnect = false
+                store.connection.connectionState = .error("服务器地址无效")
+                return
             }
-        } catch let backendErr as AgentBackendError {
-            store.telemetry.lastErrorSummary = backendErr.localizedDescription
-            AppLogger.shared.error("Conn", "connect backend error: \(backendErr.localizedDescription)")
-            store.telemetry.latencyMs = nil
-            store.connection.connectionState = .error(backendErr.localizedDescription)
-            if backendErr.isUnauthorized {
-                shouldAutoReconnect = false
-                store.showToast(backendErr.localizedDescription)
-            } else {
-                if !silentToast { store.showToast(backendErr.localizedDescription) }
-                scheduleReconnect()
+
+            let secret = overrideSecret ?? KeychainStore.load(forKey: profile.keychainSecretKey) ?? ""
+            if overrideSecret != nil {
+                self.hasExistingAuthCookie = false
             }
-        } catch {
-            store.telemetry.lastErrorSummary = error.localizedDescription
-            AppLogger.shared.error("Conn", "connect error: \(error.localizedDescription)")
-            store.telemetry.latencyMs = nil
-            store.connection.connectionState = .error(error.localizedDescription)
-            if !silentToast { store.showToast(error.localizedDescription) }
-            scheduleReconnect()
+            store.connection.saveServers()
+            store.connection.connectionState = self.reconnectAttempt > 0
+                ? .reconnecting(attempt: self.reconnectAttempt)
+                : .connecting
+            AppLogger.shared.net("Conn", "connect gen=\(myGen) attempt=\(self.reconnectAttempt) userInitiated=\(userInitiated) server=\(profile.name) kind=\(profile.backendKind.rawValue) auth=\(profile.authMode.rawValue)")
+
+            do {
+                let handshake = try await store.backend.connect(
+                    profile: profile,
+                    baseURL: baseURL,
+                    secret: secret,
+                    reuseAuthCookie: !userInitiated && self.hasExistingAuthCookie && overrideSecret == nil,
+                    isInBackground: self.isInBackground
+                )
+                guard !Task.isCancelled, self.connectGeneration == myGen else { return }
+
+                store.telemetry.latencyMs = handshake.latencyMs
+                store.connection.serverVersion = handshake.version
+                store.connection.serverCommit = handshake.commit
+                store.connection.currentUserDisplay = handshake.userDisplay ?? ""
+                self.hasExistingAuthCookie = handshake.hasAuthCookie
+
+                if self.reconnectAttempt > 0 {
+                    store.telemetry.reconnectCount += 1
+                }
+                self.reconnectAttempt = 0
+                self.lastConnectedAt = Date()
+                store.connection.connectionState = .connected(version: handshake.version)
+                store.navigation.isServerSetupPresented = false
+                store.syncRealtimePingPreference()
+                AppLogger.shared.net("Conn", "connected gen=\(myGen) \(profile.backendKind.rawValue) v\(handshake.version) (\(handshake.commit))")
+
+                let needArchived = !store.sessionCoordinator.hasLoadedArchivedOnce || store.navigation.sidebarTab == .archived
+                Task { await store.sessionCoordinator.refreshSessions(includeArchived: needArchived) }
+                Task { await store.sessionCoordinator.refreshWorkspaces() }
+                Task { await store.controlCoordinator.refreshModels() }
+                Task { await store.sessionCoordinator.refreshActiveSessionStatuses() }
+
+                if let existing = store.sessionList.selectedSessionId {
+                    Task { await store.streamEngine.reconcileAfterReconnect(sessionId: existing) }
+                }
+            } catch is CancellationError {
+                return
+            } catch let backendErr as AgentBackendError {
+                guard !Task.isCancelled, self.connectGeneration == myGen else { return }
+                store.telemetry.lastErrorSummary = backendErr.localizedDescription
+                AppLogger.shared.error("Conn", "connect backend error: \(backendErr.localizedDescription)")
+                store.telemetry.latencyMs = nil
+                store.connection.connectionState = .error(backendErr.localizedDescription)
+                if backendErr.isUnauthorized {
+                    self.shouldAutoReconnect = false
+                    store.showToast(backendErr.localizedDescription)
+                } else {
+                    if !silentToast { store.showToast(backendErr.localizedDescription) }
+                    self.scheduleReconnect()
+                }
+            } catch {
+                guard !Task.isCancelled, self.connectGeneration == myGen else { return }
+                store.telemetry.lastErrorSummary = error.localizedDescription
+                AppLogger.shared.error("Conn", "connect error: \(error.localizedDescription)")
+                store.telemetry.latencyMs = nil
+                store.connection.connectionState = .error(error.localizedDescription)
+                if !silentToast { store.showToast(error.localizedDescription) }
+                self.scheduleReconnect()
+            }
         }
+        activeConnectTask = task
+        await task.value
     }
 
     func disconnect() {
         guard let store = store else { return }
+        connectGeneration &+= 1
+        activeConnectTask?.cancel()
+        activeConnectTask = nil
+        isConnectInFlight = false
         shouldAutoReconnect = false
         reconnectTask?.cancel()
         reconnectTask = nil

@@ -48,10 +48,14 @@ final class AppStore: ObservableObject {
     var shouldAutoReconnect: Bool { connectionCoordinator.shouldAutoReconnect }
 
     var currentLinkContext: LinkContext {
-        LinkContext(
+        let scope = connection.activeServer.map {
+            "\($0.id.uuidString)|\($0.credentialScopeIdentity ?? $0.baseURLString)|\($0.profileName)"
+        } ?? ""
+        return LinkContext(
             baseURL: connection.activeServer?.normalizedBaseURL,
             profileName: connection.activeServer?.profileName ?? "default",
-            sessionId: sessionList.selectedSessionId ?? timeline.activeRuntimeSessionId
+            sessionId: sessionList.selectedSessionId ?? timeline.activeRuntimeSessionId,
+            cacheScope: scope
         )
     }
 
@@ -66,7 +70,9 @@ final class AppStore: ObservableObject {
         self.backendRegistry = backendRegistry
 
         let initialKind = connection.activeServer?.backendKind ?? .hermes
-        guard let resolvedBackend = initialBackend ?? backendRegistry.makeBackend(for: initialKind) else {
+        guard let resolvedBackend = initialBackend
+            ?? backendRegistry.makeBackend(for: initialKind)
+            ?? backendRegistry.makeDefaultBackend() else {
             fatalError("AgentBackendRegistry must register at least one AgentBackend before creating AppStore.")
         }
         self.backend = resolvedBackend
@@ -115,6 +121,7 @@ final class AppStore: ObservableObject {
         } else {
             AppLogger.shared.info("App", "\(AgentAppIdentity.current.appName) \(AppVersion.fullDisplayString) launched")
             if let server = connection.activeServer {
+                connectionCoordinator.recordInitialServerContext(server)
                 sessionList.activeServerKey = server.id.uuidString
                 sessionCoordinator.hydrateOfflineSnapshot(for: server)
                 connectionCoordinator.startNetworkMonitor()
@@ -137,9 +144,11 @@ final class AppStore: ObservableObject {
     }
 
     /// Switches the active `AgentBackend` adapter when connecting to a profile with a different `backendKind`.
-    func ensureBackend(for kind: AgentBackendKind) {
-        guard backend.backendKind != kind else { return }
-        guard let nextBackend = backendRegistry.makeBackend(for: kind) else { return }
+    /// Returns `false` if the requested `kind` is not registered (never silently falling back to a wrong protocol).
+    @discardableResult
+    func ensureBackend(for kind: AgentBackendKind) -> Bool {
+        if backend.backendKind == kind { return true }
+        guard let nextBackend = backendRegistry.makeBackend(for: kind) else { return false }
         backend.onEvent = nil
         backend.onServerRequest = nil
         backend.onDisconnect = nil
@@ -150,6 +159,7 @@ final class AppStore: ObservableObject {
         streamEngine.bindBackendCallbacks()
         syncRealtimePingPreference()
         AppLogger.shared.info("Backend", "switched adapter to \(kind.rawValue)")
+        return true
     }
 
     // MARK: - Navigation & Links
