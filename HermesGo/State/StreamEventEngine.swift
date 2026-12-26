@@ -143,7 +143,7 @@ final class StreamEventEngine {
         guard let store = store else { return }
         _ = await store.sessionCoordinator.attachRuntimeSession(storedId: sessionId, showError: false)
         guard store.sessionList.selectedSessionId == sessionId else { return }
-        if !store.timeline.isStreaming {
+        if !store.timeline.isStreaming && !store.timeline.isAwaitingInteractiveInput {
             await store.sessionCoordinator.refreshTranscriptForCurrentSession(sessionId: sessionId, onlyIfPinned: true)
         }
     }
@@ -152,7 +152,10 @@ final class StreamEventEngine {
         guard let store = store,
               !store.isDemoMode,
               !isReconcilingSession,
+              !store.timeline.isAwaitingInteractiveInput,
               let sid = store.sessionList.selectedSessionId else { return }
+        let expectedServerKey = store.connection.activeServerKey
+        let expectedContextId = store.sessionCoordinator.activeConversationContextId
         isReconcilingSession = true
         lastWatchdogReconcileAt = Date()
         defer { isReconcilingSession = false }
@@ -185,12 +188,17 @@ final class StreamEventEngine {
                 profileName: store.connection.activeServer?.profileName,
                 timeoutSeconds: 12
             )
-            guard store.sessionList.selectedSessionId == sid else { return }
+            guard store.connection.activeServerKey == expectedServerKey,
+                  store.sessionCoordinator.activeConversationContextId == expectedContextId,
+                  store.sessionList.selectedSessionId == sid else { return }
             store.timeline.activeRuntimeSessionId = res.runtimeSessionId
             if let rev = res.revision { store.timeline.activeSessionRevision = rev }
             if let gen = res.executionGeneration { store.timeline.activeExecutionGeneration = gen }
             if let info = res.info { applySessionLiveInfo(info) }
             for p in res.prompts { ingestCanonicalPendingPrompt(p, sessionId: res.runtimeSessionId) }
+
+            // If an interactive approval/clarify prompt arrived in flight, preserve waiting state without clobbering
+            guard !store.timeline.isAwaitingInteractiveInput else { return }
 
             let serverRunning = res.running ?? false
             if serverRunning {
@@ -231,8 +239,8 @@ final class StreamEventEngine {
 
     private func handleBackendEvent(type: String, sessionId: String?, executionGeneration: Int?, payload: [String: Any]) {
         guard let store = store else { return }
-        if let gen = executionGeneration, isEventForCurrentSession(sessionId) {
-            store.timeline.activeExecutionGeneration = gen
+        if !store.isDemoMode && !store.backend.isConnected {
+            return
         }
 
         if type == "sessions.changed" {
@@ -245,6 +253,17 @@ final class StreamEventEngine {
                 await store.backend.advertiseClientCapabilities(appVersion: AppVersion.shortVersion)
             }
             return
+        }
+
+        if let gen = executionGeneration, isEventForCurrentSession(sessionId) {
+            if type == "session.updated" || type == "session.info" {
+                store.timeline.activeExecutionGeneration = max(store.timeline.activeExecutionGeneration, gen)
+            } else if gen < store.timeline.activeExecutionGeneration {
+                // Drop late events from a superseded execution generation so stale completions never overwrite current turn state
+                return
+            } else if gen > store.timeline.activeExecutionGeneration {
+                store.timeline.activeExecutionGeneration = gen
+            }
         }
 
         if let sid = sessionId, !sid.isEmpty {
@@ -269,6 +288,7 @@ final class StreamEventEngine {
                             let title = store.sessionList.sessions.first(where: { $0.id == sid })?.displayTitle ?? "后台会话"
                             let preview = (payload["text"] as? String) ?? ""
                             NotificationActionManager.shared.postCompletionNotification(
+                                serverId: store.connection.activeServerKey,
                                 sessionId: sid,
                                 sessionTitle: title,
                                 preview: preview
@@ -291,12 +311,7 @@ final class StreamEventEngine {
             let startNow = store.timeline.activeTurnStartedAt ?? Date()
             store.timeline.activeTurnStartedAt = startNow
             startStreamWatchdogIfNeeded()
-            for i in store.timeline.messages.indices
-                where store.timeline.messages[i].role == .user
-                && (store.timeline.messages[i].sendStatus == .queued || store.timeline.messages[i].sendStatus == .sending) {
-                store.timeline.messages[i].sendStatus = nil
-                store.timeline.messages[i].sendStatusDetail = nil
-            }
+            clearStartedQueuedPrompt(from: payload)
             let idx = store.timeline.ensureStreamingAssistantMessage()
             if store.timeline.messages[idx].startedAt == nil {
                 store.timeline.messages[idx].startedAt = startNow
@@ -463,6 +478,7 @@ final class StreamEventEngine {
                 let targetSid = store.sessionList.selectedSessionId ?? sessionId ?? ""
                 let title = store.sessionList.selectedSession?.displayTitle ?? AgentAppIdentity.current.appName
                 NotificationActionManager.shared.postCompletionNotification(
+                    serverId: store.connection.activeServerKey,
                     sessionId: targetSid,
                     sessionTitle: title,
                     preview: store.timeline.messages[idx].text
@@ -505,7 +521,15 @@ final class StreamEventEngine {
             if let pid = (payload["prompt_id"] as? String) ?? (payload["request_id"] as? String) {
                 store.timeline.pendingApprovals.removeAll(where: { $0.promptId == pid || $0.id == pid })
                 store.timeline.pendingClarifies.removeAll(where: { $0.promptId == pid || $0.id == pid })
-                NotificationActionManager.shared.clearPendingApprovalNotification(approvalId: pid)
+                store.timeline.submittingApprovalIds.remove(pid)
+                store.timeline.submittingClarifyIds.remove(pid)
+                store.timeline.approvalErrors.removeValue(forKey: pid)
+                store.timeline.clarifyErrors.removeValue(forKey: pid)
+                NotificationActionManager.shared.clearPendingApprovalNotification(
+                    approvalId: pid,
+                    serverId: store.connection.activeServerKey,
+                    sessionId: sessionId ?? store.sessionList.selectedSessionId
+                )
             }
 
         case "status.update":
@@ -576,7 +600,9 @@ final class StreamEventEngine {
                 promptId: promptId,
                 executionGeneration: gen,
                 sessionId: sessionId,
-                questions: questions
+                questions: questions,
+                serverId: store.connection.activeServerKey,
+                connectionEpoch: store.backend.connectionEpoch
             )
             if !store.timeline.pendingClarifies.contains(where: { $0.id == req.id }) {
                 store.timeline.pendingClarifies.append(req)
@@ -606,7 +632,10 @@ final class StreamEventEngine {
                 path: path,
                 host: host,
                 risk: p["risk"] as? String,
-                choices: (p["choices"] as? [String]) ?? ["once", "session", "deny"]
+                choices: (p["choices"] as? [String]) ?? ["once", "session", "deny"],
+                serverId: store.connection.activeServerKey,
+                profileName: store.connection.activeServer?.profileName,
+                connectionEpoch: store.backend.connectionEpoch
             )
             if !store.timeline.pendingApprovals.contains(where: { $0.id == req.id }) {
                 store.timeline.pendingApprovals.append(req)
@@ -619,6 +648,7 @@ final class StreamEventEngine {
         guard let store = store else { return }
         let sessionId = (params["session_id"] as? String) ?? store.timeline.activeRuntimeSessionId ?? ""
         let idStr = rpcId.stringValue ?? UUID().uuidString
+        let epoch = store.backend.connectionEpoch
 
         switch method {
         case "approval":
@@ -634,7 +664,10 @@ final class StreamEventEngine {
                 path: params["path"] as? String,
                 host: params["host"] as? String,
                 risk: params["risk"] as? String,
-                choices: (params["choices"] as? [String]) ?? ["once", "session", "deny"]
+                choices: (params["choices"] as? [String]) ?? ["once", "session", "deny"],
+                serverId: store.connection.activeServerKey,
+                profileName: store.connection.activeServer?.profileName,
+                connectionEpoch: epoch
             )
             if !store.timeline.pendingApprovals.contains(where: { $0.id == req.id }) {
                 store.timeline.pendingApprovals.append(req)
@@ -659,7 +692,9 @@ final class StreamEventEngine {
                     promptId: nil,
                     executionGeneration: nil,
                     sessionId: sessionId,
-                    questions: questions
+                    questions: questions,
+                    serverId: store.connection.activeServerKey,
+                    connectionEpoch: epoch
                 )
                 store.timeline.pendingClarifies.append(req)
             }
@@ -702,6 +737,135 @@ final class StreamEventEngine {
         }
         if let u = info["usage"] as? [String: Any] {
             store.timeline.applyUsage(u)
+        }
+        syncAuthoritativePendingQueue(from: info)
+    }
+
+    /// Clears ONLY the specific user prompt that actually started execution on `message.start`,
+    /// preserving `.queued` edit/cancel controls on subsequent items still waiting in the queue.
+    private func clearStartedQueuedPrompt(from payload: [String: Any]) {
+        guard let store = store else { return }
+        let subId = (payload["submission_id"] as? String)
+            ?? ((payload["prompt"] as? [String: Any])?["submission_id"] as? String)
+        let admId = (payload["admission_id"] as? String)
+            ?? (payload["input_id"] as? String)
+            ?? ((payload["prompt"] as? [String: Any])?["admission_id"] as? String)
+
+        if let subId = subId, !subId.isEmpty,
+           let idx = store.timeline.messages.firstIndex(where: { $0.role == .user && $0.submissionId == subId }) {
+            store.timeline.messages[idx].sendStatus = nil
+            store.timeline.messages[idx].sendStatusDetail = nil
+            LocalDraftOutboxStore.shared.removeOutboxEntry(id: store.timeline.messages[idx].id)
+            return
+        }
+        if let admId = admId, !admId.isEmpty,
+           let idx = store.timeline.messages.firstIndex(where: { $0.role == .user && $0.admissionId == admId }) {
+            store.timeline.messages[idx].sendStatus = nil
+            store.timeline.messages[idx].sendStatusDetail = nil
+            LocalDraftOutboxStore.shared.removeOutboxEntry(id: store.timeline.messages[idx].id)
+            return
+        }
+        // Fallback when event omits prompt correlation: promote at most the single earliest `.sending`/`.queued` user turn
+        if let earliestIdx = store.timeline.messages.firstIndex(where: {
+            $0.role == .user && ($0.sendStatus == .sending || $0.sendStatus == .queued)
+        }) {
+            store.timeline.messages[earliestIdx].sendStatus = nil
+            store.timeline.messages[earliestIdx].sendStatusDetail = nil
+        }
+    }
+
+    /// Reconciles local `.queued` messages and per-item `controls` (`can_edit` / `can_cancel`) against
+    /// authoritative `pending` snapshots carried in `session.info` or `session.resume`.
+    private func syncAuthoritativePendingQueue(from info: [String: Any]) {
+        guard let store = store else { return }
+        let rawItems: [[String: Any]]?
+        if let arr = info["pending"] as? [[String: Any]] {
+            rawItems = arr
+        } else if let pendingDict = info["pending"] as? [String: Any] {
+            let q1 = (pendingDict["queued"] as? [[String: Any]]) ?? []
+            let q2 = (pendingDict["inputs"] as? [[String: Any]]) ?? []
+            let q3 = (pendingDict["items"] as? [[String: Any]]) ?? []
+            rawItems = q1 + q2 + q3
+        } else if let arr = (info["queued_prompts"] as? [[String: Any]]) ?? (info["pending_inputs"] as? [[String: Any]]) {
+            rawItems = arr
+        } else {
+            rawItems = nil
+        }
+        guard let items = rawItems else { return }
+
+        var seenMessageIndices = Set<Int>()
+        for item in items {
+            let aid: String?
+            let kind: QueuedPromptIdKind?
+            if let a = item["admission_id"] as? String, !a.isEmpty {
+                aid = a
+                kind = .admission
+            } else if let i = item["input_id"] as? String, !i.isEmpty {
+                aid = i
+                kind = .input
+            } else if let q = item["queue_id"] as? String, !q.isEmpty {
+                aid = q
+                kind = .queue
+            } else {
+                aid = nil
+                kind = nil
+            }
+            let sid = item["submission_id"] as? String
+            let text = (item["text"] as? String) ?? (item["content"] as? String) ?? ""
+
+            var canEdit: Bool? = nil
+            var canCancel: Bool? = nil
+            if let controlsDict = item["controls"] as? [String: Any] {
+                canEdit = (controlsDict["can_edit"] as? Bool)
+                    ?? (controlsDict["replace"] as? Bool)
+                    ?? (controlsDict["editable"] as? Bool)
+                canCancel = (controlsDict["can_cancel"] as? Bool)
+                    ?? (controlsDict["cancel"] as? Bool)
+                    ?? (controlsDict["cancellable"] as? Bool)
+            } else if let controlsArr = item["controls"] as? [String] {
+                let lowerSet = Set(controlsArr.map { $0.lowercased() })
+                canEdit = lowerSet.contains("replace") || lowerSet.contains("replace_queued") || lowerSet.contains("edit")
+                canCancel = lowerSet.contains("cancel")
+            }
+
+            if let matchIdx = store.timeline.messages.firstIndex(where: { msg in
+                guard msg.role == .user else { return false }
+                if let aid = aid, msg.admissionId == aid { return true }
+                if let sid = sid, !sid.isEmpty, msg.submissionId == sid { return true }
+                return false
+            }) {
+                seenMessageIndices.insert(matchIdx)
+                store.timeline.messages[matchIdx].sendStatus = .queued
+                if !text.isEmpty { store.timeline.messages[matchIdx].text = text }
+                if let aid = aid { store.timeline.messages[matchIdx].admissionId = aid }
+                if let kind = kind { store.timeline.messages[matchIdx].admissionIdKind = kind }
+                if let sid = sid, !sid.isEmpty { store.timeline.messages[matchIdx].submissionId = sid }
+                store.timeline.messages[matchIdx].canEditQueued = canEdit
+                store.timeline.messages[matchIdx].canCancelQueued = canCancel
+            } else if !text.isEmpty && (aid != nil || sid != nil) {
+                let restoredMsg = ChatMessage(
+                    id: aid ?? sid ?? UUID().uuidString,
+                    role: .user,
+                    text: text,
+                    sendStatus: .queued,
+                    submissionId: sid,
+                    admissionId: aid,
+                    admissionIdKind: kind,
+                    canEditQueued: canEdit,
+                    canCancelQueued: canCancel
+                )
+                store.timeline.messages.append(restoredMsg)
+                seenMessageIndices.insert(store.timeline.messages.count - 1)
+            }
+        }
+
+        // Any local `.queued` message absent from an explicit authoritative `pending` snapshot has left the queue
+        for idx in store.timeline.messages.indices
+            where store.timeline.messages[idx].role == .user
+            && store.timeline.messages[idx].sendStatus == .queued
+            && !seenMessageIndices.contains(idx) {
+            store.timeline.messages[idx].sendStatus = nil
+            store.timeline.messages[idx].sendStatusDetail = nil
         }
     }
 }

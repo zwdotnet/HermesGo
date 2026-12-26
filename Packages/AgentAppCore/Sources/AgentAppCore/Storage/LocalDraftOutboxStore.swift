@@ -15,6 +15,7 @@ public struct OutboxAttachmentRef: Codable, Equatable {
 public enum OutboxEntryState: String, Codable, Equatable {
     case sending
     case failed
+    case unconfirmed
 }
 
 public struct OutboxEntry: Codable, Identifiable, Equatable {
@@ -228,6 +229,24 @@ public final class LocalDraftOutboxStore {
 
     // MARK: - Outbox
 
+    /// Atomically persists an outgoing entry before clearing the composer draft so sudden app termination
+    /// during reconnect or handshake never loses the user's message.
+    public func recordSendingSync(_ entry: OutboxEntry) {
+        guard !isDemoMode else { return }
+        queue.sync {
+            self.pruneOutboxLocked()
+            if let idx = self.outbox.firstIndex(where: { $0.id == entry.id }) {
+                self.outbox[idx] = entry
+            } else {
+                self.outbox.append(entry)
+                if self.outbox.count > Self.maxOutboxEntries {
+                    self.outbox.removeFirst(self.outbox.count - Self.maxOutboxEntries)
+                }
+            }
+            self.flushOutboxLocked()
+        }
+    }
+
     public func recordSending(_ entry: OutboxEntry) {
         guard !isDemoMode else { return }
         queue.async { [weak self] in
@@ -262,6 +281,17 @@ public final class LocalDraftOutboxStore {
                   let idx = self.outbox.firstIndex(where: { $0.id == id }) else { return }
             self.outbox[idx].state = .failed
             self.outbox[idx].lastError = error
+            self.flushOutboxLocked()
+        }
+    }
+
+    public func markUnconfirmed(id: String, detail: String?) {
+        guard !isDemoMode else { return }
+        queue.async { [weak self] in
+            guard let self = self,
+                  let idx = self.outbox.firstIndex(where: { $0.id == id }) else { return }
+            self.outbox[idx].state = .unconfirmed
+            self.outbox[idx].lastError = detail
             self.flushOutboxLocked()
         }
     }

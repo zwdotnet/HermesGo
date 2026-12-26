@@ -468,16 +468,19 @@ final class HermesHTTPClient {
         return try JSONDecoder().decode(ModelOptionsResponse.self, from: data)
     }
 
-    func setDefaultModel(provider: String, model: String) async throws {
+    func setDefaultModel(provider: String, model: String, confirmExpensive: Bool = false) async throws {
+        var body: [String: Any] = [
+            "scope": "main",
+            "provider": provider,
+            "model": model
+        ]
+        if confirmExpensive {
+            body["confirm_expensive_model"] = true
+        }
         let req = try makeRequest(
             path: "/api/model/set",
             method: "POST",
-            jsonBody: [
-                "scope": "main",
-                "provider": provider,
-                "model": model,
-                "confirm_expensive_model": true
-            ]
+            jsonBody: body
         )
         _ = try await perform(req)
     }
@@ -725,6 +728,9 @@ final class HermesHTTPClient {
                 if contentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && extractedImages.isEmpty {
                     continue
                 }
+                let rawSubId = (row["submission_id"] as? String)
+                    ?? ((row["metadata"] as? [String: Any])?["submission_id"] as? String)
+                let cleanSubId = rawSubId?.trimmingCharacters(in: .whitespacesAndNewlines)
                 lastUserTimestamp = parsedTimestamp
                 result.append(ChatMessage(
                     id: rowId,
@@ -732,6 +738,8 @@ final class HermesHTTPClient {
                     text: contentText,
                     timestamp: timestamp,
                     images: extractedImages,
+                    submissionId: (cleanSubId?.isEmpty == false) ? cleanSubId : nil,
+                    hasAuthoritativeTimestamp: parsedTimestamp != nil,
                     historyRowId: parsedRowId
                 ))
                 continue

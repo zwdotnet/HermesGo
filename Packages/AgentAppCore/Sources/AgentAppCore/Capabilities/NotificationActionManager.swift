@@ -2,6 +2,34 @@ import Foundation
 import UIKit
 import UserNotifications
 
+public struct ApprovalNotificationContext: Equatable, Sendable {
+    public let serverId: String
+    public let profileName: String
+    public let sessionId: String
+    public let approvalId: String
+    public let executionGeneration: Int?
+    public let choices: [String]
+    public let isCanonical: Bool
+
+    public init(
+        serverId: String,
+        profileName: String,
+        sessionId: String,
+        approvalId: String,
+        executionGeneration: Int?,
+        choices: [String],
+        isCanonical: Bool
+    ) {
+        self.serverId = serverId
+        self.profileName = profileName
+        self.sessionId = sessionId
+        self.approvalId = approvalId
+        self.executionGeneration = executionGeneration
+        self.choices = choices
+        self.isCanonical = isCanonical
+    }
+}
+
 /// Backend-agnostic local notification & interactive approval action manager (iOS 15.0+).
 /// Works with zero server push infrastructure (zero APNs) by pairing `UIApplication.beginBackgroundTask`
 /// (~25–30s background grace window while a turn is active) with interactive `UNNotificationAction` buttons.
@@ -17,14 +45,23 @@ public final class NotificationActionManager: NSObject, UNUserNotificationCenter
     public static let actionDeny = "AGENT_APPROVAL_DENY"
 
     public var isDemoMode: Bool = false
-    public var onApprovalAction: ((_ approvalId: String, _ sessionId: String, _ choice: String) async -> Void)?
-    public var onOpenSession: ((_ sessionId: String) async -> Void)?
+    public var onApprovalAction: ((_ context: ApprovalNotificationContext, _ choice: String) async -> Void)?
+    public var onOpenSession: ((_ serverId: String?, _ sessionId: String) async -> Void)?
 
     private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
     private var hasRegisteredCategories: Bool = false
 
     private override init() {
         super.init()
+    }
+
+    public static func makeApprovalIdentifier(
+        prefix: String = AgentAppIdentity.current.notificationPrefix,
+        serverId: String,
+        sessionId: String,
+        approvalId: String
+    ) -> String {
+        "\(prefix)-approval-\(serverId)-\(sessionId)-\(approvalId)"
     }
 
     public func configure(isDemoMode: Bool) {
@@ -38,12 +75,12 @@ public final class NotificationActionManager: NSObject, UNUserNotificationCenter
         let allowOnce = UNNotificationAction(
             identifier: Self.actionAllowOnce,
             title: "允许一次",
-            options: []
+            options: [.authenticationRequired]
         )
         let allowSession = UNNotificationAction(
             identifier: Self.actionAllowSession,
             title: "本会话允许",
-            options: []
+            options: [.authenticationRequired]
         )
         let deny = UNNotificationAction(
             identifier: Self.actionDeny,
@@ -106,8 +143,7 @@ public final class NotificationActionManager: NSObject, UNUserNotificationCenter
     // MARK: - Posting Local Notifications
 
     public func postApprovalNotification(
-        approvalId: String,
-        sessionId: String,
+        context: ApprovalNotificationContext,
         sessionTitle: String,
         commandSummary: String
     ) {
@@ -121,13 +157,26 @@ public final class NotificationActionManager: NSObject, UNUserNotificationCenter
             content.body = commandSummary.isEmpty ? "Agent 请求执行受保护操作，长按或下拉通知可直接处理。" : commandSummary
             content.sound = .default
             content.categoryIdentifier = Self.approvalCategoryId
-            content.userInfo = [
+            var info: [String: Any] = [
                 "kind": "approval",
-                "approval_id": approvalId,
-                "session_id": sessionId
+                "server_id": context.serverId,
+                "profile_name": context.profileName,
+                "session_id": context.sessionId,
+                "approval_id": context.approvalId,
+                "choices": context.choices,
+                "is_canonical": context.isCanonical
             ]
+            if let gen = context.executionGeneration {
+                info["execution_generation"] = gen
+            }
+            content.userInfo = info
             let req = UNNotificationRequest(
-                identifier: "\(prefix)-approval-\(approvalId)",
+                identifier: Self.makeApprovalIdentifier(
+                    prefix: prefix,
+                    serverId: context.serverId,
+                    sessionId: context.sessionId,
+                    approvalId: context.approvalId
+                ),
                 content: content,
                 trigger: nil
             )
@@ -135,7 +184,7 @@ public final class NotificationActionManager: NSObject, UNUserNotificationCenter
         }
     }
 
-    public func postCompletionNotification(sessionId: String, sessionTitle: String, preview: String) {
+    public func postCompletionNotification(serverId: String, sessionId: String, sessionTitle: String, preview: String) {
         guard !isDemoMode else { return }
         let identity = AgentAppIdentity.current
         Task {
@@ -149,10 +198,11 @@ public final class NotificationActionManager: NSObject, UNUserNotificationCenter
             content.categoryIdentifier = Self.completionCategoryId
             content.userInfo = [
                 "kind": "complete",
+                "server_id": serverId,
                 "session_id": sessionId
             ]
             let req = UNNotificationRequest(
-                identifier: "\(identity.notificationPrefix)-complete-\(sessionId)",
+                identifier: "\(identity.notificationPrefix)-complete-\(serverId)-\(sessionId)",
                 content: content,
                 trigger: nil
             )
@@ -160,11 +210,19 @@ public final class NotificationActionManager: NSObject, UNUserNotificationCenter
         }
     }
 
-    public func clearPendingApprovalNotification(approvalId: String) {
+    public func clearPendingApprovalNotification(
+        approvalId: String,
+        serverId: String? = nil,
+        sessionId: String? = nil
+    ) {
         guard !isDemoMode else { return }
-        let id = "\(AgentAppIdentity.current.notificationPrefix)-approval-\(approvalId)"
-        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [id])
-        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [id])
+        let prefix = AgentAppIdentity.current.notificationPrefix
+        var ids = ["\(prefix)-approval-\(approvalId)"]
+        if let srv = serverId, let sid = sessionId {
+            ids.append(Self.makeApprovalIdentifier(prefix: prefix, serverId: srv, sessionId: sid, approvalId: approvalId))
+        }
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ids)
+        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ids)
     }
 
     private func isAuthorized() async -> Bool {
@@ -193,8 +251,13 @@ public final class NotificationActionManager: NSObject, UNUserNotificationCenter
         let userInfo = response.notification.request.content.userInfo
         let actionId = response.actionIdentifier
         let kind = userInfo["kind"] as? String ?? ""
+        let serverId = userInfo["server_id"] as? String ?? ""
+        let profileName = userInfo["profile_name"] as? String ?? ""
         let sessionId = userInfo["session_id"] as? String ?? ""
         let approvalId = userInfo["approval_id"] as? String ?? ""
+        let execGen = userInfo["execution_generation"] as? Int
+        let choices = (userInfo["choices"] as? [String]) ?? []
+        let isCanonical = (userInfo["is_canonical"] as? Bool) ?? false
 
         Task { @MainActor in
             defer { completionHandler() }
@@ -207,12 +270,21 @@ public final class NotificationActionManager: NSObject, UNUserNotificationCenter
                 default: choice = nil
                 }
                 if let choice = choice {
-                    await self.onApprovalAction?(approvalId, sessionId, choice)
+                    let ctx = ApprovalNotificationContext(
+                        serverId: serverId,
+                        profileName: profileName,
+                        sessionId: sessionId,
+                        approvalId: approvalId,
+                        executionGeneration: execGen,
+                        choices: choices,
+                        isCanonical: isCanonical
+                    )
+                    await self.onApprovalAction?(ctx, choice)
                     return
                 }
             }
             if actionId == UNNotificationDefaultActionIdentifier, !sessionId.isEmpty {
-                await self.onOpenSession?(sessionId)
+                await self.onOpenSession?(serverId.isEmpty ? nil : serverId, sessionId)
             }
         }
     }

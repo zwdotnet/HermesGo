@@ -10,6 +10,7 @@ final class SessionSyncCoordinator {
     private weak var store: AppStore?
 
     private(set) var hasLoadedArchivedOnce: Bool = false
+    private(set) var activeConversationContextId: UUID = UUID()
     private var pendingSessionsRefresh: Bool = false
     private var pendingIncludeArchived: Bool = false
     private var sessionsRefreshDebounceTask: Task<Void, Never>?
@@ -27,6 +28,7 @@ final class SessionSyncCoordinator {
 
     func resetOnServerSwitch() {
         hasLoadedArchivedOnce = false
+        activeConversationContextId = UUID()
     }
 
     func resetOnDisconnect() {
@@ -35,6 +37,7 @@ final class SessionSyncCoordinator {
         anchorPersistDebounceTask?.cancel()
         anchorPersistDebounceTask = nil
         cancelInFlightAttachTasks()
+        store?.promptPipeline.resetInFlightSessionCreation()
         hasLoadedArchivedOnce = false
         pendingSessionsRefresh = false
         pendingIncludeArchived = false
@@ -64,7 +67,11 @@ final class SessionSyncCoordinator {
                 store.sessionList.selectedSessionId = lastSessionId
                 let uiState = LocalCacheDatabase.shared.loadSessionUIStateSync(serverId: serverId, sessionId: lastSessionId)
                 if let msgs = cachedMsgs {
-                    store.timeline.messages = mergeOutboxEntries(into: msgs, sessionId: lastSessionId)
+                    store.timeline.messages = mergeOutboxEntries(
+                        into: msgs,
+                        sessionId: lastSessionId,
+                        allowDeliveryPurge: false
+                    )
                     store.timeline.updateTurnCount()
                 }
                 store.timeline.oldestCursor = uiState?.oldestCursor
@@ -93,7 +100,7 @@ final class SessionSyncCoordinator {
         }
 
         // Recover any unconfirmed/failed first-turn prompts sent on an unsaved new session (`"__new__"`)
-        let orphanNewSessionOutbox = mergeOutboxEntries(into: [], sessionId: "__new__")
+        let orphanNewSessionOutbox = mergeOutboxEntries(into: [], sessionId: "__new__", allowDeliveryPurge: false)
         if !orphanNewSessionOutbox.isEmpty {
             store.timeline.messages = orphanNewSessionOutbox
             store.timeline.updateTurnCount()
@@ -236,10 +243,15 @@ final class SessionSyncCoordinator {
 
     func refreshTranscriptForCurrentSession(sessionId: String, onlyIfPinned: Bool) async {
         guard let store = store else { return }
+        let expectedServerKey = store.connection.activeServerKey
+        let expectedContextId = activeConversationContextId
         do {
             let page = try await store.backend.fetchMessagesPage(sessionId: sessionId, limit: 60, beforeCursor: nil, offset: 0)
-            guard store.sessionList.selectedSessionId == sessionId, store.timeline.lastStreamMessageId == nil else { return }
-            let mergedLatest = mergeOutboxEntries(into: page.messages, sessionId: sessionId)
+            guard store.connection.activeServerKey == expectedServerKey,
+                  activeConversationContextId == expectedContextId,
+                  store.sessionList.selectedSessionId == sessionId,
+                  store.timeline.lastStreamMessageId == nil else { return }
+            let mergedLatest = mergeOutboxEntries(into: page.messages, sessionId: sessionId, allowDeliveryPurge: true)
             let combined = preserveAlreadyLoadedOlderPrefix(existing: store.timeline.messages, freshLatest: mergedLatest)
             let serverId = store.connection.activeServerKey
             store.timeline.persistMessages(combined, serverId: serverId, sessionId: sessionId)
@@ -288,23 +300,33 @@ final class SessionSyncCoordinator {
             || old.last?.durationSeconds != new.last?.durationSeconds
     }
 
-    /// Determines whether an unconfirmed `OutboxEntry` has already been committed to the server transcript.
-    /// Matches either explicit `submission_id` or a user message recorded at/after `entry.createdAt - 3s`
-    /// with identical normalized text and attachment count (preventing older identical short replies like "继续"
-    /// from falsely deleting a newer unsent message).
+    /// Authoritatively confirms delivery ONLY when a confirmed server message carries the exact `submission_id`.
+    /// Prevents local cached failed copies or ambiguous same-text messages from silently purging persistent outbox records.
     static func isOutboxEntryDelivered(_ entry: OutboxEntry, in serverMessages: [ChatMessage]) -> Bool {
-        if serverMessages.contains(where: { $0.submissionId != nil && $0.submissionId == entry.submissionId }) {
-            return true
+        serverMessages.contains { msg in
+            msg.sendStatus == nil
+                && msg.submissionId != nil
+                && msg.submissionId == entry.submissionId
         }
+    }
+
+    /// Detects whether the server transcript contains a recent confirmed user message with identical text and
+    /// attachment count within `[entry.createdAt - 3s, entry.createdAt + 45s]` when `submission_id` is absent.
+    /// Such entries are surfaced as `.unconfirmed` ("待核对") rather than silently deleted.
+    static func hasAmbiguousSameTextMatch(_ entry: OutboxEntry, in serverMessages: [ChatMessage]) -> Bool {
         let trimmedEntry = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let expectedTexts: Set<String> = trimmedEntry.isEmpty
             ? ["", "请查看我发送的图片"]
             : [trimmedEntry]
         let minAllowedTimestamp = entry.createdAt - 3.0
+        let maxAllowedTimestamp = entry.createdAt + 45.0
 
         return serverMessages.suffix(16).contains { msg in
-            guard msg.role == .user else { return false }
-            guard msg.timestamp.timeIntervalSince1970 >= minAllowedTimestamp else { return false }
+            guard msg.role == .user,
+                  msg.sendStatus == nil,
+                  msg.hasAuthoritativeTimestamp else { return false }
+            let ts = msg.timestamp.timeIntervalSince1970
+            guard ts >= minAllowedTimestamp && ts <= maxAllowedTimestamp else { return false }
             let msgText = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard expectedTexts.contains(msgText) else { return false }
             if !entry.attachments.isEmpty && msg.images.count != entry.attachments.count {
@@ -314,26 +336,50 @@ final class SessionSyncCoordinator {
         }
     }
 
-    func mergeOutboxEntries(into serverMessages: [ChatMessage], sessionId: String) -> [ChatMessage] {
+    func mergeOutboxEntries(
+        into serverMessages: [ChatMessage],
+        sessionId: String,
+        allowDeliveryPurge: Bool = true
+    ) -> [ChatMessage] {
         guard let store = store else { return serverMessages }
         let pending = LocalDraftOutboxStore.shared.entries(forServer: store.connection.activeServerId, sessionId: sessionId)
         guard !pending.isEmpty else { return serverMessages }
         var combined = serverMessages
         for entry in pending {
-            if Self.isOutboxEntryDelivered(entry, in: serverMessages) {
+            if allowDeliveryPurge && Self.isOutboxEntryDelivered(entry, in: serverMessages) {
                 LocalDraftOutboxStore.shared.removeOutboxEntry(id: entry.id)
                 continue
             }
             if combined.contains(where: { $0.id == entry.id || ($0.submissionId != nil && $0.submissionId == entry.submissionId) }) {
                 continue
             }
+            let ambiguousMatch = allowDeliveryPurge && Self.hasAmbiguousSameTextMatch(entry, in: serverMessages)
+            let resolvedStatus: MessageSendStatus
+            let resolvedDetail: String?
+            if ambiguousMatch {
+                resolvedStatus = .unconfirmed
+                resolvedDetail = "服务端已有同文消息，请核对是否已送达（点移除可忽略，点重试幂等重发）"
+                LocalDraftOutboxStore.shared.markUnconfirmed(id: entry.id, detail: resolvedDetail)
+            } else {
+                switch entry.state {
+                case .sending:
+                    resolvedStatus = .sending
+                    resolvedDetail = entry.lastError
+                case .unconfirmed:
+                    resolvedStatus = .unconfirmed
+                    resolvedDetail = entry.lastError ?? "发送结果待核对，可点击重试幂等重发"
+                case .failed:
+                    resolvedStatus = .failed
+                    resolvedDetail = entry.lastError
+                }
+            }
             combined.append(ChatMessage(
                 id: entry.id,
                 role: .user,
                 text: entry.text,
                 timestamp: Date(timeIntervalSince1970: entry.createdAt),
-                sendStatus: entry.state == .sending ? .sending : .failed,
-                sendStatusDetail: entry.lastError,
+                sendStatus: resolvedStatus,
+                sendStatusDetail: resolvedDetail,
                 submissionId: entry.submissionId,
                 attachmentRefs: entry.attachments
             ))
@@ -404,6 +450,9 @@ final class SessionSyncCoordinator {
         store.composer.flushCurrentDraftImmediately()
         store.composer.speechInput.stopRecording()
         store.streamEngine.stopStreamWatchdog()
+        cancelInFlightAttachTasks()
+        store.promptPipeline.resetInFlightSessionCreation()
+        activeConversationContextId = UUID()
         sessionOpenToken &+= 1
         store.navigation.activeOverlay = .none
         withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.88)) {
@@ -414,7 +463,7 @@ final class SessionSyncCoordinator {
             model: store.modelConfig.currentModel,
             provider: store.modelConfig.currentProvider
         )
-        let orphanNewOutbox = mergeOutboxEntries(into: [], sessionId: "__new__")
+        let orphanNewOutbox = mergeOutboxEntries(into: [], sessionId: "__new__", allowDeliveryPurge: false)
         if !orphanNewOutbox.isEmpty {
             store.timeline.messages = orphanNewOutbox
             store.timeline.updateTurnCount()
@@ -427,6 +476,18 @@ final class SessionSyncCoordinator {
         store.composer.updateDraftContext(serverId: store.connection.activeServerId, sessionId: nil, restoreSaved: true)
     }
 
+    func openSessionFromNotification(serverId: String?, sessionId: String) async {
+        guard let store = store else { return }
+        if let serverId = serverId,
+           !serverId.isEmpty,
+           serverId != store.connection.activeServerKey,
+           let targetServer = store.connection.servers.first(where: { $0.id.uuidString == serverId }),
+           !store.isDemoMode {
+            await store.connect(to: targetServer, userInitiated: true, silentToast: true)
+        }
+        await openSession(id: sessionId)
+    }
+
     func openSession(id: String) async {
         guard let store = store else { return }
         let isSameSession = (store.sessionList.selectedSessionId == id && !store.timeline.messages.isEmpty)
@@ -435,9 +496,13 @@ final class SessionSyncCoordinator {
             store.composer.speechInput.stopRecording()
             store.timeline.discardPendingStreamDeltas()
             store.streamEngine.stopStreamWatchdog()
+            cancelInFlightAttachTasks()
+            store.promptPipeline.resetInFlightSessionCreation()
+            activeConversationContextId = UUID()
         }
         sessionOpenToken &+= 1
         let myToken = sessionOpenToken
+        let myContextId = activeConversationContextId
 
         store.navigation.activeOverlay = .none
         withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.88)) {
@@ -456,6 +521,10 @@ final class SessionSyncCoordinator {
             store.timeline.activeExecutionGeneration = 0
             store.timeline.pendingApprovals = []
             store.timeline.pendingClarifies = []
+            store.timeline.submittingApprovalIds = []
+            store.timeline.submittingClarifyIds = []
+            store.timeline.approvalErrors = [:]
+            store.timeline.clarifyErrors = [:]
             store.timeline.statusLine = nil
             store.timeline.lastStreamMessageId = nil
             store.timeline.hasMoreHistory = false
@@ -494,7 +563,7 @@ final class SessionSyncCoordinator {
 
         if let cached = cached {
             if !isSameSession {
-                store.timeline.messages = mergeOutboxEntries(into: cached, sessionId: id)
+                store.timeline.messages = mergeOutboxEntries(into: cached, sessionId: id, allowDeliveryPurge: false)
                 store.timeline.updateTurnCount()
                 store.timeline.oldestCursor = savedUIState?.oldestCursor
                 store.timeline.hasMoreHistory = savedUIState?.hasMoreRemote ?? false
@@ -524,9 +593,11 @@ final class SessionSyncCoordinator {
         do {
             let page = try await store.backend.fetchMessagesPage(sessionId: id, limit: 60, beforeCursor: nil, offset: 0)
             guard sessionOpenToken == myToken,
+                  activeConversationContextId == myContextId,
+                  store.connection.activeServerKey == serverId,
                   store.sessionList.selectedSessionId == id,
                   store.timeline.lastStreamMessageId == nil else { return }
-            let loaded = mergeOutboxEntries(into: page.messages, sessionId: id)
+            let loaded = mergeOutboxEntries(into: page.messages, sessionId: id, allowDeliveryPurge: true)
             let combined = cached != nil ? preserveAlreadyLoadedOlderPrefix(existing: store.timeline.messages, freshLatest: loaded) : loaded
             let elapsed = max(1, Int((Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000.0).rounded()))
             store.timeline.persistMessages(combined, serverId: serverId, sessionId: id)
@@ -617,24 +688,38 @@ final class SessionSyncCoordinator {
     @discardableResult
     func attachRuntimeSession(storedId: String, showError: Bool) async -> String? {
         guard let store = store, store.backend.isConnected else { return nil }
-        if let existingTask = inFlightAttachTasks[storedId] {
+        let expectedServerKey = store.connection.activeServerKey
+        let expectedContextId = activeConversationContextId
+        let taskKey = "\(expectedServerKey)::\(storedId)"
+
+        if let existingTask = inFlightAttachTasks[taskKey] {
             let result = await existingTask.value
+            guard store.connection.activeServerKey == expectedServerKey,
+                  activeConversationContextId == expectedContextId,
+                  store.sessionList.selectedSessionId == storedId else {
+                return nil
+            }
             if result == nil && showError {
                 store.showToast("恢复会话失败，请稍后重试")
             }
             return result
         }
+        let targetBackend = store.backend
+        let targetProfileName = store.connection.activeServer?.profileName
         let task = Task<String?, Never> { [weak self] in
             guard let self = self, let store = self.store else { return nil }
-            defer { self.inFlightAttachTasks.removeValue(forKey: storedId) }
+            defer { self.inFlightAttachTasks.removeValue(forKey: taskKey) }
             do {
-                let res = try await store.backend.resumeSession(
+                let res = try await targetBackend.resumeSession(
                     sessionId: storedId,
-                    profileName: store.connection.activeServer?.profileName,
+                    profileName: targetProfileName,
                     timeoutSeconds: 30
                 )
+                // Strictly verify the user is STILL viewing `storedId` (never hijack an unsaved new session where selectedSessionId == nil)
                 guard !Task.isCancelled,
-                      store.sessionList.selectedSessionId == storedId || store.sessionList.selectedSessionId == nil else {
+                      store.connection.activeServerKey == expectedServerKey,
+                      self.activeConversationContextId == expectedContextId,
+                      store.sessionList.selectedSessionId == storedId else {
                     return nil
                 }
                 store.timeline.activeRuntimeSessionId = res.runtimeSessionId
@@ -649,7 +734,7 @@ final class SessionSyncCoordinator {
                             store.timeline.activeTurnStartedAt = store.streamEngine.resolveActiveTurnStart(for: storedId)
                         }
                         store.streamEngine.startStreamWatchdogIfNeeded()
-                    } else {
+                    } else if !store.timeline.isAwaitingInteractiveInput {
                         store.timeline.flushPendingStreamDeltas()
                         if let idx = store.timeline.currentStreamingMessageIndex() {
                             store.timeline.messages[idx].isStreaming = false
@@ -665,15 +750,19 @@ final class SessionSyncCoordinator {
                 for p in res.prompts { store.streamEngine.ingestCanonicalPendingPrompt(p, sessionId: res.runtimeSessionId) }
                 return res.runtimeSessionId
             } catch {
-                store.timeline.activeRuntimeSessionId = nil
-                AppLogger.shared.error("Session", "attach/resume failed sid=\(storedId.prefix(16)): \(error.localizedDescription)")
-                if showError {
-                    store.showToast("恢复会话失败: \(error.localizedDescription)")
+                if store.connection.activeServerKey == expectedServerKey,
+                   self.activeConversationContextId == expectedContextId,
+                   store.sessionList.selectedSessionId == storedId {
+                    store.timeline.activeRuntimeSessionId = nil
+                    if showError {
+                        store.showToast("恢复会话失败: \(error.localizedDescription)")
+                    }
                 }
+                AppLogger.shared.error("Session", "attach/resume failed sid=\(storedId.prefix(16)): \(error.localizedDescription)")
                 return nil
             }
         }
-        inFlightAttachTasks[storedId] = task
+        inFlightAttachTasks[taskKey] = task
         return await task.value
     }
 
@@ -820,16 +909,19 @@ final class SessionSyncCoordinator {
             store.showToast("当前会话尚未保存，发送消息后可创建分支")
             return
         }
+        let targetMessageId = message.id
+        let expectedServerKey = store.connection.activeServerKey
+        let expectedContextId = activeConversationContextId
         let parentSession = store.sessionList.selectedSession
         let parentTitle = parentSession?.displayTitle ?? "对话"
 
-        guard let msgIndex = store.timeline.messages.firstIndex(where: { $0.id == message.id }) else {
+        guard let initialIndex = store.timeline.messages.firstIndex(where: { $0.id == targetMessageId }) else {
             store.showToast("未找到目标消息节点")
             return
         }
-        let prefixSlice = Array(store.timeline.messages.prefix(msgIndex + 1))
 
         if store.isDemoMode {
+            let prefixSlice = Array(store.timeline.messages.prefix(initialIndex + 1))
             let newId = "demo-branch-\(UUID().uuidString.prefix(6))"
             let forked = store.sessionList.insertOptimisticSession(
                 id: newId,
@@ -841,6 +933,7 @@ final class SessionSyncCoordinator {
                 running: false,
                 serverId: store.connection.activeServerKey
             )
+            activeConversationContextId = UUID()
             store.sessionList.selectedSessionId = forked.id
             store.timeline.messages = prefixSlice
             store.timeline.updateTurnCount()
@@ -858,42 +951,86 @@ final class SessionSyncCoordinator {
             return
         }
 
-        var throughRowId = store.timeline.messages[msgIndex].historyRowId
+        // Re-verify parent context and re-locate the target node by stable ID after async reconnect
+        guard store.connection.activeServerKey == expectedServerKey,
+              activeConversationContextId == expectedContextId,
+              store.sessionList.selectedSessionId == parentId,
+              let postConnectIdx = store.timeline.messages.firstIndex(where: { $0.id == targetMessageId }) else {
+            store.showToast("会话已切换或历史已更新，请重新选择分支节点")
+            return
+        }
+
+        var throughRowId = store.timeline.messages[postConnectIdx].historyRowId
         if throughRowId == nil {
             if let page = try? await store.backend.fetchMessagesPage(sessionId: parentId, limit: 60, beforeCursor: nil, offset: 0) {
-                let targetText = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if let exact = page.messages.first(where: { $0.id == message.id }), let rid = exact.historyRowId {
+                guard store.connection.activeServerKey == expectedServerKey,
+                      activeConversationContextId == expectedContextId,
+                      store.sessionList.selectedSessionId == parentId,
+                      let refreshedIdx = store.timeline.messages.firstIndex(where: { $0.id == targetMessageId }) else {
+                    return
+                }
+                let currentTarget = store.timeline.messages[refreshedIdx]
+                let targetText = currentTarget.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let exact = page.messages.first(where: {
+                    $0.id == targetMessageId
+                        || ($0.submissionId != nil && $0.submissionId == currentTarget.submissionId)
+                }), let rid = exact.historyRowId {
                     throughRowId = rid
-                } else if !targetText.isEmpty,
-                          let matched = page.messages.last(where: {
-                              $0.role == message.role
-                                  && $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == targetText
-                          }),
-                          let rid = matched.historyRowId {
-                    throughRowId = rid
+                } else if !targetText.isEmpty {
+                    // Forbid guessing when identical replies (e.g. "已完成") appear multiple times locally or remotely
+                    let remoteMatches = page.messages.filter {
+                        $0.role == currentTarget.role
+                            && $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == targetText
+                    }
+                    let localMatches = store.timeline.messages.filter {
+                        $0.role == currentTarget.role
+                            && $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == targetText
+                    }
+                    if remoteMatches.count == 1 && localMatches.count == 1,
+                       let rid = remoteMatches.first?.historyRowId {
+                        throughRowId = rid
+                    }
                 }
                 if let resolved = throughRowId,
-                   let idx = store.timeline.messages.firstIndex(where: { $0.id == message.id }) {
+                   let idx = store.timeline.messages.firstIndex(where: { $0.id == targetMessageId }) {
                     store.timeline.messages[idx].historyRowId = resolved
                 }
             }
         }
 
-        let lastConversationalId = store.timeline.messages.last(where: { $0.role == .user || $0.role == .assistant })?.id
-        let isLatestNode = (lastConversationalId == message.id)
-        if throughRowId == nil && !isLatestNode {
-            store.showToast("该消息节点尚未完成服务端持久化，请稍后再试")
+        guard store.connection.activeServerKey == expectedServerKey,
+              activeConversationContextId == expectedContextId,
+              store.sessionList.selectedSessionId == parentId,
+              let finalIdx = store.timeline.messages.firstIndex(where: { $0.id == targetMessageId }) else {
             return
         }
 
-        let visiblePrefixCount = prefixSlice.filter {
-            ($0.role == .user || $0.role == .assistant)
-                && (!$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !$0.images.isEmpty)
-        }.count
+        let lastConversationalId = store.timeline.messages.last(where: { $0.role == .user || $0.role == .assistant })?.id
+        let isLatestNode = (lastConversationalId == targetMessageId)
+        if throughRowId == nil && !isLatestNode {
+            store.showToast("尚未取得该节点的唯一行号（请下拉同步或避免同文歧义后再试）")
+            return
+        }
+
+        // Legacy `prefixMessageCount` is valid ONLY when the complete prefix from message #1 is loaded locally
+        let legacyPrefixCount: Int? = {
+            guard !isLatestNode, !store.timeline.hasMoreHistory else { return nil }
+            let prefixSlice = store.timeline.messages.prefix(finalIdx + 1)
+            let count = prefixSlice.filter {
+                ($0.role == .user || $0.role == .assistant)
+                    && (!$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !$0.images.isEmpty)
+            }.count
+            return max(1, count)
+        }()
 
         var runtimeId = store.timeline.activeRuntimeSessionId
         if runtimeId == nil || store.timeline.activeSessionRevision <= 0 {
             runtimeId = await attachRuntimeSession(storedId: parentId, showError: false)
+            guard store.connection.activeServerKey == expectedServerKey,
+                  activeConversationContextId == expectedContextId,
+                  store.sessionList.selectedSessionId == parentId else {
+                return
+            }
         }
 
         do {
@@ -901,14 +1038,15 @@ final class SessionSyncCoordinator {
                 sessionId: parentId,
                 runtimeSessionId: runtimeId,
                 throughMessageId: throughRowId,
-                prefixMessageCount: isLatestNode ? nil : max(1, visiblePrefixCount),
+                prefixMessageCount: legacyPrefixCount,
                 title: nil,
                 cwd: parentSession?.cwd ?? store.composer.selectedWorkspaceCwd,
                 expectedRevision: store.timeline.activeSessionRevision,
                 expectedGeneration: store.timeline.activeExecutionGeneration,
                 profileName: store.connection.activeServer?.profileName
             )
-            if let rev = result.parentRevision {
+            guard store.connection.activeServerKey == expectedServerKey else { return }
+            if store.sessionList.selectedSessionId == parentId, let rev = result.parentRevision {
                 store.timeline.activeSessionRevision = rev
             }
             store.sessionList.insertOptimisticSession(
@@ -919,10 +1057,12 @@ final class SessionSyncCoordinator {
                 model: parentSession?.model ?? store.modelConfig.currentModel,
                 parentSessionId: parentId,
                 running: false,
-                serverId: store.connection.activeServerKey
+                serverId: expectedServerKey
             )
             store.showToast("已从该节点创建分支会话")
-            await openSession(id: result.sessionId)
+            if activeConversationContextId == expectedContextId {
+                await openSession(id: result.sessionId)
+            }
             scheduleRefreshSessions(delayMs: 600)
         } catch {
             store.showToast("创建分支失败: \(error.localizedDescription)")

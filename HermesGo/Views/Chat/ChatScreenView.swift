@@ -771,6 +771,8 @@ private struct ChatMessageListSection: View {
                 }
                 h.combine(message.sendStatus?.rawValue)
                 h.combine(message.sendStatusDetail)
+                h.combine(message.canEditQueued)
+                h.combine(message.canCancelQueued)
                 h.combine(isBookmarked)
                 h.combine(isHighlighted)
 
@@ -909,20 +911,29 @@ private struct ChatMessageListSection: View {
         }
 
         for req in timeline.pendingApprovals {
+            let isSubmitting = timeline.submittingApprovalIds.contains(req.id)
+            let errText = timeline.approvalErrors[req.id]
             var ah = Hasher()
             ah.combine(themeSig)
             ah.combine(req.id)
             ah.combine(req.command)
             ah.combine(req.description)
             ah.combine(req.choices)
+            ah.combine(isSubmitting)
+            ah.combine(errText)
             rows.append(ChatListRowDescriptor(
                 id: "approval-\(req.id)",
                 contentSignature: ah.finalize(),
-                estimatedHeight: 170,
+                estimatedHeight: 170 + (errText == nil ? 0 : 28),
                 topSpacing: 22,
                 makeView: {
                     wrapCell(
-                        ApprovalCardView(request: req, theme: theme) { choice in
+                        ApprovalCardView(
+                            request: req,
+                            theme: theme,
+                            isSubmitting: isSubmitting,
+                            errorMessage: errText
+                        ) { choice in
                             Haptic.light()
                             Task { await store.respondApproval(req, choice: choice) }
                         }
@@ -932,11 +943,15 @@ private struct ChatMessageListSection: View {
         }
 
         for req in timeline.pendingClarifies {
+            let isSubmitting = timeline.submittingClarifyIds.contains(req.id)
+            let errText = timeline.clarifyErrors[req.id]
             var ch = Hasher()
             ch.combine(themeSig)
             ch.combine(req.id)
             ch.combine(req.questions.count)
-            var questionsHeight = 116
+            ch.combine(isSubmitting)
+            ch.combine(errText)
+            var questionsHeight = 116 + (errText == nil ? 0 : 28)
             for q in req.questions {
                 questionsHeight += 38 + max(1, q.choices.count) * 42
             }
@@ -948,7 +963,12 @@ private struct ChatMessageListSection: View {
                 topSpacing: 22,
                 makeView: {
                     wrapCell(
-                        ClarifyCardView(request: req, theme: theme) { answers in
+                        ClarifyCardView(
+                            request: req,
+                            theme: theme,
+                            isSubmitting: isSubmitting,
+                            errorMessage: errText
+                        ) { answers in
                             Haptic.light()
                             Task { await store.respondClarify(req, answers: answers) }
                         }
@@ -1336,6 +1356,14 @@ private struct ChatMessageListSection: View {
                         .foregroundColor(theme.dangerRed)
                         .lineLimit(2)
                         .multilineTextAlignment(.trailing)
+                case .unconfirmed:
+                    Image(systemName: "questionmark.circle")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(theme.warningAmber)
+                    Text(message.sendStatusDetail ?? "发送结果待核对，请核实后重试")
+                        .foregroundColor(theme.warningAmber)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.trailing)
                 }
             }
             .font(.system(size: 11.5))
@@ -1343,42 +1371,50 @@ private struct ChatMessageListSection: View {
             .accessibilityIdentifier("message_send_status_\(status.rawValue)")
 
             if status == .queued {
-                HStack(spacing: 8) {
-                    Button {
-                        Haptic.light()
-                        onEditQueuedMessage(message)
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "pencil")
-                                .font(.system(size: 10, weight: .semibold))
-                            Text("编辑")
-                                .font(.system(size: 12, weight: .medium))
+                let allowEdit = message.canEditQueued ?? true
+                let allowCancel = message.canCancelQueued ?? true
+                if allowEdit || allowCancel {
+                    HStack(spacing: 8) {
+                        if allowEdit {
+                            Button {
+                                Haptic.light()
+                                onEditQueuedMessage(message)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "pencil")
+                                        .font(.system(size: 10, weight: .semibold))
+                                    Text("编辑")
+                                        .font(.system(size: 12, weight: .medium))
+                                }
+                                .foregroundColor(theme.accent)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(Capsule().fill(theme.accentSoft))
+                                .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("edit_queued_message_button")
                         }
-                        .foregroundColor(theme.accent)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(Capsule().fill(theme.accentSoft))
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("edit_queued_message_button")
 
-                    Button {
-                        Haptic.light()
-                        Task { await store.cancelQueuedMessage(message) }
-                    } label: {
-                        Text("撤回")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundColor(theme.textSecondary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(Capsule().fill(theme.surfaceElevated))
-                            .contentShape(Capsule())
+                        if allowCancel {
+                            Button {
+                                Haptic.light()
+                                Task { await store.cancelQueuedMessage(message) }
+                            } label: {
+                                Text("撤回")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundColor(theme.textSecondary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 4)
+                                    .background(Capsule().fill(theme.surfaceElevated))
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("cancel_queued_message_button")
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("cancel_queued_message_button")
                 }
-            } else if status == .failed {
+            } else if status == .failed || status == .unconfirmed {
                 HStack(spacing: 8) {
                     Button {
                         Haptic.light()

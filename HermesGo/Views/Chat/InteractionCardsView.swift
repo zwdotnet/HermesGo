@@ -459,6 +459,8 @@ struct FullscreenImageViewer: View {
 struct ApprovalCardView: View {
     let request: PendingApprovalRequest
     let theme: AppTheme
+    var isSubmitting: Bool = false
+    var errorMessage: String? = nil
     let onDecide: (String) -> Void
 
     var body: some View {
@@ -471,6 +473,10 @@ struct ApprovalCardView: View {
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(theme.textPrimary)
                 Spacer()
+                if isSubmitting {
+                    ProgressView()
+                        .scaleEffect(0.72)
+                }
             }
 
             if !request.description.isEmpty {
@@ -496,6 +502,12 @@ struct ApprovalCardView: View {
                     .foregroundColor(theme.warningAmber)
             }
 
+            if let err = errorMessage, !err.isEmpty {
+                Text(err)
+                    .font(.system(size: 12))
+                    .foregroundColor(theme.dangerRed)
+            }
+
             HStack(spacing: 8) {
                 if request.choices.contains("deny") {
                     actionButton("拒绝", bg: theme.dangerRed.opacity(0.18), fg: theme.dangerRed) {
@@ -518,6 +530,8 @@ struct ApprovalCardView: View {
                     }
                 }
             }
+            .disabled(isSubmitting)
+            .opacity(isSubmitting ? 0.6 : 1.0)
         }
         .padding(14)
         .background(theme.surface)
@@ -561,6 +575,8 @@ struct ApprovalCardView: View {
 struct ClarifyCardView: View {
     let request: PendingClarifyRequest
     let theme: AppTheme
+    var isSubmitting: Bool = false
+    var errorMessage: String? = nil
     let onSubmit: ([String: String]) -> Void
     @State private var answers: [String: String] = [:]
     @State private var multiAnswers: [String: Set<String>] = [:]
@@ -655,18 +671,31 @@ struct ClarifyCardView: View {
                 }
             }
 
+            if let err = errorMessage, !err.isEmpty {
+                Text(err)
+                    .font(.system(size: 12))
+                    .foregroundColor(theme.dangerRed)
+            }
+
             Button {
                 onSubmit(buildSubmissionAnswers())
             } label: {
-                Text("提交回答")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundColor(.white)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                    .background(RoundedRectangle(cornerRadius: 10).fill(hasAnyAnswer ? theme.accent : theme.accent.opacity(0.45)))
+                HStack(spacing: 6) {
+                    if isSubmitting {
+                        ProgressView()
+                            .progressViewStyle(CircularProgressViewStyle(tint: .white))
+                            .scaleEffect(0.72)
+                    }
+                    Text(isSubmitting ? "正在提交…" : "提交回答")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundColor(.white)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .background(RoundedRectangle(cornerRadius: 10).fill((hasAnyAnswer && !isSubmitting) ? theme.accent : theme.accent.opacity(0.45)))
             }
             .buttonStyle(.plain)
-            .disabled(!hasAnyAnswer)
+            .disabled(!hasAnyAnswer || isSubmitting)
             .accessibilityIdentifier("clarify_submit_button")
         }
         .padding(14)

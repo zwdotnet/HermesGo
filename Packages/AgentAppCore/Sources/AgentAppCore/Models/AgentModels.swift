@@ -396,6 +396,13 @@ public enum MessageSendStatus: String, Equatable, Codable {
     case sending
     case queued
     case failed
+    case unconfirmed
+}
+
+public enum QueuedPromptIdKind: String, Codable, Equatable, Sendable {
+    case admission = "admission_id"
+    case input = "input_id"
+    case queue = "queue_id"
 }
 
 public struct ChatMessage: Identifiable, Equatable, Codable {
@@ -415,6 +422,12 @@ public struct ChatMessage: Identifiable, Equatable, Codable {
     public var sendStatusDetail: String?
     public var submissionId: String?
     public var admissionId: String?
+    public var admissionIdKind: QueuedPromptIdKind?
+    public var pendingEditSubmissionId: String?
+    public var pendingEditText: String?
+    public var canEditQueued: Bool?
+    public var canCancelQueued: Bool?
+    public var hasAuthoritativeTimestamp: Bool
     public var attachmentRefs: [OutboxAttachmentRef]
     /// Authoritative remote transcript row ID used for node-level branching when supported by the backend.
     public var historyRowId: Int?
@@ -422,7 +435,9 @@ public struct ChatMessage: Identifiable, Equatable, Codable {
     enum CodingKeys: String, CodingKey {
         case id, role, text, reasoning, toolCalls, timestamp
         case tokenCount, errorMessage, images, durationSeconds
-        case submissionId, admissionId, attachmentRefs, historyRowId
+        case submissionId, admissionId, admissionIdKind
+        case pendingEditSubmissionId, pendingEditText, canEditQueued, canCancelQueued
+        case hasAuthoritativeTimestamp, attachmentRefs, historyRowId
     }
 
     public init(
@@ -442,6 +457,12 @@ public struct ChatMessage: Identifiable, Equatable, Codable {
         sendStatusDetail: String? = nil,
         submissionId: String? = nil,
         admissionId: String? = nil,
+        admissionIdKind: QueuedPromptIdKind? = nil,
+        pendingEditSubmissionId: String? = nil,
+        pendingEditText: String? = nil,
+        canEditQueued: Bool? = nil,
+        canCancelQueued: Bool? = nil,
+        hasAuthoritativeTimestamp: Bool = true,
         attachmentRefs: [OutboxAttachmentRef] = [],
         historyRowId: Int? = nil
     ) {
@@ -461,6 +482,12 @@ public struct ChatMessage: Identifiable, Equatable, Codable {
         self.sendStatusDetail = sendStatusDetail
         self.submissionId = submissionId
         self.admissionId = admissionId
+        self.admissionIdKind = admissionIdKind
+        self.pendingEditSubmissionId = pendingEditSubmissionId
+        self.pendingEditText = pendingEditText
+        self.canEditQueued = canEditQueued
+        self.canCancelQueued = canCancelQueued
+        self.hasAuthoritativeTimestamp = hasAuthoritativeTimestamp
         self.attachmentRefs = attachmentRefs
         self.historyRowId = historyRowId
     }
@@ -483,6 +510,12 @@ public struct ChatMessage: Identifiable, Equatable, Codable {
         self.sendStatusDetail = nil
         self.submissionId = try c.decodeIfPresent(String.self, forKey: .submissionId)
         self.admissionId = try c.decodeIfPresent(String.self, forKey: .admissionId)
+        self.admissionIdKind = try c.decodeIfPresent(QueuedPromptIdKind.self, forKey: .admissionIdKind)
+        self.pendingEditSubmissionId = try c.decodeIfPresent(String.self, forKey: .pendingEditSubmissionId)
+        self.pendingEditText = try c.decodeIfPresent(String.self, forKey: .pendingEditText)
+        self.canEditQueued = try c.decodeIfPresent(Bool.self, forKey: .canEditQueued)
+        self.canCancelQueued = try c.decodeIfPresent(Bool.self, forKey: .canCancelQueued)
+        self.hasAuthoritativeTimestamp = try c.decodeIfPresent(Bool.self, forKey: .hasAuthoritativeTimestamp) ?? true
         self.attachmentRefs = try c.decodeIfPresent([OutboxAttachmentRef].self, forKey: .attachmentRefs) ?? []
         self.historyRowId = try c.decodeIfPresent(Int.self, forKey: .historyRowId)
     }
@@ -501,6 +534,14 @@ public struct ChatMessage: Identifiable, Equatable, Codable {
         try c.encodeIfPresent(durationSeconds, forKey: .durationSeconds)
         try c.encodeIfPresent(submissionId, forKey: .submissionId)
         try c.encodeIfPresent(admissionId, forKey: .admissionId)
+        try c.encodeIfPresent(admissionIdKind, forKey: .admissionIdKind)
+        try c.encodeIfPresent(pendingEditSubmissionId, forKey: .pendingEditSubmissionId)
+        try c.encodeIfPresent(pendingEditText, forKey: .pendingEditText)
+        try c.encodeIfPresent(canEditQueued, forKey: .canEditQueued)
+        try c.encodeIfPresent(canCancelQueued, forKey: .canCancelQueued)
+        if !hasAuthoritativeTimestamp {
+            try c.encode(hasAuthoritativeTimestamp, forKey: .hasAuthoritativeTimestamp)
+        }
         try c.encode(attachmentRefs, forKey: .attachmentRefs)
         try c.encodeIfPresent(historyRowId, forKey: .historyRowId)
     }
@@ -547,12 +588,23 @@ public struct SessionForkResult {
 public struct PromptSubmitResult {
     public let status: String
     public let admissionId: String?
+    public let admissionIdKind: QueuedPromptIdKind?
+    public let outcome: String?
     public let revision: Int?
     public let executionGeneration: Int?
 
-    public init(status: String, admissionId: String?, revision: Int?, executionGeneration: Int?) {
+    public init(
+        status: String,
+        admissionId: String?,
+        admissionIdKind: QueuedPromptIdKind? = nil,
+        outcome: String? = nil,
+        revision: Int?,
+        executionGeneration: Int?
+    ) {
         self.status = status
         self.admissionId = admissionId
+        self.admissionIdKind = admissionIdKind
+        self.outcome = outcome
         self.revision = revision
         self.executionGeneration = executionGeneration
     }
@@ -560,14 +612,47 @@ public struct PromptSubmitResult {
     public var isQueued: Bool {
         status.lowercased() == "queued"
     }
+
+    public var isConfirmedAccepted: Bool {
+        let s = status.lowercased()
+        if s == "accepted" || s == "started" || s == "running" || s == "completed" || s == "queued" {
+            return true
+        }
+        if s == "terminal" {
+            let o = (outcome ?? "").lowercased()
+            return o == "completed" || o == "succeeded" || o == "ok"
+        }
+        return false
+    }
+
+    public var isTerminalFailure: Bool {
+        let s = status.lowercased()
+        if s == "rejected" || s == "failed" || s == "error" {
+            return true
+        }
+        if s == "terminal" {
+            let o = (outcome ?? "").lowercased()
+            return o == "failed" || o == "rejected" || o == "error" || o == "cancelled" || o == "canceled"
+        }
+        return false
+    }
 }
 
 public struct QueuedPromptReplaceResult {
     public let newAdmissionId: String?
+    public let newAdmissionIdKind: QueuedPromptIdKind?
+    public let submissionId: String?
     public let text: String
 
-    public init(newAdmissionId: String?, text: String) {
+    public init(
+        newAdmissionId: String?,
+        newAdmissionIdKind: QueuedPromptIdKind? = nil,
+        submissionId: String? = nil,
+        text: String
+    ) {
         self.newAdmissionId = newAdmissionId
+        self.newAdmissionIdKind = newAdmissionIdKind
+        self.submissionId = submissionId
         self.text = text
     }
 }
@@ -827,6 +912,9 @@ public struct PendingApprovalRequest: Identifiable, Equatable {
     public let host: String?
     public let risk: String?
     public let choices: [String]
+    public var serverId: String?
+    public var profileName: String?
+    public var connectionEpoch: UInt64?
 
     public init(
         id: String,
@@ -840,7 +928,10 @@ public struct PendingApprovalRequest: Identifiable, Equatable {
         path: String?,
         host: String?,
         risk: String?,
-        choices: [String]
+        choices: [String],
+        serverId: String? = nil,
+        profileName: String? = nil,
+        connectionEpoch: UInt64? = nil
     ) {
         self.id = id
         self.rpcId = rpcId
@@ -854,6 +945,9 @@ public struct PendingApprovalRequest: Identifiable, Equatable {
         self.host = host
         self.risk = risk
         self.choices = choices
+        self.serverId = serverId
+        self.profileName = profileName
+        self.connectionEpoch = connectionEpoch
     }
 }
 
@@ -880,6 +974,8 @@ public struct PendingClarifyRequest: Identifiable, Equatable {
     public let executionGeneration: Int?
     public let sessionId: String
     public let questions: [ClarifyQuestionItem]
+    public var serverId: String?
+    public var connectionEpoch: UInt64?
 
     public init(
         id: String,
@@ -887,7 +983,9 @@ public struct PendingClarifyRequest: Identifiable, Equatable {
         promptId: String?,
         executionGeneration: Int?,
         sessionId: String,
-        questions: [ClarifyQuestionItem]
+        questions: [ClarifyQuestionItem],
+        serverId: String? = nil,
+        connectionEpoch: UInt64? = nil
     ) {
         self.id = id
         self.rpcId = rpcId
@@ -895,6 +993,8 @@ public struct PendingClarifyRequest: Identifiable, Equatable {
         self.executionGeneration = executionGeneration
         self.sessionId = sessionId
         self.questions = questions
+        self.serverId = serverId
+        self.connectionEpoch = connectionEpoch
     }
 }
 

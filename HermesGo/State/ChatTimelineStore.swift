@@ -24,7 +24,15 @@ final class ChatTimelineStore: ObservableObject {
     @Published var usage: SessionUsage = SessionUsage()
     @Published var pendingApprovals: [PendingApprovalRequest] = []
     @Published var pendingClarifies: [PendingClarifyRequest] = []
+    @Published var submittingApprovalIds: Set<String> = []
+    @Published var submittingClarifyIds: Set<String> = []
+    @Published var approvalErrors: [String: String] = [:]
+    @Published var clarifyErrors: [String: String] = [:]
     @Published var isLoadingMessages: Bool = false
+
+    var isAwaitingInteractiveInput: Bool {
+        !pendingApprovals.isEmpty || !pendingClarifies.isEmpty
+    }
 
     // Upward pagination UI state
     @Published var hasMoreHistory: Bool = false
@@ -118,11 +126,12 @@ final class ChatTimelineStore: ObservableObject {
 
     func persistMessages(_ msgs: [ChatMessage], serverId: String, sessionId: String) {
         let memKey = Self.memoryCacheKey(serverId: serverId, sessionId: sessionId)
-        storeInMemoryCache(msgs, forKey: memKey)
+        let confirmedOnly = msgs.filter {
+            $0.sendStatus != .sending && $0.sendStatus != .failed && $0.sendStatus != .unconfirmed
+        }
+        storeInMemoryCache(confirmedOnly, forKey: memKey)
         guard !isDemoMode else { return }
-        let rows = msgs
-            .filter { $0.sendStatus != .sending && $0.sendStatus != .failed }
-            .map { (id: $0.id, value: $0) }
+        let rows = confirmedOnly.map { (id: $0.id, value: $0) }
         LocalCacheDatabase.shared.saveMessages(rows, serverId: serverId, sessionId: sessionId)
     }
 
@@ -325,6 +334,10 @@ final class ChatTimelineStore: ObservableObject {
         statusLine = nil
         pendingApprovals = []
         pendingClarifies = []
+        submittingApprovalIds = []
+        submittingClarifyIds = []
+        approvalErrors = [:]
+        clarifyErrors = [:]
         lastStreamMessageId = nil
         isLoadingMessages = false
         hasMoreHistory = false

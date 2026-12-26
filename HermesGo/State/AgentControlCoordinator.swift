@@ -6,6 +6,7 @@ import Foundation
 @MainActor
 final class AgentControlCoordinator {
     private weak var store: AppStore?
+    private var modelSelectionToken: UInt64 = 0
 
     func attach(to store: AppStore) {
         self.store = store
@@ -34,7 +35,10 @@ final class AgentControlCoordinator {
         }
     }
 
-    func handleBackgroundNotificationApproval(approvalId: String, sessionId: String, choice: String) async {
+    func handleBackgroundNotificationApproval(
+        context: ApprovalNotificationContext,
+        choice: String
+    ) async {
         guard let store = store else { return }
         NotificationActionManager.shared.beginBackgroundGraceTask(reason: "AgentApprovalReply")
         defer {
@@ -42,28 +46,143 @@ final class AgentControlCoordinator {
                 NotificationActionManager.shared.endBackgroundGraceTask()
             }
         }
+
+        // 1. Validate that the selected quick-action is explicitly permitted for this approval request
+        if !context.choices.isEmpty && !context.choices.contains(choice) {
+            await store.sessionCoordinator.openSessionFromNotification(
+                serverId: context.serverId,
+                sessionId: context.sessionId
+            )
+            store.showToast("该审批仅支持 \(context.choices.joined(separator: "/"))，请在界面确认")
+            return
+        }
+
+        // 2. Verify host identity matches; never send an approval reply to a different active server
+        if !context.serverId.isEmpty && context.serverId != store.connection.activeServerKey {
+            await store.sessionCoordinator.openSessionFromNotification(
+                serverId: context.serverId,
+                sessionId: context.sessionId
+            )
+            store.showToast("已切换至对应主机，请重新确认审批请求")
+            return
+        }
+
         if !store.backend.isConnected, let server = store.connection.activeServer {
             await store.connect(to: server, userInitiated: false, silentToast: true)
         }
-        if let existing = store.timeline.pendingApprovals.first(where: { $0.id == approvalId || $0.promptId == approvalId }) {
+        guard store.backend.isConnected else {
+            store.showToast("当前未连接到服务器，请打开会话重试审批")
+            return
+        }
+
+        // 3. Match live pending record by server + session + approvalId
+        if let existing = store.timeline.pendingApprovals.first(where: { req in
+            let idMatches = (req.id == context.approvalId || req.promptId == context.approvalId)
+            let serverMatches = (req.serverId == nil || context.serverId.isEmpty || req.serverId == context.serverId)
+            let sessionMatches = (context.sessionId.isEmpty || req.sessionId == context.sessionId)
+            return idMatches && serverMatches && sessionMatches
+        }) {
+            guard existing.choices.contains(choice) else {
+                await store.sessionCoordinator.openSessionFromNotification(
+                    serverId: context.serverId,
+                    sessionId: context.sessionId
+                )
+                store.showToast("该审批不支持此选项，请在会话中确认")
+                return
+            }
             await respondApproval(existing, choice: choice)
             return
         }
-        let synthetic = PendingApprovalRequest(
-            id: approvalId,
-            rpcId: nil,
-            promptId: approvalId,
-            executionGeneration: store.timeline.activeExecutionGeneration,
-            sessionId: sessionId.isEmpty ? (store.timeline.activeRuntimeSessionId ?? store.sessionList.selectedSessionId ?? "") : sessionId,
-            kind: "command",
-            command: "",
-            description: "",
-            path: nil,
-            host: nil,
-            risk: nil,
-            choices: ["once", "session", "deny"]
-        )
-        await respondApproval(synthetic, choice: choice)
+
+        // 4. In-memory record missing (e.g. process restarted or connection dropped):
+        // Legacy JSON-RPC requests cannot be replayed across a new socket; open the session for re-confirmation.
+        guard context.isCanonical,
+              !context.sessionId.isEmpty,
+              let expectedGen = context.executionGeneration else {
+            NotificationActionManager.shared.clearPendingApprovalNotification(
+                approvalId: context.approvalId,
+                serverId: context.serverId,
+                sessionId: context.sessionId
+            )
+            await store.sessionCoordinator.openSessionFromNotification(
+                serverId: context.serverId,
+                sessionId: context.sessionId
+            )
+            store.showToast("原审批连接上下文已失效，请在会话中确认最新状态")
+            return
+        }
+
+        // Re-verify against authoritative `session.resume` before dispatching a canonical approval reply
+        let effectiveProfile = context.profileName.isEmpty
+            ? store.connection.activeServer?.profileName
+            : context.profileName
+        do {
+            let resumed = try await store.backend.resumeSession(
+                sessionId: context.sessionId,
+                profileName: effectiveProfile,
+                timeoutSeconds: 12
+            )
+            guard let matchedPrompt = resumed.prompts.first(where: { p in
+                let pid = (p["prompt_id"] as? String) ?? (p["request_id"] as? String)
+                return pid == context.approvalId
+            }) else {
+                NotificationActionManager.shared.clearPendingApprovalNotification(
+                    approvalId: context.approvalId,
+                    serverId: context.serverId,
+                    sessionId: context.sessionId
+                )
+                await store.sessionCoordinator.openSessionFromNotification(
+                    serverId: context.serverId,
+                    sessionId: context.sessionId
+                )
+                store.showToast("该审批请求已过期或已处理")
+                return
+            }
+            let promptChoices = (matchedPrompt["choices"] as? [String]) ?? context.choices
+            let promptGen = (matchedPrompt["execution_generation"] as? Int) ?? resumed.executionGeneration ?? expectedGen
+            guard promptChoices.contains(choice), promptGen == expectedGen else {
+                await store.sessionCoordinator.openSessionFromNotification(
+                    serverId: context.serverId,
+                    sessionId: context.sessionId
+                )
+                store.showToast("审批状态已更新，请在会话界面重新确认")
+                return
+            }
+            let verified = PendingApprovalRequest(
+                id: context.approvalId,
+                rpcId: nil,
+                promptId: context.approvalId,
+                executionGeneration: promptGen,
+                sessionId: resumed.runtimeSessionId,
+                kind: "command",
+                command: (matchedPrompt["command"] as? String) ?? "",
+                description: (matchedPrompt["description"] as? String) ?? "",
+                path: matchedPrompt["path"] as? String,
+                host: matchedPrompt["host"] as? String,
+                risk: matchedPrompt["risk"] as? String,
+                choices: promptChoices,
+                serverId: context.serverId,
+                profileName: effectiveProfile
+            )
+            try await store.backend.respondApproval(
+                request: verified,
+                choice: choice,
+                fallbackGeneration: promptGen,
+                profileName: effectiveProfile
+            )
+            NotificationActionManager.shared.clearPendingApprovalNotification(
+                approvalId: context.approvalId,
+                serverId: context.serverId,
+                sessionId: context.sessionId
+            )
+            store.streamEngine.touchStreamActivity()
+        } catch {
+            await store.sessionCoordinator.openSessionFromNotification(
+                serverId: context.serverId,
+                sessionId: context.sessionId
+            )
+            store.showToast("快捷审批提交失败: \(error.localizedDescription)")
+        }
     }
 
     func postBackgroundApprovalIfNeeded(_ req: PendingApprovalRequest) {
@@ -75,9 +194,17 @@ final class AgentControlCoordinator {
             ?? store.sessionList.selectedSession?.displayTitle
             ?? AgentAppIdentity.current.appName
         let detail = !req.command.isEmpty ? req.command : (req.path ?? req.host ?? req.description)
-        NotificationActionManager.shared.postApprovalNotification(
-            approvalId: req.promptId ?? req.id,
+        let ctx = ApprovalNotificationContext(
+            serverId: req.serverId ?? store.connection.activeServerKey,
+            profileName: req.profileName ?? (store.connection.activeServer?.profileName ?? ""),
             sessionId: req.sessionId,
+            approvalId: req.promptId ?? req.id,
+            executionGeneration: req.executionGeneration,
+            choices: req.choices,
+            isCanonical: req.promptId != nil
+        )
+        NotificationActionManager.shared.postApprovalNotification(
+            context: ctx,
             sessionTitle: title,
             commandSummary: detail
         )
@@ -87,17 +214,19 @@ final class AgentControlCoordinator {
 
     func refreshModels(refresh: Bool = false) async {
         guard let store = store, !store.isDemoMode else { return }
+        let targetServerKey = store.connection.activeServerKey
         store.modelConfig.isLoadingModels = true
         defer { store.modelConfig.isLoadingModels = false }
         async let optionsTask = store.backend.fetchModelOptions(refresh: refresh)
         async let prefsTask = store.backend.fetchUIPreferences()
 
-        if let prefs = try? await prefsTask {
+        if let prefs = try? await prefsTask, store.connection.activeServerKey == targetServerKey {
             store.modelConfig.visibleModelKeys = prefs.visibleModelKeys
             store.modelConfig.modelEffortPresets = prefs.modelEffortPresets
         }
         do {
             let res = try await optionsTask
+            guard store.connection.activeServerKey == targetServerKey else { return }
             store.modelConfig.modelProviders = res.providers.filter { !$0.models.isEmpty }
             if store.modelConfig.currentModel.isEmpty, let m = res.model, !m.isEmpty {
                 store.modelConfig.currentModel = m
@@ -115,11 +244,22 @@ final class AgentControlCoordinator {
         }
     }
 
-    func selectModel(provider: String, model: String) async {
+    func selectModel(
+        provider: String,
+        model: String,
+        setAsGlobalDefault: Bool = false,
+        confirmExpensive: Bool = false
+    ) async {
         guard let store = store else { return }
         let prevProvider = store.modelConfig.currentProvider
         let prevModel = store.modelConfig.currentModel
         let prevEffort = store.modelConfig.reasoningEffort
+
+        modelSelectionToken &+= 1
+        let myToken = modelSelectionToken
+        let targetServerKey = store.connection.activeServerKey
+        let targetContextId = store.sessionCoordinator.activeConversationContextId
+        let capturedSelectedSessionId = store.sessionList.selectedSessionId
 
         store.modelConfig.currentProvider = provider
         store.modelConfig.currentModel = model
@@ -131,13 +271,23 @@ final class AgentControlCoordinator {
             store.modelConfig.reasoningEffort = preset
         }
         store.modelConfig.clampReasoningEffortToCurrentModel()
+        let selectedEffort = store.modelConfig.currentModelSupportsReasoning
+            ? store.modelConfig.reasoningEffort.rawValue
+            : nil
 
         if store.isDemoMode {
-            store.showToast("已切换: \(ModelConfigStore.shortModelName(model))")
+            store.showToast(setAsGlobalDefault
+                ? "默认模型已设为 \(ModelConfigStore.shortModelName(model))"
+                : "已切换: \(ModelConfigStore.shortModelName(model))")
             return
         }
 
-        func rollbackModel() {
+        func rollbackIfCurrent() {
+            guard self.modelSelectionToken == myToken,
+                  store.connection.activeServerKey == targetServerKey,
+                  store.sessionCoordinator.activeConversationContextId == targetContextId else {
+                return
+            }
             store.modelConfig.currentProvider = prevProvider
             store.modelConfig.currentModel = prevModel
             store.timeline.usage.provider = prevProvider
@@ -145,33 +295,76 @@ final class AgentControlCoordinator {
             store.modelConfig.reasoningEffort = prevEffort
         }
 
-        if let runtimeId = store.timeline.activeRuntimeSessionId, store.backend.isConnected {
+        // 1. Explicit global default mutation ONLY when user explicitly chose "设为默认"
+        if setAsGlobalDefault {
             do {
-                let updated = try await store.backend.mutateSessionModel(
-                    runtimeSessionId: runtimeId,
+                try await store.backend.setDefaultModel(
                     provider: provider,
                     model: model,
-                    reasoning: store.modelConfig.currentModelSupportsReasoning ? store.modelConfig.reasoningEffort.rawValue : nil,
+                    confirmExpensive: confirmExpensive
+                )
+                guard modelSelectionToken == myToken, store.connection.activeServerKey == targetServerKey else { return }
+                store.showToast("服务器默认模型已设为 \(ModelConfigStore.shortModelName(model))")
+            } catch {
+                rollbackIfCurrent()
+                let desc = error.localizedDescription
+                if !confirmExpensive && (desc.lowercased().contains("expensive") || desc.contains("confirm_expensive")) {
+                    store.showToast("该模型为高费用模型，请再次点击确认设为默认")
+                } else {
+                    store.showToast("保存默认模型失败: \(desc)")
+                }
+            }
+            return
+        }
+
+        // 2. Saved session selected: wait for runtime attachment if still resuming; NEVER silently overwrite global default
+        if let selectedSid = capturedSelectedSessionId {
+            guard store.backend.isConnected else {
+                rollbackIfCurrent()
+                store.showToast("当前未连接到服务器，无法切换会话模型")
+                return
+            }
+            var runtimeId = store.timeline.activeRuntimeSessionId
+            if runtimeId == nil {
+                runtimeId = await store.sessionCoordinator.attachRuntimeSession(storedId: selectedSid, showError: false)
+            }
+            guard modelSelectionToken == myToken,
+                  store.connection.activeServerKey == targetServerKey,
+                  store.sessionCoordinator.activeConversationContextId == targetContextId else {
+                return
+            }
+            guard let liveRuntimeId = runtimeId, store.backend.isConnected else {
+                rollbackIfCurrent()
+                store.showToast("会话尚未恢复就绪，请稍后重试切换模型")
+                return
+            }
+            do {
+                let updated = try await store.backend.mutateSessionModel(
+                    runtimeSessionId: liveRuntimeId,
+                    provider: provider,
+                    model: model,
+                    reasoning: selectedEffort,
                     expectedRevision: store.timeline.activeSessionRevision,
                     expectedGeneration: store.timeline.activeExecutionGeneration,
                     profileName: store.connection.activeServer?.profileName
                 )
+                guard modelSelectionToken == myToken,
+                      store.connection.activeServerKey == targetServerKey,
+                      store.sessionCoordinator.activeConversationContextId == targetContextId else {
+                    return
+                }
                 store.timeline.activeSessionRevision = updated.revision
                 store.timeline.activeExecutionGeneration = updated.generation
-                store.showToast("已切换为 \(store.modelConfig.currentModelShortName)")
+                store.showToast("本会话已切换为 \(ModelConfigStore.shortModelName(model))")
             } catch {
-                rollbackModel()
-                store.showToast("切换模型失败: \(error.localizedDescription)")
+                rollbackIfCurrent()
+                store.showToast("切换会话模型失败: \(error.localizedDescription)")
             }
-        } else {
-            do {
-                try await store.backend.setDefaultModel(provider: provider, model: model)
-                store.showToast("默认模型已设为 \(store.modelConfig.currentModelShortName)")
-            } catch {
-                rollbackModel()
-                store.showToast("保存模型失败: \(error.localizedDescription)")
-            }
+            return
         }
+
+        // 3. Unsaved new conversation: keep selected model locally for `session.create` without mutating gateway global default
+        store.showToast("新对话将使用 \(ModelConfigStore.shortModelName(model))")
     }
 
     func setReasoningEffort(_ level: ReasoningEffortLevel) async {
@@ -217,44 +410,120 @@ final class AgentControlCoordinator {
 
     // MARK: - Approvals, Clarify & Cron
 
+    private static func isAlreadyResolvedPromptError(_ error: Error) -> Bool {
+        let lower = error.localizedDescription.lowercased()
+        return lower.contains("already_resolved")
+            || lower.contains("no_pending")
+            || lower.contains("not_found")
+            || lower.contains("expired")
+            || lower.contains("unknown prompt")
+    }
+
     func respondApproval(_ request: PendingApprovalRequest, choice: String) async {
         guard let store = store else { return }
-        store.timeline.pendingApprovals.removeAll(where: { $0.id == request.id })
-        NotificationActionManager.shared.clearPendingApprovalNotification(approvalId: request.promptId ?? request.id)
+        guard !store.timeline.submittingApprovalIds.contains(request.id) else { return }
+
         if store.isDemoMode {
+            store.timeline.pendingApprovals.removeAll(where: { $0.id == request.id })
+            store.timeline.approvalErrors.removeValue(forKey: request.id)
             store.showToast("审批已提交: \(choice)")
             return
         }
-        await store.backend.respondApproval(
-            request: request,
-            choice: choice,
-            fallbackGeneration: store.timeline.activeExecutionGeneration,
-            profileName: store.connection.activeServer?.profileName
-        )
+
+        store.timeline.submittingApprovalIds.insert(request.id)
+        store.timeline.approvalErrors.removeValue(forKey: request.id)
+        defer { store.timeline.submittingApprovalIds.remove(request.id) }
+
+        do {
+            try await store.backend.respondApproval(
+                request: request,
+                choice: choice,
+                fallbackGeneration: store.timeline.activeExecutionGeneration,
+                profileName: request.profileName ?? store.connection.activeServer?.profileName
+            )
+            store.timeline.pendingApprovals.removeAll(where: { $0.id == request.id })
+            store.timeline.approvalErrors.removeValue(forKey: request.id)
+            NotificationActionManager.shared.clearPendingApprovalNotification(
+                approvalId: request.promptId ?? request.id,
+                serverId: request.serverId ?? store.connection.activeServerKey,
+                sessionId: request.sessionId
+            )
+            store.streamEngine.touchStreamActivity()
+        } catch {
+            if Self.isAlreadyResolvedPromptError(error) {
+                store.timeline.pendingApprovals.removeAll(where: { $0.id == request.id })
+                store.timeline.approvalErrors.removeValue(forKey: request.id)
+                NotificationActionManager.shared.clearPendingApprovalNotification(
+                    approvalId: request.promptId ?? request.id,
+                    serverId: request.serverId ?? store.connection.activeServerKey,
+                    sessionId: request.sessionId
+                )
+                store.showToast("该审批请求已处理或已取消")
+                return
+            }
+            let desc = error.localizedDescription
+            let isTimeout = desc.lowercased().contains("timeout") || desc.contains("超时")
+            let errText = isTimeout
+                ? "审批回包超时，状态待核对，可点击重试"
+                : "提交失败：\(desc)"
+            store.timeline.approvalErrors[request.id] = errText
+            store.showToast(errText)
+        }
     }
 
     func respondClarify(_ request: PendingClarifyRequest, answers: [String: String]) async {
         guard let store = store else { return }
-        store.timeline.pendingClarifies.removeAll(where: { $0.id == request.id })
+        guard !store.timeline.submittingClarifyIds.contains(request.id) else { return }
+
         if store.isDemoMode {
+            store.timeline.pendingClarifies.removeAll(where: { $0.id == request.id })
+            store.timeline.clarifyErrors.removeValue(forKey: request.id)
             store.showToast("已提交回答")
             return
         }
-        await store.backend.respondClarify(
-            request: request,
-            answers: answers,
-            fallbackGeneration: store.timeline.activeExecutionGeneration,
-            profileName: store.connection.activeServer?.profileName
-        )
+
+        store.timeline.submittingClarifyIds.insert(request.id)
+        store.timeline.clarifyErrors.removeValue(forKey: request.id)
+        defer { store.timeline.submittingClarifyIds.remove(request.id) }
+
+        do {
+            try await store.backend.respondClarify(
+                request: request,
+                answers: answers,
+                fallbackGeneration: store.timeline.activeExecutionGeneration,
+                profileName: store.connection.activeServer?.profileName
+            )
+            store.timeline.pendingClarifies.removeAll(where: { $0.id == request.id })
+            store.timeline.clarifyErrors.removeValue(forKey: request.id)
+            store.streamEngine.touchStreamActivity()
+        } catch {
+            if Self.isAlreadyResolvedPromptError(error) {
+                store.timeline.pendingClarifies.removeAll(where: { $0.id == request.id })
+                store.timeline.clarifyErrors.removeValue(forKey: request.id)
+                store.showToast("该提问已结束或已取消")
+                return
+            }
+            let desc = error.localizedDescription
+            let isTimeout = desc.lowercased().contains("timeout") || desc.contains("超时")
+            let errText = isTimeout
+                ? "回答提交超时，状态待核对，已保留所选内容可重试"
+                : "提交失败：\(desc)"
+            store.timeline.clarifyErrors[request.id] = errText
+            store.showToast(errText)
+        }
     }
 
     func refreshCronJobs() async {
         guard let store = store, !store.isDemoMode else { return }
+        let targetServerKey = store.connection.activeServerKey
         store.modelConfig.isLoadingCron = true
         defer { store.modelConfig.isLoadingCron = false }
         do {
-            store.modelConfig.cronJobs = try await store.backend.fetchCronJobs()
+            let fetched = try await store.backend.fetchCronJobs()
+            guard store.connection.activeServerKey == targetServerKey else { return }
+            store.modelConfig.cronJobs = fetched
         } catch {
+            guard store.connection.activeServerKey == targetServerKey else { return }
             store.showToast("加载定时任务失败: \(error.localizedDescription)")
         }
     }

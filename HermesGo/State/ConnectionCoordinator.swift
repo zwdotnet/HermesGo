@@ -80,7 +80,10 @@ final class ConnectionCoordinator {
                         store.telemetry.recordSuccess(ms)
                         AppLogger.shared.net("App", "foreground resume ping ok (\(ms) ms)")
                         if needsReconcile {
-                            await store.streamEngine.reconcileActiveSession(forceReconnectIfUnhealthy: false)
+                            // Pause session reconciliation while waiting on human approval or clarify answer
+                            if !store.timeline.isAwaitingInteractiveInput {
+                                await store.streamEngine.reconcileActiveSession(forceReconnectIfUnhealthy: false)
+                            }
                             await store.sessionCoordinator.refreshActiveSessionStatuses()
                         }
                     } catch {

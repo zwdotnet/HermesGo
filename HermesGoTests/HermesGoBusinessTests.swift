@@ -167,10 +167,10 @@ final class HermesGoBusinessTests: XCTestCase {
         XCTAssertEqual(assistantMsg.durationSeconds, 6.0)
     }
 
-    // MARK: - Outbox Deduplication Accuracy
+    // MARK: - Outbox Deduplication & Self-Proof Protection (R06)
 
     @MainActor
-    func testOutboxDeduplicationDoesNotFalseMatchOlderIdenticalShortReply() {
+    func testOutboxDeduplicationRequiresAuthoritativeReceiptAndFlagsAmbiguousSameText() {
         let olderContinue = ChatMessage(
             id: "u-old",
             role: .user,
@@ -189,18 +189,42 @@ final class HermesGoBusinessTests: XCTestCase {
             lastError: "连接已断开"
         )
 
-        // Older "继续" from 2 minutes ago MUST NOT cause the newer failed "继续" to be treated as delivered
+        // 1. Older "继续" from 2 minutes ago neither confirms delivery nor flags ambiguous match
         XCTAssertFalse(SessionSyncCoordinator.isOutboxEntryDelivered(newerUnsentEntry, in: [olderContinue]))
+        XCTAssertFalse(SessionSyncCoordinator.hasAmbiguousSameTextMatch(newerUnsentEntry, in: [olderContinue]))
 
-        // Once server records a user message at/after entry.createdAt (or matching submissionId), it IS delivered
-        let deliveredByTime = ChatMessage(
+        // 2. Same text 1 second later WITHOUT matching submission_id MUST NOT silently delete outbox;
+        //    instead it is flagged as an ambiguous same-text match ("待核对")
+        let sameTextOneSecondLater = ChatMessage(
             id: "u-new",
             role: .user,
             text: "继续",
             timestamp: Date(timeIntervalSince1970: 1_121)
         )
-        XCTAssertTrue(SessionSyncCoordinator.isOutboxEntryDelivered(newerUnsentEntry, in: [olderContinue, deliveredByTime]))
+        XCTAssertFalse(SessionSyncCoordinator.isOutboxEntryDelivered(newerUnsentEntry, in: [olderContinue, sameTextOneSecondLater]))
+        XCTAssertTrue(SessionSyncCoordinator.hasAmbiguousSameTextMatch(newerUnsentEntry, in: [olderContinue, sameTextOneSecondLater]))
 
+        // 3. Same text 1 hour later is outside the 45s ambiguity window and must NOT match
+        let oneHourLater = ChatMessage(
+            id: "u-hour",
+            role: .user,
+            text: "继续",
+            timestamp: Date(timeIntervalSince1970: 4_720)
+        )
+        XCTAssertFalse(SessionSyncCoordinator.hasAmbiguousSameTextMatch(newerUnsentEntry, in: [oneHourLater]))
+
+        // 4. Local failed bubble carrying identical submission_id MUST NEVER prove its own delivery
+        let localFailedCopy = ChatMessage(
+            id: "out-new",
+            role: .user,
+            text: "继续",
+            timestamp: Date(timeIntervalSince1970: 1_120),
+            sendStatus: .failed,
+            submissionId: "sub-new"
+        )
+        XCTAssertFalse(SessionSyncCoordinator.isOutboxEntryDelivered(newerUnsentEntry, in: [localFailedCopy]))
+
+        // 5. Positive case: confirmed server message carrying matching submission_id authoritatively marks delivered
         let deliveredBySubmissionId = ChatMessage(
             id: "u-sub",
             role: .user,
@@ -433,6 +457,163 @@ final class HermesGoBusinessTests: XCTestCase {
         XCTAssertTrue(store.sessionList.sessions.isEmpty)
         XCTAssertTrue(store.timeline.pendingApprovals.isEmpty)
     }
+
+    // MARK: - Conversation Ownership, Shared First-Turn Creation & Model Scope (R05, R12)
+
+    @MainActor
+    func testNewConversationNotHijackedByLateResumeAndCoalescesRapidFirstSends() async throws {
+        let mockBackend = ControlledMockBackend()
+        let registry = AgentBackendRegistry()
+        registry.register(.hermes, isDefault: true) { mockBackend }
+        let store = AppStore(demoMode: false, backendRegistry: registry, initialBackend: mockBackend)
+
+        let server = ServerProfile(name: "NAS", baseURLString: "http://192.168.1.10:9120", authMode: .none)
+        defer { store.deleteServer(server) }
+        store.connection.upsertServer(server, secret: "")
+        await store.connect(to: server, userInitiated: true)
+
+        // 1. Open session A while suspending `resumeSession`, then tap "新对话" before A returns
+        mockBackend.suspendResumeSessionId = "sess-A"
+        let openATask = Task { await store.openSession(id: "sess-A") }
+        try? await Task.sleep(nanoseconds: 40_000_000)
+
+        store.startNewSession()
+        XCTAssertNil(store.sessionList.selectedSessionId)
+        XCTAssertNil(store.timeline.activeRuntimeSessionId)
+
+        // Late completion of A's resume MUST NOT hijack the blank new conversation
+        mockBackend.releaseSuspendedResume(runtimeId: "rt-A")
+        await openATask.value
+        XCTAssertNil(store.sessionList.selectedSessionId)
+        XCTAssertNil(store.timeline.activeRuntimeSessionId)
+
+        // 2. Two rapid sends on the blank new conversation must share a single `createSession` call
+        mockBackend.suspendCreateSession = true
+        mockBackend.submitResponses = [
+            PromptSubmitResult(status: "accepted", admissionId: nil, revision: 1, executionGeneration: 1),
+            PromptSubmitResult(status: "queued", admissionId: "adm-2", admissionIdKind: .admission, revision: 2, executionGeneration: 1)
+        ]
+
+        store.composer.setComposerTextSilently("第一条首发消息")
+        let send1 = Task { await store.sendCurrentMessage() }
+        try? await Task.sleep(nanoseconds: 30_000_000)
+
+        store.composer.setComposerTextSilently("紧接着第二条消息")
+        let send2 = Task { await store.sendCurrentMessage() }
+        try? await Task.sleep(nanoseconds: 30_000_000)
+
+        mockBackend.releaseSuspendedCreate(runtimeId: "rt-created-1", storedId: "st-created-1")
+        await send1.value
+        await send2.value
+
+        XCTAssertEqual(mockBackend.createSessionCallCount, 1, "Rapid consecutive first-turn sends must create only ONE session")
+        XCTAssertEqual(mockBackend.submittedPrompts.map(\.runtimeSessionId), ["rt-created-1", "rt-created-1"])
+        XCTAssertEqual(mockBackend.submittedPrompts.map(\.text), ["第一条首发消息", "紧接着第二条消息"])
+
+        // 3. Selecting a model while resuming a saved session waits for resume and calls mutateSessionModel (ZERO setDefaultModel calls)
+        store.sessionList.selectedSessionId = "sess-B"
+        store.timeline.activeRuntimeSessionId = nil
+        mockBackend.suspendResumeSessionId = "sess-B"
+        let modelSwitchTask = Task { await store.selectModel(provider: "provider-a", model: "claude-opus-5.5") }
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        mockBackend.releaseSuspendedResume(runtimeId: "rt-B")
+        await modelSwitchTask.value
+
+        XCTAssertEqual(mockBackend.setDefaultModelCallCount, 0, "Session model picker must NEVER silently overwrite gateway default model")
+        XCTAssertEqual(mockBackend.mutatedModels.last?.runtimeSessionId, "rt-B")
+        XCTAssertEqual(mockBackend.mutatedModels.last?.model, "claude-opus-5.5")
+    }
+
+    // MARK: - Approval Retention, Watchdog Pause, Queued Controls & Safe Branching (R07, R08, R09, R11)
+
+    @MainActor
+    func testApprovalRetainsCardOnFailureAndQueueControlsTrackPerSubmission() async throws {
+        let mockBackend = ControlledMockBackend()
+        let registry = AgentBackendRegistry()
+        registry.register(.hermes, isDefault: true) { mockBackend }
+        let store = AppStore(demoMode: false, backendRegistry: registry, initialBackend: mockBackend)
+
+        let server = ServerProfile(name: "NAS", baseURLString: "http://192.168.1.10:9120", authMode: .none)
+        defer { store.deleteServer(server) }
+        store.connection.upsertServer(server, secret: "")
+        await store.connect(to: server, userInitiated: true)
+        store.sessionList.selectedSessionId = "sess-q"
+        store.timeline.activeRuntimeSessionId = "rt-q"
+
+        // 1. Approval card stays visible when backend respondApproval fails, and removes only on confirmation
+        let approval = PendingApprovalRequest(
+            id: "ap-1", rpcId: nil, promptId: "ap-1", executionGeneration: 1,
+            sessionId: "rt-q", kind: "command", command: "rm -rf /tmp/x", description: "清理临时目录",
+            path: nil, host: nil, risk: nil, choices: ["once", "deny"],
+            serverId: store.connection.activeServerKey
+        )
+        store.timeline.pendingApprovals = [approval]
+        store.timeline.isStreaming = true
+
+        // Reconcile must pause while waiting on human approval
+        let resumeCountBefore = mockBackend.resumeCallCount
+        await store.reconcileActiveSession(forceReconnectIfUnhealthy: false)
+        XCTAssertEqual(mockBackend.resumeCallCount, resumeCountBefore, "Reconciliation must pause while awaiting approval")
+
+        mockBackend.shouldFailApprovalOnce = true
+        await store.respondApproval(approval, choice: "once")
+        XCTAssertEqual(store.timeline.pendingApprovals.count, 1, "Failed approval reply must retain the card for retry")
+        XCTAssertNotNil(store.timeline.approvalErrors["ap-1"])
+
+        await store.respondApproval(approval, choice: "once")
+        XCTAssertTrue(store.timeline.pendingApprovals.isEmpty, "Confirmed approval reply removes the card")
+
+        // 2. Three queued prompts: starting #1 keeps #2 and #3 queued; editing #2 uses fresh submission_id and reuses on retry; canceling #3 uses exact locator
+        store.timeline.messages = [
+            ChatMessage(id: "q1", role: .user, text: "排队一", sendStatus: .queued, submissionId: "sub-1", admissionId: "adm-1", admissionIdKind: .admission),
+            ChatMessage(id: "q2", role: .user, text: "排队二", sendStatus: .queued, submissionId: "sub-2", admissionId: "adm-2", admissionIdKind: .admission),
+            ChatMessage(id: "q3", role: .user, text: "排队三", sendStatus: .queued, submissionId: "sub-3", admissionId: "inp-3", admissionIdKind: .input)
+        ]
+
+        mockBackend.onEvent?("message.start", "rt-q", 2, ["submission_id": "sub-1"])
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertNil(store.timeline.messages.first(where: { $0.id == "q1" })?.sendStatus)
+        XCTAssertEqual(store.timeline.messages.first(where: { $0.id == "q2" })?.sendStatus, .queued)
+        XCTAssertEqual(store.timeline.messages.first(where: { $0.id == "q3" })?.sendStatus, .queued)
+
+        // Edit #2 fails once (timeout), then retries same edit -> must generate a new submissionId != "sub-2" and reuse it on retry
+        mockBackend.shouldFailReplaceOnce = true
+        let q2First = try XCTUnwrap(store.timeline.messages.first(where: { $0.id == "q2" }))
+        await store.editQueuedMessage(q2First, newText: "排队二（修订）")
+        let q2Retry = try XCTUnwrap(store.timeline.messages.first(where: { $0.id == "q2" }))
+        await store.editQueuedMessage(q2Retry, newText: "排队二（修订）")
+
+        XCTAssertEqual(mockBackend.replacedQueuedCalls.count, 2)
+        let firstEditSubId = mockBackend.replacedQueuedCalls[0].replacementSubmissionId
+        XCTAssertNotEqual(firstEditSubId, "sub-2")
+        XCTAssertEqual(firstEditSubId, mockBackend.replacedQueuedCalls[1].replacementSubmissionId)
+        XCTAssertEqual(store.timeline.messages.first(where: { $0.id == "q2" })?.text, "排队二（修订）")
+
+        // Cancel #3 with `.input` kind passes inputIdKind without conflating submissionId
+        let q3Msg = try XCTUnwrap(store.timeline.messages.first(where: { $0.id == "q3" }))
+        await store.cancelQueuedMessage(q3Msg)
+        XCTAssertEqual(mockBackend.cancelledQueuedCalls.last?.admissionId, "inp-3")
+        XCTAssertEqual(mockBackend.cancelledQueuedCalls.last?.kind, .input)
+        XCTAssertFalse(store.timeline.messages.contains(where: { $0.id == "q3" }))
+
+        // 3. Branching when disconnected and timeline shrinks during reconnect MUST NOT crash with out-of-bounds index
+        store.timeline.messages = [
+            ChatMessage(id: "b1", role: .user, text: "Q1", historyRowId: 1),
+            ChatMessage(id: "b2", role: .assistant, text: "已完成", historyRowId: 2),
+            ChatMessage(id: "b3", role: .user, text: "Q2", historyRowId: 3),
+            ChatMessage(id: "b4", role: .assistant, text: "已完成", historyRowId: nil)
+        ]
+        let targetNode = store.timeline.messages[2]
+        mockBackend.isConnected = false
+        mockBackend.suspendTargetHost = "192.168.1.10"
+        let branchTask = Task { await store.branchSession(at: targetNode) }
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        // Simulate user starting a blank conversation (messages count becomes 0) while reconnect is in flight
+        store.startNewSession()
+        mockBackend.releaseSuspended()
+        await branchTask.value
+        XCTAssertNil(store.sessionList.selectedSessionId)
+    }
 }
 
 // MARK: - Test Doubles for HTTP Origin Auditing & Controlled Backend Timing
@@ -498,9 +679,25 @@ final class ControlledMockBackend: AgentBackend {
 
     var suspendTargetHost: String?
     private var suspendedContinuation: CheckedContinuation<Void, Error>?
+    var suspendResumeSessionId: String?
+    private var suspendedResumeContinuation: CheckedContinuation<String, Never>?
+    var suspendCreateSession: Bool = false
+    private var suspendedCreateContinuation: CheckedContinuation<(String, String), Never>?
+
     var recordedConnects: [(host: String, username: String, secret: String)] = []
     var sessionsByHost: [String: [SessionSummary]] = [:]
     private var activeHost: String = ""
+
+    var createSessionCallCount: Int = 0
+    var resumeCallCount: Int = 0
+    var setDefaultModelCallCount: Int = 0
+    var mutatedModels: [(runtimeSessionId: String, provider: String, model: String)] = []
+    var submitResponses: [PromptSubmitResult] = []
+    var submittedPrompts: [(runtimeSessionId: String, submissionId: String, text: String)] = []
+    var shouldFailApprovalOnce: Bool = false
+    var shouldFailReplaceOnce: Bool = false
+    var replacedQueuedCalls: [(admissionId: String?, kind: QueuedPromptIdKind?, replacementSubmissionId: String, newText: String)] = []
+    var cancelledQueuedCalls: [(admissionId: String?, kind: QueuedPromptIdKind?, submissionId: String?)] = []
 
     func releaseSuspended(throwing error: Error? = nil) {
         let cont = suspendedContinuation
@@ -510,6 +707,18 @@ final class ControlledMockBackend: AgentBackend {
         } else {
             cont?.resume(returning: ())
         }
+    }
+
+    func releaseSuspendedResume(runtimeId: String) {
+        let cont = suspendedResumeContinuation
+        suspendedResumeContinuation = nil
+        cont?.resume(returning: runtimeId)
+    }
+
+    func releaseSuspendedCreate(runtimeId: String, storedId: String) {
+        let cont = suspendedCreateContinuation
+        suspendedCreateContinuation = nil
+        cont?.resume(returning: (runtimeId, storedId))
     }
 
     func testConnection(profile: ServerProfile, secret: String) async throws -> (version: String, latencyMs: Int, authRequired: Bool) {
@@ -555,10 +764,26 @@ final class ControlledMockBackend: AgentBackend {
     }
     func fetchActiveSessionStatuses(profileName: String?, currentSessionId: String?) async -> [[String: Any]]? { nil }
     func createSession(cwd: String?, model: String?, provider: String?, reasoning: String?, profileName: String?) async throws -> SessionCreateResult {
-        SessionCreateResult(runtimeSessionId: "rt-1", storedSessionId: "st-1", revision: 1, executionGeneration: 1, info: nil)
+        createSessionCallCount += 1
+        if suspendCreateSession {
+            suspendCreateSession = false
+            let pair = await withCheckedContinuation { (cont: CheckedContinuation<(String, String), Never>) in
+                self.suspendedCreateContinuation = cont
+            }
+            return SessionCreateResult(runtimeSessionId: pair.0, storedSessionId: pair.1, revision: 1, executionGeneration: 1, info: nil)
+        }
+        return SessionCreateResult(runtimeSessionId: "rt-1", storedSessionId: "st-1", revision: 1, executionGeneration: 1, info: nil)
     }
     func resumeSession(sessionId: String, profileName: String?, timeoutSeconds: Double) async throws -> SessionResumeResult {
-        SessionResumeResult(runtimeSessionId: sessionId, revision: 1, executionGeneration: 1, running: false, info: nil, prompts: [])
+        resumeCallCount += 1
+        if suspendResumeSessionId == sessionId {
+            suspendResumeSessionId = nil
+            let runtimeId = await withCheckedContinuation { (cont: CheckedContinuation<String, Never>) in
+                self.suspendedResumeContinuation = cont
+            }
+            return SessionResumeResult(runtimeSessionId: runtimeId, revision: 1, executionGeneration: 1, running: false, info: nil, prompts: [])
+        }
+        return SessionResumeResult(runtimeSessionId: sessionId, revision: 1, executionGeneration: 1, running: false, info: nil, prompts: [])
     }
     func renameSession(sessionId: String, title: String) async throws {}
     func deleteSession(sessionId: String) async throws {}
@@ -567,11 +792,22 @@ final class ControlledMockBackend: AgentBackend {
         SessionForkResult(sessionId: "fork-1", title: title, cwd: cwd, parentRevision: expectedRevision + 1)
     }
     func submitPrompt(runtimeSessionId: String, submissionId: String, text: String, attachments: [OutboxAttachmentRef], profileName: String?) async throws -> PromptSubmitResult {
-        PromptSubmitResult(status: "accepted", admissionId: nil, revision: 2, executionGeneration: 1)
+        submittedPrompts.append((runtimeSessionId: runtimeSessionId, submissionId: submissionId, text: text))
+        if !submitResponses.isEmpty {
+            return submitResponses.removeFirst()
+        }
+        return PromptSubmitResult(status: "accepted", admissionId: nil, revision: 2, executionGeneration: 1)
     }
-    func cancelQueuedPrompt(runtimeSessionId: String, admissionId: String?, submissionId: String?, profileName: String?) async throws {}
-    func replaceQueuedPrompt(runtimeSessionId: String, admissionId: String?, submissionId: String?, newText: String, profileName: String?) async throws -> QueuedPromptReplaceResult {
-        QueuedPromptReplaceResult(newAdmissionId: admissionId, text: newText)
+    func cancelQueuedPrompt(runtimeSessionId: String, admissionId: String?, admissionIdKind: QueuedPromptIdKind?, submissionId: String?, profileName: String?) async throws {
+        cancelledQueuedCalls.append((admissionId: admissionId, kind: admissionIdKind, submissionId: submissionId))
+    }
+    func replaceQueuedPrompt(runtimeSessionId: String, admissionId: String?, admissionIdKind: QueuedPromptIdKind?, replacementSubmissionId: String, newText: String, profileName: String?) async throws -> QueuedPromptReplaceResult {
+        replacedQueuedCalls.append((admissionId: admissionId, kind: admissionIdKind, replacementSubmissionId: replacementSubmissionId, newText: newText))
+        if shouldFailReplaceOnce {
+            shouldFailReplaceOnce = false
+            throw AgentBackendError.networkError("请求超时: prompt.replace_queued")
+        }
+        return QueuedPromptReplaceResult(newAdmissionId: "adm-replaced", newAdmissionIdKind: admissionIdKind, submissionId: replacementSubmissionId, text: newText)
     }
     func interruptSession(runtimeSessionId: String, executionGeneration: Int, profileName: String?) async throws -> Int? { executionGeneration + 1 }
     func executeSlashCommand(runtimeSessionId: String, command: String, profileName: String?) async throws -> String { "ok" }
@@ -581,14 +817,22 @@ final class ControlledMockBackend: AgentBackend {
     func fetchUIPreferences() async throws -> UIPreferencesModelConfig {
         UIPreferencesModelConfig(visibleModelKeys: nil, knownModelKeys: nil, modelEffortPresets: [:])
     }
-    func setDefaultModel(provider: String, model: String) async throws {}
+    func setDefaultModel(provider: String, model: String, confirmExpensive: Bool) async throws {
+        setDefaultModelCallCount += 1
+    }
     func mutateSessionModel(runtimeSessionId: String, provider: String, model: String, reasoning: String?, expectedRevision: Int, expectedGeneration: Int, profileName: String?) async throws -> (revision: Int, generation: Int) {
-        (expectedRevision + 1, expectedGeneration)
+        mutatedModels.append((runtimeSessionId: runtimeSessionId, provider: provider, model: model))
+        return (expectedRevision + 1, expectedGeneration)
     }
     func setReasoningEffort(runtimeSessionId: String, effort: String, profileName: String?) async throws {}
     func setApprovalMode(mode: String, profileName: String?) async throws {}
-    func respondApproval(request: PendingApprovalRequest, choice: String, fallbackGeneration: Int, profileName: String?) async {}
-    func respondClarify(request: PendingClarifyRequest, answers: [String: String], fallbackGeneration: Int, profileName: String?) async {}
+    func respondApproval(request: PendingApprovalRequest, choice: String, fallbackGeneration: Int, profileName: String?) async throws {
+        if shouldFailApprovalOnce {
+            shouldFailApprovalOnce = false
+            throw AgentBackendError.networkError("请求超时: approval.respond")
+        }
+    }
+    func respondClarify(request: PendingClarifyRequest, answers: [String: String], fallbackGeneration: Int, profileName: String?) async throws {}
     func respondErrorToServerRequest(rpcId: AnyCodableValue, code: Int, message: String) async {}
     func fetchCronJobs() async throws -> [CronJobItem] { [] }
     func setCronPaused(jobId: String, paused: Bool) async throws {}

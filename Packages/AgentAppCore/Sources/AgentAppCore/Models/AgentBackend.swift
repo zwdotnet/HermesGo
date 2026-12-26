@@ -163,6 +163,7 @@ public protocol AgentBackend: AnyObject {
     var backendKind: AgentBackendKind { get }
     var capabilities: BackendCapabilities { get }
     var isConnected: Bool { get }
+    var connectionEpoch: UInt64 { get }
     var authCookies: [HTTPCookie] { get }
     var authBearerToken: String? { get }
     var sameOriginAuthHeaders: [String: String] { get }
@@ -226,13 +227,15 @@ public protocol AgentBackend: AnyObject {
     func cancelQueuedPrompt(
         runtimeSessionId: String,
         admissionId: String?,
+        admissionIdKind: QueuedPromptIdKind?,
         submissionId: String?,
         profileName: String?
     ) async throws
     func replaceQueuedPrompt(
         runtimeSessionId: String,
         admissionId: String?,
-        submissionId: String?,
+        admissionIdKind: QueuedPromptIdKind?,
+        replacementSubmissionId: String,
         newText: String,
         profileName: String?
     ) async throws -> QueuedPromptReplaceResult
@@ -244,7 +247,7 @@ public protocol AgentBackend: AnyObject {
 
     func fetchModelOptions(refresh: Bool) async throws -> ModelOptionsResponse
     func fetchUIPreferences() async throws -> UIPreferencesModelConfig
-    func setDefaultModel(provider: String, model: String) async throws
+    func setDefaultModel(provider: String, model: String, confirmExpensive: Bool) async throws
     func mutateSessionModel(
         runtimeSessionId: String,
         provider: String,
@@ -257,8 +260,8 @@ public protocol AgentBackend: AnyObject {
     func setReasoningEffort(runtimeSessionId: String, effort: String, profileName: String?) async throws
     func setApprovalMode(mode: String, profileName: String?) async throws
 
-    func respondApproval(request: PendingApprovalRequest, choice: String, fallbackGeneration: Int, profileName: String?) async
-    func respondClarify(request: PendingClarifyRequest, answers: [String: String], fallbackGeneration: Int, profileName: String?) async
+    func respondApproval(request: PendingApprovalRequest, choice: String, fallbackGeneration: Int, profileName: String?) async throws
+    func respondClarify(request: PendingClarifyRequest, answers: [String: String], fallbackGeneration: Int, profileName: String?) async throws
     func respondErrorToServerRequest(rpcId: AnyCodableValue, code: Int, message: String) async
 
     func fetchCronJobs() async throws -> [CronJobItem]
@@ -267,6 +270,8 @@ public protocol AgentBackend: AnyObject {
 }
 
 public extension AgentBackend {
+    var connectionEpoch: UInt64 { 0 }
+
     var sameOriginAuthHeaders: [String: String] {
         guard let token = authBearerToken, !token.isEmpty else { return [:] }
         return ["Authorization": "Bearer \(token)"]

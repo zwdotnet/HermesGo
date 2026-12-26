@@ -376,8 +376,8 @@ private final class DummyBackend: AgentBackend {
     func submitPrompt(runtimeSessionId: String, submissionId: String, text: String, attachments: [OutboxAttachmentRef], profileName: String?) async throws -> PromptSubmitResult {
         throw AgentBackendError.unsupported("stub")
     }
-    func cancelQueuedPrompt(runtimeSessionId: String, admissionId: String?, submissionId: String?, profileName: String?) async throws {}
-    func replaceQueuedPrompt(runtimeSessionId: String, admissionId: String?, submissionId: String?, newText: String, profileName: String?) async throws -> QueuedPromptReplaceResult {
+    func cancelQueuedPrompt(runtimeSessionId: String, admissionId: String?, admissionIdKind: QueuedPromptIdKind?, submissionId: String?, profileName: String?) async throws {}
+    func replaceQueuedPrompt(runtimeSessionId: String, admissionId: String?, admissionIdKind: QueuedPromptIdKind?, replacementSubmissionId: String, newText: String, profileName: String?) async throws -> QueuedPromptReplaceResult {
         throw AgentBackendError.unsupported("stub")
     }
     func interruptSession(runtimeSessionId: String, executionGeneration: Int, profileName: String?) async throws -> Int? { nil }
@@ -390,12 +390,12 @@ private final class DummyBackend: AgentBackend {
     func fetchUIPreferences() async throws -> UIPreferencesModelConfig {
         UIPreferencesModelConfig(visibleModelKeys: nil, knownModelKeys: nil, modelEffortPresets: [:])
     }
-    func setDefaultModel(provider: String, model: String) async throws {}
+    func setDefaultModel(provider: String, model: String, confirmExpensive: Bool) async throws {}
     func mutateSessionModel(runtimeSessionId: String, provider: String, model: String, reasoning: String?, expectedRevision: Int, expectedGeneration: Int, profileName: String?) async throws -> (revision: Int, generation: Int) { (0, 0) }
     func setReasoningEffort(runtimeSessionId: String, effort: String, profileName: String?) async throws {}
     func setApprovalMode(mode: String, profileName: String?) async throws {}
-    func respondApproval(request: PendingApprovalRequest, choice: String, fallbackGeneration: Int, profileName: String?) async {}
-    func respondClarify(request: PendingClarifyRequest, answers: [String: String], fallbackGeneration: Int, profileName: String?) async {}
+    func respondApproval(request: PendingApprovalRequest, choice: String, fallbackGeneration: Int, profileName: String?) async throws {}
+    func respondClarify(request: PendingClarifyRequest, answers: [String: String], fallbackGeneration: Int, profileName: String?) async throws {}
     func respondErrorToServerRequest(rpcId: AnyCodableValue, code: Int, message: String) async {}
     func fetchCronJobs() async throws -> [CronJobItem] { [] }
     func setCronPaused(jobId: String, paused: Bool) async throws {}

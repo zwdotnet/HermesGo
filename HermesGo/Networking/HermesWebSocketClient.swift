@@ -561,17 +561,21 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
 
     // MARK: - Reply to Server -> Client Requests
 
-    func respondToServerRequest(rpcId: AnyCodableValue, result: [String: Any]) async {
-        guard let task = currentConnectedTask() else { return }
+    func respondToServerRequest(rpcId: AnyCodableValue, result: [String: Any]) async throws {
+        guard let task = currentConnectedTask() else {
+            throw HermesWSError.notConnected
+        }
         let frame: [String: Any] = [
             "jsonrpc": "2.0",
             "id": rpcId.rawFoundation,
             "result": result
         ]
-        guard let data = try? JSONSerialization.data(withJSONObject: frame),
-              let text = String(data: data, encoding: .utf8) else { return }
+        let data = try JSONSerialization.data(withJSONObject: frame)
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw HermesWSError.rpcError(-32700, "JSON 编码失败")
+        }
         AppLogger.shared.rpc("WS", "-> reply serverReq id=\(rpcId.stringValue ?? "?") ok")
-        try? await task.send(.string(text))
+        try await task.send(.string(text))
     }
 
     func respondErrorToServerRequest(rpcId: AnyCodableValue, code: Int, message: String) async {

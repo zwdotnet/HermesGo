@@ -9,6 +9,7 @@ final class HermesBackend: AgentBackend {
     private var _ws: HermesWebSocketClient
     private var activeCredentialScope: String?
     private var connectAttemptId: UInt64 = 0
+    private var _connectionEpoch: UInt64 = 0
     private var prefersRealtimePing: Bool = false
 
     private var _onEvent: ((_ type: String, _ sessionId: String?, _ executionGeneration: Int?, _ payload: [String: Any]) -> Void)?
@@ -65,6 +66,14 @@ final class HermesBackend: AgentBackend {
     }
 
     var isConnected: Bool { ws.isConnected }
+
+    var connectionEpoch: UInt64 { currentConnectionEpoch }
+
+    var currentConnectionEpoch: UInt64 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _connectionEpoch
+    }
 
     var authCookies: [HTTPCookie] {
         http.session.configuration.httpCookieStorage?.cookies ?? []
@@ -335,6 +344,7 @@ final class HermesBackend: AgentBackend {
             let oldWS = _ws
             _http = candidateHTTP
             _ws = candidateWS
+            _connectionEpoch &+= 1
             activeCredentialScope = targetScope
             let discCB = _onDisconnect
             promoted = true
@@ -631,6 +641,7 @@ final class HermesBackend: AgentBackend {
                 return try await branchSessionLegacy(
                     storedSessionId: sessionId,
                     runtimeSessionId: runtimeSessionId ?? (targetSid.isEmpty ? nil : targetSid),
+                    isPartialNode: throughMessageId != nil,
                     prefixMessageCount: prefixMessageCount,
                     title: title,
                     cwd: cwd,
@@ -661,12 +672,16 @@ final class HermesBackend: AgentBackend {
     private func branchSessionLegacy(
         storedSessionId: String,
         runtimeSessionId: String?,
+        isPartialNode: Bool,
         prefixMessageCount: Int?,
         title: String?,
         cwd: String?,
         idempotencyKey: String,
         profileName: String?
     ) async throws -> SessionForkResult {
+        if isPartialNode && (prefixMessageCount == nil || (prefixMessageCount ?? 0) <= 0) {
+            throw AgentBackendError.unsupported("当前旧版服务端需先向上加载完整历史消息后，才能从中间节点创建分支")
+        }
         func parseLegacyResult(_ res: [String: Any]) throws -> SessionForkResult {
             let info = res["info"] as? [String: Any]
             let newId = (res["stored_session_id"] as? String)
@@ -745,60 +760,125 @@ final class HermesBackend: AgentBackend {
         }
         if let profile = profileName, !profile.isEmpty { params["profile"] = profile }
 
-        let res = try await ws.request(method: "prompt.submit", params: params, timeoutSeconds: 30)
-        let status = (res["status"] as? String) ?? "accepted"
-        let admissionId = (res["admission_id"] as? String)
-            ?? (res["queue_id"] as? String)
-            ?? (res["input_id"] as? String)
-        return PromptSubmitResult(
-            status: status,
-            admissionId: admissionId,
-            revision: res["revision"] as? Int,
-            executionGeneration: res["execution_generation"] as? Int
-        )
+        do {
+            let res = try await ws.request(method: "prompt.submit", params: params, timeoutSeconds: 30)
+            let receipt = res["receipt"] as? [String: Any]
+
+            let admissionId: String?
+            let admissionKind: QueuedPromptIdKind?
+            if let aid = (res["admission_id"] as? String) ?? (receipt?["admission_id"] as? String), !aid.isEmpty {
+                admissionId = aid
+                admissionKind = .admission
+            } else if let iid = (res["input_id"] as? String) ?? (receipt?["input_id"] as? String), !iid.isEmpty {
+                admissionId = iid
+                admissionKind = .input
+            } else if let qid = (res["queue_id"] as? String) ?? (receipt?["queue_id"] as? String), !qid.isEmpty {
+                admissionId = qid
+                admissionKind = .queue
+            } else {
+                admissionId = nil
+                admissionKind = nil
+            }
+
+            let outcome = (res["outcome"] as? String) ?? (receipt?["outcome"] as? String)
+            let status: String
+            if let explicit = ((res["status"] as? String) ?? (receipt?["status"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !explicit.isEmpty {
+                status = explicit
+            } else if (res["queued"] as? Bool) == true || admissionId != nil {
+                status = "queued"
+            } else if (res["ok"] as? Bool) == true || (res["accepted"] as? Bool) == true {
+                status = "accepted"
+            } else {
+                status = "unknown"
+            }
+
+            return PromptSubmitResult(
+                status: status,
+                admissionId: admissionId,
+                admissionIdKind: admissionKind,
+                outcome: outcome,
+                revision: res["revision"] as? Int,
+                executionGeneration: res["execution_generation"] as? Int
+            )
+        } catch let wsErr as HermesWSError {
+            throw AgentBackendError.networkError(wsErr.localizedDescription)
+        }
     }
 
     func cancelQueuedPrompt(
         runtimeSessionId: String,
         admissionId: String?,
+        admissionIdKind: QueuedPromptIdKind?,
         submissionId: String?,
         profileName: String?
     ) async throws {
         guard ws.isConnected else { throw AgentBackendError.notConnected }
         var params: [String: Any] = ["session_id": runtimeSessionId]
-        if let aid = admissionId, !aid.isEmpty { params["admission_id"] = aid }
-        if let sid = submissionId, !sid.isEmpty { params["submission_id"] = sid }
+        // Pass ONLY the authoritative queue locator field accepted by canonical `prompt.cancel`
+        if let aid = admissionId, !aid.isEmpty {
+            let key = (admissionIdKind == .input) ? "input_id" : "admission_id"
+            params[key] = aid
+        } else if let sid = submissionId, !sid.isEmpty {
+            params["submission_id"] = sid
+        } else {
+            throw AgentBackendError.decodingError("缺少排队消息标识，请刷新会话后重试")
+        }
         if let profile = profileName, !profile.isEmpty { params["profile"] = profile }
         do {
             _ = try await ws.request(method: "prompt.cancel", params: params, timeoutSeconds: 15)
         } catch let wsErr as HermesWSError where wsErr.rpcCode == -32601 {
             throw AgentBackendError.unsupported("当前 Hermes 服务端版本不支持撤回排队消息")
+        } catch let wsErr as HermesWSError {
+            throw AgentBackendError.networkError(wsErr.localizedDescription)
         }
     }
 
     func replaceQueuedPrompt(
         runtimeSessionId: String,
         admissionId: String?,
-        submissionId: String?,
+        admissionIdKind: QueuedPromptIdKind?,
+        replacementSubmissionId: String,
         newText: String,
         profileName: String?
     ) async throws -> QueuedPromptReplaceResult {
         guard ws.isConnected else { throw AgentBackendError.notConnected }
         var params: [String: Any] = [
             "session_id": runtimeSessionId,
+            "submission_id": replacementSubmissionId,
             "text": newText
         ]
-        if let aid = admissionId, !aid.isEmpty { params["admission_id"] = aid }
-        if let sid = submissionId, !sid.isEmpty { params["submission_id"] = sid }
+        if let aid = admissionId, !aid.isEmpty {
+            let key = (admissionIdKind == .input) ? "input_id" : "admission_id"
+            params[key] = aid
+        } else {
+            throw AgentBackendError.decodingError("缺少原排队入队标识，请刷新会话后重试")
+        }
         if let profile = profileName, !profile.isEmpty { params["profile"] = profile }
         do {
             let res = try await ws.request(method: "prompt.replace_queued", params: params, timeoutSeconds: 15)
-            let nextAid = (res["admission_id"] as? String)
-                ?? (res["new_admission_id"] as? String)
-                ?? admissionId
-            return QueuedPromptReplaceResult(newAdmissionId: nextAid, text: newText)
+            let nextAid: String?
+            let nextKind: QueuedPromptIdKind?
+            if let aid = (res["new_admission_id"] as? String) ?? (res["admission_id"] as? String), !aid.isEmpty {
+                nextAid = aid
+                nextKind = .admission
+            } else if let iid = (res["new_input_id"] as? String) ?? (res["input_id"] as? String), !iid.isEmpty {
+                nextAid = iid
+                nextKind = .input
+            } else {
+                nextAid = admissionId
+                nextKind = admissionIdKind
+            }
+            return QueuedPromptReplaceResult(
+                newAdmissionId: nextAid,
+                newAdmissionIdKind: nextKind,
+                submissionId: replacementSubmissionId,
+                text: newText
+            )
         } catch let wsErr as HermesWSError where wsErr.rpcCode == -32601 {
             throw AgentBackendError.unsupported("当前 Hermes 服务端版本不支持编辑排队消息")
+        } catch let wsErr as HermesWSError {
+            throw AgentBackendError.networkError(wsErr.localizedDescription)
         }
     }
 
@@ -845,8 +925,12 @@ final class HermesBackend: AgentBackend {
         try await http.fetchUIPreferences()
     }
 
-    func setDefaultModel(provider: String, model: String) async throws {
-        try await http.setDefaultModel(provider: provider, model: model)
+    func setDefaultModel(provider: String, model: String, confirmExpensive: Bool) async throws {
+        do {
+            try await http.setDefaultModel(provider: provider, model: model, confirmExpensive: confirmExpensive)
+        } catch let httpErr as HermesHTTPError {
+            throw httpErr.asBackendError
+        }
     }
 
     func mutateSessionModel(
@@ -929,7 +1013,7 @@ final class HermesBackend: AgentBackend {
 
     // MARK: - Approvals & Clarify
 
-    func respondApproval(request: PendingApprovalRequest, choice: String, fallbackGeneration: Int, profileName: String?) async {
+    func respondApproval(request: PendingApprovalRequest, choice: String, fallbackGeneration: Int, profileName: String?) async throws {
         if let promptId = request.promptId {
             var params: [String: Any] = [
                 "session_id": request.sessionId,
@@ -938,13 +1022,28 @@ final class HermesBackend: AgentBackend {
                 "choice": choice
             ]
             if let profile = profileName, !profile.isEmpty { params["profile"] = profile }
-            _ = try? await ws.request(method: "approval.respond", params: params, timeoutSeconds: 15)
+            do {
+                _ = try await ws.request(method: "approval.respond", params: params, timeoutSeconds: 15)
+            } catch let wsErr as HermesWSError {
+                throw AgentBackendError.networkError(wsErr.localizedDescription)
+            }
         } else if let rpcId = request.rpcId {
-            await ws.respondToServerRequest(rpcId: rpcId, result: ["choice": choice])
+            if let epoch = request.connectionEpoch, epoch != currentConnectionEpoch {
+                throw AgentBackendError.notConnected
+            }
+            do {
+                try await ws.respondToServerRequest(rpcId: rpcId, result: ["choice": choice])
+            } catch let wsErr as HermesWSError {
+                throw AgentBackendError.networkError(wsErr.localizedDescription)
+            } catch {
+                throw AgentBackendError.networkError(error.localizedDescription)
+            }
+        } else {
+            throw AgentBackendError.decodingError("无效的审批请求标识")
         }
     }
 
-    func respondClarify(request: PendingClarifyRequest, answers: [String: String], fallbackGeneration: Int, profileName: String?) async {
+    func respondClarify(request: PendingClarifyRequest, answers: [String: String], fallbackGeneration: Int, profileName: String?) async throws {
         if let promptId = request.promptId {
             let combinedAnswer: String
             if request.questions.count <= 1 {
@@ -956,22 +1055,35 @@ final class HermesBackend: AgentBackend {
                     return "\(q.question): \(val)"
                 }.joined(separator: "\n")
             }
+            // Canonical `clarify.respond` accepts `answer` string only; omit extraneous `answers` dict
             var params: [String: Any] = [
                 "session_id": request.sessionId,
                 "execution_generation": request.executionGeneration ?? fallbackGeneration,
                 "prompt_id": promptId,
                 "answer": combinedAnswer
             ]
-            if request.questions.count > 1 || answers.count > 1 {
-                params["answers"] = answers
-            }
             if let profile = profileName, !profile.isEmpty { params["profile"] = profile }
-            _ = try? await ws.request(method: "clarify.respond", params: params, timeoutSeconds: 15)
+            do {
+                _ = try await ws.request(method: "clarify.respond", params: params, timeoutSeconds: 15)
+            } catch let wsErr as HermesWSError {
+                throw AgentBackendError.networkError(wsErr.localizedDescription)
+            }
         } else if let rpcId = request.rpcId {
-            await ws.respondToServerRequest(rpcId: rpcId, result: [
-                "answers": answers,
-                "outcome": "submitted"
-            ])
+            if let epoch = request.connectionEpoch, epoch != currentConnectionEpoch {
+                throw AgentBackendError.notConnected
+            }
+            do {
+                try await ws.respondToServerRequest(rpcId: rpcId, result: [
+                    "answers": answers,
+                    "outcome": "submitted"
+                ])
+            } catch let wsErr as HermesWSError {
+                throw AgentBackendError.networkError(wsErr.localizedDescription)
+            } catch {
+                throw AgentBackendError.networkError(error.localizedDescription)
+            }
+        } else {
+            throw AgentBackendError.decodingError("无效的提问请求标识")
         }
     }
 

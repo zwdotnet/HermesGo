@@ -91,17 +91,16 @@ final class AppStore: ObservableObject {
         promptPipeline.attach(to: self)
         controlCoordinator.attach(to: self)
 
-        NotificationActionManager.shared.onApprovalAction = { [weak self] approvalId, sessionId, choice in
+        NotificationActionManager.shared.onApprovalAction = { [weak self] context, choice in
             guard let self = self else { return }
             await self.controlCoordinator.handleBackgroundNotificationApproval(
-                approvalId: approvalId,
-                sessionId: sessionId,
+                context: context,
                 choice: choice
             )
         }
-        NotificationActionManager.shared.onOpenSession = { [weak self] sessionId in
+        NotificationActionManager.shared.onOpenSession = { [weak self] serverId, sessionId in
             guard let self = self else { return }
-            await self.openSession(id: sessionId)
+            await self.sessionCoordinator.openSessionFromNotification(serverId: serverId, sessionId: sessionId)
         }
 
         timeline.onStreamingChanged = { [weak self] streaming in
@@ -361,8 +360,18 @@ final class AppStore: ObservableObject {
         await controlCoordinator.refreshModels(refresh: refresh)
     }
 
-    func selectModel(provider: String, model: String) async {
-        await controlCoordinator.selectModel(provider: provider, model: model)
+    func selectModel(
+        provider: String,
+        model: String,
+        setAsGlobalDefault: Bool = false,
+        confirmExpensive: Bool = false
+    ) async {
+        await controlCoordinator.selectModel(
+            provider: provider,
+            model: model,
+            setAsGlobalDefault: setAsGlobalDefault,
+            confirmExpensive: confirmExpensive
+        )
     }
 
     func setReasoningEffort(_ level: ReasoningEffortLevel) async {

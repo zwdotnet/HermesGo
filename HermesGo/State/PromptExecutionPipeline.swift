@@ -9,6 +9,7 @@ import UIKit
 final class PromptExecutionPipeline {
     private weak var store: AppStore?
     private var uploadGeneration: UInt64 = 0
+    private var inFlightCreateSession: (contextId: UUID, serverKey: String, task: Task<String?, Never>)?
 
     func attach(to store: AppStore) {
         self.store = store
@@ -16,6 +17,11 @@ final class PromptExecutionPipeline {
 
     func cancelUploadsForServerSwitch() {
         uploadGeneration &+= 1
+        resetInFlightSessionCreation()
+    }
+
+    func resetInFlightSessionCreation() {
+        inFlightCreateSession = nil
     }
 
     // MARK: - Sending & Retrying
@@ -35,36 +41,29 @@ final class PromptExecutionPipeline {
         store.navigation.activeOverlay = .none
 
         let outgoingText = trimmed
-        let currentServerKey = store.connection.activeServerKey
+        let originServerKey = store.connection.activeServerKey
+        let originContextId = store.sessionCoordinator.activeConversationContextId
         let readyImages = store.composer.stagedImages.filter {
-            $0.serverPath != nil && ($0.serverId == nil || $0.serverId == currentServerKey)
+            $0.serverPath != nil && ($0.serverId == nil || $0.serverId == originServerKey)
         }
-        store.composer.clearAfterSend()
 
         if outgoingText.hasPrefix("/") && readyImages.isEmpty {
+            store.composer.clearAfterSend()
             await executeSlashCommand(outgoingText)
             return
         }
 
         if store.isDemoMode {
-            let chatImgs = readyImages.map { ChatImageItem(imageData: $0.image.jpegData(compressionQuality: 0.7)) }
+            store.composer.clearAfterSend()
+            let chatImgs = readyImages.map { item -> ChatImageItem in
+                if let key = item.diskCacheKey {
+                    return ChatImageItem(diskCacheKey: key)
+                }
+                return ChatImageItem(imageData: item.image.jpegData(compressionQuality: 0.7))
+            }
             simulateDemoReply(for: outgoingText, images: chatImgs)
             return
         }
-
-        if !store.backend.isConnected, let server = store.connection.activeServer {
-            await store.connect(to: server, userInitiated: true, silentToast: true)
-        }
-
-        guard store.backend.isConnected else {
-            store.showToast("当前未连接到服务器")
-            store.composer.composerText = outgoingText
-            store.composer.stagedImages = readyImages
-            return
-        }
-
-        store.sessionCoordinator.bumpSessionOpenToken()
-        store.timeline.isLoadingMessages = false
 
         let submissionId = UUID().uuidString.lowercased()
         let attachmentRefs = readyImages.compactMap { item -> OutboxAttachmentRef? in
@@ -72,6 +71,9 @@ final class PromptExecutionPipeline {
             return OutboxAttachmentRef(path: path, mime: item.mimeType)
         }
         let localImages: [ChatImageItem] = readyImages.compactMap { item in
+            if let existingKey = item.diskCacheKey {
+                return ChatImageItem(diskCacheKey: existingKey)
+            }
             guard let data = item.image.jpegData(compressionQuality: 0.72) else { return nil }
             let diskKey = DiskImageCache.shared.storeDataSync(data)
             return ChatImageItem(diskCacheKey: diskKey)
@@ -86,6 +88,22 @@ final class PromptExecutionPipeline {
             submissionId: submissionId,
             attachmentRefs: attachmentRefs
         )
+
+        // Atomically persist outgoing message to disk outbox BEFORE clearing the draft or attempting reconnect
+        LocalDraftOutboxStore.shared.recordSendingSync(OutboxEntry(
+            id: userMsg.id,
+            submissionId: submissionId,
+            serverId: originServerKey,
+            sessionId: store.sessionList.selectedSessionId ?? "__new__",
+            text: outgoingText,
+            attachments: attachmentRefs,
+            createdAt: nowDate.timeIntervalSince1970,
+            state: .sending,
+            lastError: nil
+        ))
+        store.composer.clearAfterSend()
+
+        store.timeline.isLoadingMessages = false
         let wasAlreadyStreaming = store.timeline.isStreaming
         var addedAssistantId: String? = nil
         var batch: [ChatMessage] = [userMsg]
@@ -104,17 +122,23 @@ final class PromptExecutionPipeline {
         store.timeline.updateTurnCount()
         store.timeline.requestScrollToBottom(animated: false)
 
-        LocalDraftOutboxStore.shared.recordSending(OutboxEntry(
-            id: userMsg.id,
-            submissionId: submissionId,
-            serverId: store.connection.activeServerKey,
-            sessionId: store.sessionList.selectedSessionId ?? "__new__",
-            text: outgoingText,
-            attachments: attachmentRefs,
-            createdAt: nowDate.timeIntervalSince1970,
-            state: .sending,
-            lastError: nil
-        ))
+        if !store.backend.isConnected, let server = store.connection.activeServer {
+            await store.connect(to: server, userInitiated: true, silentToast: true)
+        }
+
+        guard store.backend.isConnected else {
+            store.showToast("当前未连接到服务器")
+            markUserMessageFailed(
+                msgId: userMsg.id,
+                errorText: "当前未连接到服务器",
+                runtimeId: nil,
+                addedAssistantId: addedAssistantId,
+                wasAlreadyStreaming: wasAlreadyStreaming,
+                originServerKey: originServerKey,
+                originContextId: originContextId
+            )
+            return
+        }
 
         await submitUserMessage(
             msgId: userMsg.id,
@@ -122,12 +146,16 @@ final class PromptExecutionPipeline {
             text: outgoingText,
             attachmentRefs: attachmentRefs,
             addedAssistantId: addedAssistantId,
-            wasAlreadyStreaming: wasAlreadyStreaming
+            wasAlreadyStreaming: wasAlreadyStreaming,
+            originServerKey: originServerKey,
+            originContextId: originContextId
         )
     }
 
     func retryFailedMessage(_ message: ChatMessage) async {
-        guard let store = store, message.role == .user, message.sendStatus == .failed else { return }
+        guard let store = store,
+              message.role == .user,
+              (message.sendStatus == .failed || message.sendStatus == .unconfirmed) else { return }
         if store.isDemoMode {
             if let idx = store.timeline.messages.lastIndex(where: { $0.id == message.id }) {
                 store.timeline.messages[idx].sendStatus = nil
@@ -144,14 +172,23 @@ final class PromptExecutionPipeline {
             return
         }
 
+        let originServerKey = store.connection.activeServerKey
+        let originContextId = store.sessionCoordinator.activeConversationContextId
+
         if !store.backend.isConnected, let server = store.connection.activeServer {
             await store.connect(to: server, userInitiated: true, silentToast: true)
         }
         guard store.backend.isConnected else {
-            if let idx = store.timeline.messages.lastIndex(where: { $0.id == message.id }) {
+            if store.connection.activeServerKey == originServerKey,
+               store.sessionCoordinator.activeConversationContextId == originContextId,
+               let idx = store.timeline.messages.lastIndex(where: { $0.id == message.id }) {
                 store.timeline.messages[idx].sendStatusDetail = "当前未连接到服务器"
             }
             store.showToast("当前未连接到服务器")
+            return
+        }
+        guard store.connection.activeServerKey == originServerKey,
+              store.sessionCoordinator.activeConversationContextId == originContextId else {
             return
         }
 
@@ -177,10 +214,10 @@ final class PromptExecutionPipeline {
             store.timeline.requestScrollToBottom(animated: true)
         }
 
-        LocalDraftOutboxStore.shared.recordSending(OutboxEntry(
+        LocalDraftOutboxStore.shared.recordSendingSync(OutboxEntry(
             id: message.id,
             submissionId: submissionId,
-            serverId: store.connection.activeServerKey,
+            serverId: originServerKey,
             sessionId: store.sessionList.selectedSessionId ?? "__new__",
             text: message.text,
             attachments: message.attachmentRefs,
@@ -195,7 +232,9 @@ final class PromptExecutionPipeline {
             text: message.text,
             attachmentRefs: message.attachmentRefs,
             addedAssistantId: addedAssistantId,
-            wasAlreadyStreaming: wasAlreadyStreaming
+            wasAlreadyStreaming: wasAlreadyStreaming,
+            originServerKey: originServerKey,
+            originContextId: originContextId
         )
     }
 
@@ -219,6 +258,8 @@ final class PromptExecutionPipeline {
             store.showToast("已撤回排队消息")
             return
         }
+        let originServerKey = store.connection.activeServerKey
+        let originContextId = store.sessionCoordinator.activeConversationContextId
         guard let runtimeId = store.timeline.activeRuntimeSessionId ?? store.sessionList.selectedSessionId else {
             store.showToast("当前会话不可用")
             return
@@ -227,14 +268,20 @@ final class PromptExecutionPipeline {
             try await store.backend.cancelQueuedPrompt(
                 runtimeSessionId: runtimeId,
                 admissionId: message.admissionId,
+                admissionIdKind: message.admissionIdKind,
                 submissionId: message.submissionId,
                 profileName: store.connection.activeServer?.profileName
             )
-            store.timeline.messages.removeAll { $0.id == message.id }
-            store.timeline.updateTurnCount()
+            if store.connection.activeServerKey == originServerKey,
+               store.sessionCoordinator.activeConversationContextId == originContextId {
+                store.timeline.messages.removeAll { $0.id == message.id }
+                store.timeline.updateTurnCount()
+            }
             store.showToast("已撤回排队消息")
         } catch {
             store.showToast(error.localizedDescription)
+            // Reconcile queue snapshot in case the prompt had already started execution on the server
+            await store.streamEngine.reconcileActiveSession(forceReconnectIfUnhealthy: false)
         }
     }
 
@@ -249,23 +296,47 @@ final class PromptExecutionPipeline {
             store.showToast("已更新排队消息")
             return
         }
+        let originServerKey = store.connection.activeServerKey
+        let originContextId = store.sessionCoordinator.activeConversationContextId
         guard let runtimeId = store.timeline.activeRuntimeSessionId ?? store.sessionList.selectedSessionId else {
             store.showToast("当前会话不可用")
             return
         }
+
+        // Generate a fresh replacement submission_id once per edit; reuse it if the same edit is retried after timeout
+        let replacementSubId: String
+        if message.pendingEditText == trimmed, let existingSub = message.pendingEditSubmissionId, !existingSub.isEmpty {
+            replacementSubId = existingSub
+        } else {
+            replacementSubId = UUID().uuidString.lowercased()
+            if let idx = store.timeline.messages.lastIndex(where: { $0.id == message.id }) {
+                store.timeline.messages[idx].pendingEditSubmissionId = replacementSubId
+                store.timeline.messages[idx].pendingEditText = trimmed
+            }
+        }
+
         do {
             let res = try await store.backend.replaceQueuedPrompt(
                 runtimeSessionId: runtimeId,
                 admissionId: message.admissionId,
-                submissionId: message.submissionId,
+                admissionIdKind: message.admissionIdKind,
+                replacementSubmissionId: replacementSubId,
                 newText: trimmed,
                 profileName: store.connection.activeServer?.profileName
             )
-            if let idx = store.timeline.messages.lastIndex(where: { $0.id == message.id }) {
+            if store.connection.activeServerKey == originServerKey,
+               store.sessionCoordinator.activeConversationContextId == originContextId,
+               let idx = store.timeline.messages.lastIndex(where: { $0.id == message.id }) {
                 store.timeline.messages[idx].text = res.text
+                store.timeline.messages[idx].submissionId = res.submissionId ?? replacementSubId
                 if let aid = res.newAdmissionId {
                     store.timeline.messages[idx].admissionId = aid
                 }
+                if let kind = res.newAdmissionIdKind {
+                    store.timeline.messages[idx].admissionIdKind = kind
+                }
+                store.timeline.messages[idx].pendingEditSubmissionId = nil
+                store.timeline.messages[idx].pendingEditText = nil
             }
             store.showToast("已更新排队消息")
         } catch {
@@ -281,63 +352,123 @@ final class PromptExecutionPipeline {
         text outgoingText: String,
         attachmentRefs: [OutboxAttachmentRef],
         addedAssistantId: String?,
-        wasAlreadyStreaming: Bool
+        wasAlreadyStreaming: Bool,
+        originServerKey: String,
+        originContextId: UUID
     ) async {
         guard let store = store else { return }
-        guard let runtimeId = await ensureLiveSession(firstPromptPreview: outgoingText) else {
+        let targetBackend = store.backend
+        let targetProfileName = store.connection.activeServer?.profileName
+
+        guard let runtimeInfo = await ensureLiveSession(
+            firstPromptPreview: outgoingText,
+            originServerKey: originServerKey,
+            originContextId: originContextId
+        ) else {
             markUserMessageFailed(
                 msgId: msgId,
                 errorText: "无法建立会话，请检查连接后重试",
                 runtimeId: nil,
                 addedAssistantId: addedAssistantId,
-                wasAlreadyStreaming: wasAlreadyStreaming
+                wasAlreadyStreaming: wasAlreadyStreaming,
+                originServerKey: originServerKey,
+                originContextId: originContextId
             )
             return
         }
 
-        if let sid = store.sessionList.selectedSessionId {
+        let runtimeId = runtimeInfo.runtimeSessionId
+        let storedId = runtimeInfo.storedSessionId
+        if let sid = storedId {
             LocalDraftOutboxStore.shared.updateSessionId(entryId: msgId, sessionId: sid)
         }
 
-        if !wasAlreadyStreaming {
-            if store.timeline.activeTurnStartedAt == nil { store.timeline.activeTurnStartedAt = Date() }
-            if let started = store.timeline.activeTurnStartedAt {
-                store.streamEngine.recordTurnStart(runtimeSessionId: runtimeId, startedAt: started)
+        let stillInOriginContext = (store.connection.activeServerKey == originServerKey
+            && store.sessionCoordinator.activeConversationContextId == originContextId)
+
+        if stillInOriginContext {
+            if !wasAlreadyStreaming {
+                if store.timeline.activeTurnStartedAt == nil { store.timeline.activeTurnStartedAt = Date() }
+                if let started = store.timeline.activeTurnStartedAt {
+                    store.streamEngine.recordTurnStart(runtimeSessionId: runtimeId, startedAt: started)
+                }
             }
-        }
-        store.sessionList.runningSessionIds.insert(runtimeId)
-        if let sid = store.sessionList.selectedSessionId {
-            store.sessionList.runningSessionIds.insert(sid)
-            store.timeline.persistMessages(store.timeline.messages, serverId: store.connection.activeServerKey, sessionId: sid)
+            store.sessionList.runningSessionIds.insert(runtimeId)
+            if let sid = storedId {
+                store.sessionList.runningSessionIds.insert(sid)
+                store.timeline.persistMessages(store.timeline.messages, serverId: originServerKey, sessionId: sid)
+            }
         }
 
         do {
-            let res = try await store.backend.submitPrompt(
+            let res = try await targetBackend.submitPrompt(
                 runtimeSessionId: runtimeId,
                 submissionId: submissionId,
                 text: outgoingText.isEmpty ? "请查看我发送的图片" : outgoingText,
                 attachments: attachmentRefs,
-                profileName: store.connection.activeServer?.profileName
+                profileName: targetProfileName
             )
-            store.streamEngine.touchStreamActivity()
-            if let gen = res.executionGeneration { store.timeline.activeExecutionGeneration = gen }
-            if let rev = res.revision { store.timeline.activeSessionRevision = rev }
-            if let uIdx = store.timeline.messages.lastIndex(where: { $0.id == msgId }) {
-                store.timeline.messages[uIdx].sendStatus = res.isQueued ? .queued : nil
-                store.timeline.messages[uIdx].sendStatusDetail = nil
-                if let aid = res.admissionId {
-                    store.timeline.messages[uIdx].admissionId = aid
+
+            let inOriginNow = (store.connection.activeServerKey == originServerKey
+                && store.sessionCoordinator.activeConversationContextId == originContextId)
+
+            if res.isTerminalFailure {
+                let reason = res.outcome.map { "服务端拒绝提交 (\($0))" } ?? "服务端拒绝提交 (\(res.status))"
+                markUserMessageFailed(
+                    msgId: msgId,
+                    errorText: reason,
+                    runtimeId: runtimeId,
+                    addedAssistantId: addedAssistantId,
+                    wasAlreadyStreaming: wasAlreadyStreaming,
+                    originServerKey: originServerKey,
+                    originContextId: originContextId
+                )
+                return
+            }
+
+            if !res.isConfirmedAccepted {
+                // `unknown` or missing receipt status: retain persistent outbox entry as `.unconfirmed` for safe verification/retry
+                let detail = "提交回执未知 (\(res.status))，请核对最新消息或点击重试"
+                LocalDraftOutboxStore.shared.markUnconfirmed(id: msgId, detail: detail)
+                if inOriginNow, let uIdx = store.timeline.messages.lastIndex(where: { $0.id == msgId }) {
+                    store.timeline.messages[uIdx].sendStatus = .unconfirmed
+                    store.timeline.messages[uIdx].sendStatusDetail = detail
+                }
+                return
+            }
+
+            LocalDraftOutboxStore.shared.removeOutboxEntry(id: msgId)
+
+            if inOriginNow {
+                store.streamEngine.touchStreamActivity()
+                if let gen = res.executionGeneration { store.timeline.activeExecutionGeneration = gen }
+                if let rev = res.revision { store.timeline.activeSessionRevision = rev }
+                if let uIdx = store.timeline.messages.lastIndex(where: { $0.id == msgId }) {
+                    store.timeline.messages[uIdx].sendStatus = res.isQueued ? .queued : nil
+                    store.timeline.messages[uIdx].sendStatusDetail = nil
+                    if let aid = res.admissionId {
+                        store.timeline.messages[uIdx].admissionId = aid
+                    }
+                    if let kind = res.admissionIdKind {
+                        store.timeline.messages[uIdx].admissionIdKind = kind
+                    }
+                }
+                if let sid = storedId {
+                    store.timeline.persistMessages(store.timeline.messages, serverId: originServerKey, sessionId: sid)
                 }
             }
-            LocalDraftOutboxStore.shared.removeOutboxEntry(id: msgId)
-            store.scheduleRefreshSessions()
+            if store.connection.activeServerKey == originServerKey {
+                store.scheduleRefreshSessions()
+            }
         } catch {
             markUserMessageFailed(
                 msgId: msgId,
                 errorText: error.localizedDescription,
                 runtimeId: runtimeId,
                 addedAssistantId: addedAssistantId,
-                wasAlreadyStreaming: wasAlreadyStreaming
+                wasAlreadyStreaming: wasAlreadyStreaming,
+                originServerKey: originServerKey,
+                originContextId: originContextId
             )
         }
     }
@@ -347,22 +478,41 @@ final class PromptExecutionPipeline {
         errorText: String,
         runtimeId: String?,
         addedAssistantId: String?,
-        wasAlreadyStreaming: Bool
+        wasAlreadyStreaming: Bool,
+        originServerKey: String,
+        originContextId: UUID
     ) {
         guard let store = store else { return }
-        if let uIdx = store.timeline.messages.lastIndex(where: { $0.id == msgId }) {
-            store.timeline.messages[uIdx].sendStatus = .failed
-            store.timeline.messages[uIdx].sendStatusDetail = errorText
+        let isTimeout = errorText.lowercased().contains("timeout") || errorText.contains("超时")
+        if isTimeout {
+            let detail = "请求超时，服务端可能已接收，请核对或点击幂等重试"
+            LocalDraftOutboxStore.shared.markUnconfirmed(id: msgId, detail: detail)
+        } else {
+            LocalDraftOutboxStore.shared.markFailed(id: msgId, error: errorText)
         }
-        LocalDraftOutboxStore.shared.markFailed(id: msgId, error: errorText)
+
+        // Never corrupt the currently viewed session if the user navigated away before this failure arrived
+        guard store.connection.activeServerKey == originServerKey else { return }
+        if let rt = runtimeId, !wasAlreadyStreaming {
+            store.sessionList.runningSessionIds.remove(rt)
+        }
+        guard store.sessionCoordinator.activeConversationContextId == originContextId else { return }
+
+        if let uIdx = store.timeline.messages.lastIndex(where: { $0.id == msgId }) {
+            store.timeline.messages[uIdx].sendStatus = isTimeout ? .unconfirmed : .failed
+            store.timeline.messages[uIdx].sendStatusDetail = isTimeout
+                ? "请求超时，服务端可能已接收，请核对或点击幂等重试"
+                : errorText
+        }
         if !wasAlreadyStreaming {
             store.timeline.flushPendingStreamDeltas()
             store.timeline.isStreaming = false
             store.timeline.statusLine = nil
             store.timeline.activeTurnStartedAt = nil
             store.streamEngine.stopStreamWatchdog()
-            if let rt = runtimeId { store.sessionList.runningSessionIds.remove(rt) }
-            if let sid = store.sessionList.selectedSessionId { store.sessionList.runningSessionIds.remove(sid) }
+            if let sid = store.sessionList.selectedSessionId {
+                store.sessionList.runningSessionIds.remove(sid)
+            }
             if let aId = addedAssistantId,
                let aIdx = store.timeline.messages.lastIndex(where: { $0.id == aId }),
                store.timeline.messages[aIdx].text.isEmpty && !store.timeline.messages[aIdx].hasProcess {
@@ -373,11 +523,11 @@ final class PromptExecutionPipeline {
             }
         }
         if let sid = store.sessionList.selectedSessionId {
-            store.timeline.persistMessages(store.timeline.messages, serverId: store.connection.activeServerKey, sessionId: sid)
+            store.timeline.persistMessages(store.timeline.messages, serverId: originServerKey, sessionId: sid)
         }
     }
 
-    // MARK: - Slash Commands, Interrupt & Live Session Creation
+    // MARK: - Slash Commands, Interrupt & Shared First-Turn Session Creation
 
     func executeSlashCommand(_ command: String) async {
         guard let store = store else { return }
@@ -396,21 +546,34 @@ final class PromptExecutionPipeline {
             store.timeline.messages.append(ChatMessage(role: .assistant, text: "已执行指令 `\(command)`（演示模式）。"))
             return
         }
-        guard store.backend.isConnected, let runtimeId = await ensureLiveSession(firstPromptPreview: command) else {
+        let originServerKey = store.connection.activeServerKey
+        let originContextId = store.sessionCoordinator.activeConversationContextId
+        guard store.backend.isConnected,
+              let live = await ensureLiveSession(
+                  firstPromptPreview: command,
+                  originServerKey: originServerKey,
+                  originContextId: originContextId
+              ) else {
             store.showToast("未连接到服务器")
             return
         }
+        guard store.connection.activeServerKey == originServerKey,
+              store.sessionCoordinator.activeConversationContextId == originContextId else { return }
         store.timeline.messages.append(ChatMessage(role: .user, text: command))
         do {
             let output = try await store.backend.executeSlashCommand(
-                runtimeSessionId: runtimeId,
+                runtimeSessionId: live.runtimeSessionId,
                 command: command,
                 profileName: store.connection.activeServer?.profileName
             )
+            guard store.connection.activeServerKey == originServerKey,
+                  store.sessionCoordinator.activeConversationContextId == originContextId else { return }
             store.timeline.messages.append(ChatMessage(role: .assistant, text: output))
             store.timeline.requestScrollToBottom()
             store.scheduleRefreshSessions()
         } catch {
+            guard store.connection.activeServerKey == originServerKey,
+                  store.sessionCoordinator.activeConversationContextId == originContextId else { return }
             store.timeline.messages.append(ChatMessage(role: .assistant, text: "", errorMessage: error.localizedDescription))
         }
     }
@@ -446,45 +609,101 @@ final class PromptExecutionPipeline {
         }
     }
 
-    private func ensureLiveSession(firstPromptPreview: String?) async -> String? {
-        guard let store = store else { return nil }
-        if let existing = store.timeline.activeRuntimeSessionId {
-            return existing
-        }
-        if let storedId = store.sessionList.selectedSessionId {
-            return await store.sessionCoordinator.attachRuntimeSession(storedId: storedId, showError: true)
-        }
-        do {
-            let res = try await store.backend.createSession(
-                cwd: store.composer.selectedWorkspaceCwd.isEmpty ? nil : store.composer.selectedWorkspaceCwd,
-                model: store.modelConfig.currentModel.isEmpty ? nil : store.modelConfig.currentModel,
-                provider: store.modelConfig.currentProvider.isEmpty ? nil : store.modelConfig.currentProvider,
-                reasoning: store.modelConfig.currentModelSupportsReasoning ? store.modelConfig.reasoningEffort.rawValue : nil,
-                profileName: store.connection.activeServer?.profileName
-            )
-            store.timeline.activeRuntimeSessionId = res.runtimeSessionId
-            store.sessionList.selectedSessionId = res.storedSessionId
-            if let rev = res.revision { store.timeline.activeSessionRevision = rev }
-            if let gen = res.executionGeneration { store.timeline.activeExecutionGeneration = gen }
-            if let info = res.info { store.streamEngine.applySessionLiveInfo(info) }
-
-            let preview = (firstPromptPreview?.isEmpty == false) ? firstPromptPreview : "新对话"
-            store.sessionList.insertOptimisticSession(
-                id: res.storedSessionId,
-                title: nil,
-                preview: preview,
-                cwd: store.composer.selectedWorkspaceCwd,
-                model: store.modelConfig.currentModel,
-                running: true,
-                serverId: store.connection.activeServerKey
-            )
-            store.composer.updateDraftContext(serverId: store.connection.activeServerId, sessionId: res.storedSessionId, restoreSaved: false)
-            store.sessionCoordinator.persistSessionUIState(sessionId: res.storedSessionId, isPinnedToBottom: true)
-            return res.runtimeSessionId
-        } catch {
-            store.showToast("创建会话失败: \(error.localizedDescription)")
+    private func ensureLiveSession(
+        firstPromptPreview: String?,
+        originServerKey: String,
+        originContextId: UUID
+    ) async -> (runtimeSessionId: String, storedSessionId: String?)? {
+        guard let store = store,
+              store.connection.activeServerKey == originServerKey,
+              store.sessionCoordinator.activeConversationContextId == originContextId else {
             return nil
         }
+        if let existing = store.timeline.activeRuntimeSessionId {
+            return (existing, store.sessionList.selectedSessionId)
+        }
+        if let storedId = store.sessionList.selectedSessionId {
+            guard let rt = await store.sessionCoordinator.attachRuntimeSession(storedId: storedId, showError: true) else {
+                return nil
+            }
+            return (rt, storedId)
+        }
+
+        // Coalesce rapid consecutive first-turn sends on the same unsaved draft so `session.create` runs only ONCE
+        if let pending = inFlightCreateSession,
+           pending.contextId == originContextId,
+           pending.serverKey == originServerKey {
+            guard let sharedRuntimeId = await pending.task.value else { return nil }
+            let storedId = (store.sessionCoordinator.activeConversationContextId == originContextId)
+                ? store.sessionList.selectedSessionId
+                : nil
+            return (sharedRuntimeId, storedId)
+        }
+
+        let targetBackend = store.backend
+        let capturedCwd = store.composer.selectedWorkspaceCwd
+        let capturedModel = store.modelConfig.currentModel
+        let capturedProvider = store.modelConfig.currentProvider
+        let capturedReasoning = store.modelConfig.currentModelSupportsReasoning ? store.modelConfig.reasoningEffort.rawValue : nil
+        let capturedProfileName = store.connection.activeServer?.profileName
+        let capturedServerId = store.connection.activeServerId
+
+        let createTask = Task<String?, Never> { @MainActor [weak self] in
+            guard let self = self, let store = self.store else { return nil }
+            defer {
+                if self.inFlightCreateSession?.contextId == originContextId {
+                    self.inFlightCreateSession = nil
+                }
+            }
+            do {
+                let res = try await targetBackend.createSession(
+                    cwd: capturedCwd.isEmpty ? nil : capturedCwd,
+                    model: capturedModel.isEmpty ? nil : capturedModel,
+                    provider: capturedProvider.isEmpty ? nil : capturedProvider,
+                    reasoning: capturedReasoning,
+                    profileName: capturedProfileName
+                )
+                guard store.connection.activeServerKey == originServerKey else {
+                    return nil
+                }
+
+                let preview = (firstPromptPreview?.isEmpty == false) ? firstPromptPreview : "新对话"
+                store.sessionList.insertOptimisticSession(
+                    id: res.storedSessionId,
+                    title: nil,
+                    preview: preview,
+                    cwd: capturedCwd,
+                    model: capturedModel,
+                    running: true,
+                    serverId: originServerKey
+                )
+
+                // Bind to active timeline ONLY if the user has not switched away to another conversation
+                if store.sessionCoordinator.activeConversationContextId == originContextId {
+                    store.timeline.activeRuntimeSessionId = res.runtimeSessionId
+                    store.sessionList.selectedSessionId = res.storedSessionId
+                    if let rev = res.revision { store.timeline.activeSessionRevision = rev }
+                    if let gen = res.executionGeneration { store.timeline.activeExecutionGeneration = gen }
+                    if let info = res.info { store.streamEngine.applySessionLiveInfo(info) }
+                    store.composer.updateDraftContext(serverId: capturedServerId, sessionId: res.storedSessionId, restoreSaved: false)
+                    store.sessionCoordinator.persistSessionUIState(sessionId: res.storedSessionId, isPinnedToBottom: true)
+                }
+                return res.runtimeSessionId
+            } catch {
+                if store.connection.activeServerKey == originServerKey,
+                   store.sessionCoordinator.activeConversationContextId == originContextId {
+                    store.showToast("创建会话失败: \(error.localizedDescription)")
+                }
+                return nil
+            }
+        }
+
+        inFlightCreateSession = (contextId: originContextId, serverKey: originServerKey, task: createTask)
+        guard let runtimeId = await createTask.value else { return nil }
+        let storedId = (store.sessionCoordinator.activeConversationContextId == originContextId)
+            ? store.sessionList.selectedSessionId
+            : nil
+        return (runtimeId, storedId)
     }
 
     // MARK: - Image Uploads

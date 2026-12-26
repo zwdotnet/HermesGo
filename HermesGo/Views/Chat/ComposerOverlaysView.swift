@@ -132,9 +132,39 @@ struct ModelSettingsPopover: View {
                         )
                 )
                 .padding(.horizontal, 8)
-                .padding(.bottom, 8)
+                .padding(.bottom, 4)
                 .animation(MotionCurves.control, value: effort)
             }
+
+            // Explicit scope indicator + opt-in "设为默认" so session switches never silently overwrite gateway main config
+            HStack(spacing: 6) {
+                Text(store.sessionList.selectedSessionId != nil ? "范围：仅当前会话" : "范围：当前新对话")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(theme.textTertiary)
+                Spacer(minLength: 4)
+                if !modelConfig.currentModel.isEmpty {
+                    Button {
+                        Haptic.light()
+                        Task {
+                            await store.selectModel(
+                                provider: modelConfig.currentProvider,
+                                model: modelConfig.currentModel,
+                                setAsGlobalDefault: true
+                            )
+                        }
+                    } label: {
+                        Text("设为默认")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(theme.accent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(Capsule().fill(theme.accentSoft))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.bottom, 10)
         }
         .frame(width: 292)
         .background(
