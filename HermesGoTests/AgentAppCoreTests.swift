@@ -1,5 +1,6 @@
 import AgentAppCore
 import Foundation
+import Security
 import XCTest
 
 final class AgentAppCoreTests: XCTestCase {
@@ -355,14 +356,56 @@ final class AgentAppCoreTests: XCTestCase {
     }
 
     func testKeychainAtomicUpdateAndSQLiteMidBatchRollback() {
-        let testKey = "agentcore.test.secret.\(UUID().uuidString)"
-        defer { KeychainStore.delete(forKey: testKey) }
+        var storage: [String: Data] = [:]
+        var deleteCallCount = 0
+        var failNextUpdate = false
+        let mockDriver = KeychainDriver(
+            update: { query, attrs in
+                if failNextUpdate { return errSecIO }
+                let account = (query[kSecAttrAccount as String] as? String) ?? ""
+                guard storage[account] != nil else { return errSecItemNotFound }
+                if let data = attrs[kSecValueData as String] as? Data {
+                    storage[account] = data
+                }
+                return errSecSuccess
+            },
+            add: { attrs in
+                let account = (attrs[kSecAttrAccount as String] as? String) ?? ""
+                if let data = attrs[kSecValueData as String] as? Data {
+                    storage[account] = data
+                    return errSecSuccess
+                }
+                return errSecParam
+            },
+            copyMatching: { query in
+                let account = (query[kSecAttrAccount as String] as? String) ?? ""
+                if let data = storage[account] {
+                    return (errSecSuccess, data)
+                }
+                return (errSecItemNotFound, nil)
+            },
+            delete: { query in
+                deleteCallCount += 1
+                let account = (query[kSecAttrAccount as String] as? String) ?? ""
+                storage.removeValue(forKey: account)
+                return errSecSuccess
+            }
+        )
+        KeychainStore.setTestingDriver(mockDriver)
+        defer { KeychainStore.setTestingDriver(nil) }
 
+        let testKey = "agentcore.test.secret.\(UUID().uuidString)"
         XCTAssertTrue(KeychainStore.save("initial-secret", forKey: testKey))
         XCTAssertEqual(KeychainStore.load(forKey: testKey), "initial-secret")
-        // Second save exercises `SecItemUpdate` in-place without delete-first gap
+        // Second save exercises `SecItemUpdate` in-place with ZERO `SecItemDelete` calls
         XCTAssertTrue(KeychainStore.save("updated-secret", forKey: testKey))
         XCTAssertEqual(KeychainStore.load(forKey: testKey), "updated-secret")
+        XCTAssertEqual(deleteCallCount, 0)
+        // Simulated update failure returns false and preserves the previous secret intact
+        failNextUpdate = true
+        XCTAssertFalse(KeychainStore.save("corrupted-attempt", forKey: testKey))
+        XCTAssertEqual(KeychainStore.load(forKey: testKey), "updated-secret")
+        failNextUpdate = false
         XCTAssertTrue(KeychainStore.delete(forKey: testKey))
         XCTAssertNil(KeychainStore.load(forKey: testKey))
 

@@ -554,10 +554,19 @@ final class HermesHTTPClient {
             let sameOrigin = LinkResolver.isSameOrigin(currentURL, as: cfg.baseURL)
             var req = URLRequest(url: currentURL, timeoutInterval: 25)
             req.httpMethod = "GET"
+            req.httpShouldHandleCookies = sameOrigin
             req.setValue("image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
-            if sameOrigin, cfg.authMode == .bearerToken, !cfg.bearerToken.isEmpty {
-                req.setValue("Bearer \(cfg.bearerToken)", forHTTPHeaderField: "Authorization")
-                req.setValue(cfg.bearerToken, forHTTPHeaderField: "X-Hermes-Session-Token")
+            if sameOrigin {
+                if cfg.authMode == .bearerToken && !cfg.bearerToken.isEmpty {
+                    req.setValue("Bearer \(cfg.bearerToken)", forHTTPHeaderField: "Authorization")
+                    req.setValue(cfg.bearerToken, forHTTPHeaderField: "X-Hermes-Session-Token")
+                }
+                if let cookies = session.configuration.httpCookieStorage?.cookies(for: currentURL),
+                   !cookies.isEmpty {
+                    for (header, value) in HTTPCookie.requestHeaderFields(with: cookies) {
+                        req.setValue(value, forHTTPHeaderField: header)
+                    }
+                }
             }
 
             let activeSession = sameOrigin ? session : unauthenticatedSession

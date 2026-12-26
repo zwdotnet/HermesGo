@@ -51,6 +51,11 @@ public final class NotificationActionManager: NSObject, UNUserNotificationCenter
     private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
     private var hasRegisteredCategories: Bool = false
 
+    /// `UNUserNotificationCenter.current()` asserts inside standalone `xctest` runners without a host `.app` bundle.
+    private var hasAppBundleContext: Bool {
+        Bundle.main.bundleURL.pathExtension == "app"
+    }
+
     private override init() {
         super.init()
     }
@@ -66,7 +71,7 @@ public final class NotificationActionManager: NSObject, UNUserNotificationCenter
 
     public func configure(isDemoMode: Bool) {
         self.isDemoMode = isDemoMode
-        guard !isDemoMode, !hasRegisteredCategories else { return }
+        guard !isDemoMode, hasAppBundleContext, !hasRegisteredCategories else { return }
         hasRegisteredCategories = true
 
         let center = UNUserNotificationCenter.current()
@@ -104,7 +109,7 @@ public final class NotificationActionManager: NSObject, UNUserNotificationCenter
     }
 
     public func requestAuthorizationIfNeeded() async -> Bool {
-        guard !isDemoMode else { return false }
+        guard !isDemoMode, hasAppBundleContext else { return false }
         let center = UNUserNotificationCenter.current()
         let settings = await center.notificationSettings()
         switch settings.authorizationStatus {
@@ -122,7 +127,7 @@ public final class NotificationActionManager: NSObject, UNUserNotificationCenter
     // MARK: - Background Grace Window (~25-30s while streaming in background)
 
     public func beginBackgroundGraceTask(reason: String) {
-        guard !isDemoMode, backgroundTaskId == .invalid else { return }
+        guard !isDemoMode, hasAppBundleContext, backgroundTaskId == .invalid else { return }
         let id = UIApplication.shared.beginBackgroundTask(withName: reason) { [weak self] in
             Task { @MainActor [weak self] in
                 self?.endBackgroundGraceTask()
@@ -147,7 +152,7 @@ public final class NotificationActionManager: NSObject, UNUserNotificationCenter
         sessionTitle: String,
         commandSummary: String
     ) {
-        guard !isDemoMode else { return }
+        guard !isDemoMode, hasAppBundleContext else { return }
         let prefix = AgentAppIdentity.current.notificationPrefix
         Task {
             let allowed = await isAuthorized()
@@ -185,7 +190,7 @@ public final class NotificationActionManager: NSObject, UNUserNotificationCenter
     }
 
     public func postCompletionNotification(serverId: String, sessionId: String, sessionTitle: String, preview: String) {
-        guard !isDemoMode else { return }
+        guard !isDemoMode, hasAppBundleContext else { return }
         let identity = AgentAppIdentity.current
         Task {
             let allowed = await isAuthorized()
@@ -215,7 +220,7 @@ public final class NotificationActionManager: NSObject, UNUserNotificationCenter
         serverId: String? = nil,
         sessionId: String? = nil
     ) {
-        guard !isDemoMode else { return }
+        guard !isDemoMode, hasAppBundleContext else { return }
         let prefix = AgentAppIdentity.current.notificationPrefix
         var ids = ["\(prefix)-approval-\(approvalId)"]
         if let srv = serverId, let sid = sessionId {
@@ -226,6 +231,7 @@ public final class NotificationActionManager: NSObject, UNUserNotificationCenter
     }
 
     private func isAuthorized() async -> Bool {
+        guard hasAppBundleContext else { return false }
         let settings = await UNUserNotificationCenter.current().notificationSettings()
         switch settings.authorizationStatus {
         case .authorized, .provisional, .ephemeral: return true

@@ -64,7 +64,8 @@ final class AppStore: ObservableObject {
     init(
         demoMode: Bool = false,
         backendRegistry: AgentBackendRegistry,
-        initialBackend: AgentBackend? = nil
+        initialBackend: AgentBackend? = nil,
+        autoConnectOnInit: Bool = (Bundle.main.bundleURL.pathExtension == "app")
     ) {
         self.isDemoMode = demoMode
         self.backendRegistry = backendRegistry
@@ -123,11 +124,15 @@ final class AppStore: ObservableObject {
                 connectionCoordinator.recordInitialServerContext(server)
                 sessionList.activeServerKey = server.id.uuidString
                 sessionCoordinator.hydrateOfflineSnapshot(for: server)
-                connectionCoordinator.startNetworkMonitor()
-                Task { await connect(to: server, userInitiated: true) }
+                if autoConnectOnInit {
+                    connectionCoordinator.startNetworkMonitor()
+                    Task { await connect(to: server, userInitiated: true) }
+                }
             } else {
                 composer.updateDraftContext(serverId: nil, sessionId: nil, restoreSaved: true)
-                connectionCoordinator.startNetworkMonitor()
+                if autoConnectOnInit {
+                    connectionCoordinator.startNetworkMonitor()
+                }
                 navigation.isServerSetupPresented = true
             }
         }

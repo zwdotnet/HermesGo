@@ -1,8 +1,15 @@
 import AgentAppCore
 import Foundation
+import Security
 import XCTest
 
 final class HermesGoBusinessTests: XCTestCase {
+
+    override func setUp() {
+        super.setUp()
+        UserDefaults.standard.removeObject(forKey: "hermesgo.servers.v1")
+        UserDefaults.standard.removeObject(forKey: "hermesgo.activeServerId.v1")
+    }
 
     // MARK: - Markdown Block & Inline Parser
 
@@ -379,6 +386,37 @@ final class HermesGoBusinessTests: XCTestCase {
 
     @MainActor
     func testOverlappingConnectionsAndServerCRUDBoundaries() async throws {
+        let kcLock = NSLock()
+        var kcBox: [String: Data] = [:]
+        KeychainStore.setTestingDriver(KeychainDriver(
+            update: { query, attrs in
+                kcLock.lock(); defer { kcLock.unlock() }
+                let k = (query[kSecAttrAccount as String] as? String) ?? ""
+                guard kcBox[k] != nil else { return errSecItemNotFound }
+                kcBox[k] = attrs[kSecValueData as String] as? Data
+                return errSecSuccess
+            },
+            add: { attrs in
+                kcLock.lock(); defer { kcLock.unlock() }
+                let k = (attrs[kSecAttrAccount as String] as? String) ?? ""
+                kcBox[k] = attrs[kSecValueData as String] as? Data
+                return errSecSuccess
+            },
+            copyMatching: { query in
+                kcLock.lock(); defer { kcLock.unlock() }
+                let k = (query[kSecAttrAccount as String] as? String) ?? ""
+                if let d = kcBox[k] { return (errSecSuccess, d) }
+                return (errSecItemNotFound, nil)
+            },
+            delete: { query in
+                kcLock.lock(); defer { kcLock.unlock() }
+                let k = (query[kSecAttrAccount as String] as? String) ?? ""
+                kcBox.removeValue(forKey: k)
+                return errSecSuccess
+            }
+        ))
+        defer { KeychainStore.setTestingDriver(nil) }
+
         let mockBackend = ControlledMockBackend()
         let registry = AgentBackendRegistry()
         registry.register(.hermes, isDefault: true) { mockBackend }
@@ -919,7 +957,7 @@ private final class OriginAuditURLProtocol: URLProtocol {
 
 /// Thread-safe, deadlock-proof async rendezvous gate for deterministic concurrency unit tests.
 /// Buffers early `release`/`fail` calls and enforces a 5-second safety timeout so CI never hangs.
-final class AsyncTestGate<T> {
+final class AsyncTestGate<T>: @unchecked Sendable {
     private let lock = NSLock()
     private var pendingResult: Result<T, Error>?
     private var waiter: CheckedContinuation<T, Error>?
