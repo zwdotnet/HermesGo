@@ -9,7 +9,9 @@ import UIKit
 final class PromptExecutionPipeline {
     private weak var store: AppStore?
     private var uploadGeneration: UInt64 = 0
+    private var submissionSequence: UInt64 = 0
     private var inFlightCreateSession: (contextId: UUID, serverKey: String, task: Task<String?, Never>)?
+    private var pendingSubmissionTail: (seq: UInt64, contextId: UUID, serverKey: String, task: Task<Void, Never>)?
 
     func attach(to store: AppStore) {
         self.store = store
@@ -22,6 +24,7 @@ final class PromptExecutionPipeline {
 
     func resetInFlightSessionCreation() {
         inFlightCreateSession = nil
+        pendingSubmissionTail = nil
     }
 
     // MARK: - Sending & Retrying
@@ -355,6 +358,50 @@ final class PromptExecutionPipeline {
     // MARK: - Submission & Failure Handling
 
     private func submitUserMessage(
+        msgId: String,
+        submissionId: String,
+        text outgoingText: String,
+        attachmentRefs: [OutboxAttachmentRef],
+        addedAssistantId: String?,
+        wasAlreadyStreaming: Bool,
+        originServerKey: String,
+        originContextId: UUID
+    ) async {
+        // Serialize prompt submissions per conversation in strict FIFO input order so rapid consecutive
+        // sends on a newly created session never invert due to cooperative task wakeup ordering.
+        let previousSubmission: Task<Void, Never>? = {
+            if let tail = pendingSubmissionTail,
+               tail.contextId == originContextId,
+               tail.serverKey == originServerKey {
+                return tail.task
+            }
+            return nil
+        }()
+
+        submissionSequence &+= 1
+        let mySeq = submissionSequence
+        let currentTask = Task<Void, Never> { @MainActor [weak self] in
+            await previousSubmission?.value
+            guard let self = self else { return }
+            await self.performOrderedUserMessageSubmit(
+                msgId: msgId,
+                submissionId: submissionId,
+                text: outgoingText,
+                attachmentRefs: attachmentRefs,
+                addedAssistantId: addedAssistantId,
+                wasAlreadyStreaming: wasAlreadyStreaming,
+                originServerKey: originServerKey,
+                originContextId: originContextId
+            )
+        }
+        pendingSubmissionTail = (seq: mySeq, contextId: originContextId, serverKey: originServerKey, task: currentTask)
+        await currentTask.value
+        if pendingSubmissionTail?.seq == mySeq {
+            pendingSubmissionTail = nil
+        }
+    }
+
+    private func performOrderedUserMessageSubmit(
         msgId: String,
         submissionId: String,
         text outgoingText: String,

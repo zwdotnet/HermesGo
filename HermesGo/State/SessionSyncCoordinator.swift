@@ -13,6 +13,7 @@ final class SessionSyncCoordinator {
     private(set) var activeConversationContextId: UUID = UUID()
     private var pendingSessionsRefresh: Bool = false
     private var pendingIncludeArchived: Bool = false
+    private var activeSessionsRefreshTask: Task<Void, Never>?
     private var sessionsRefreshDebounceTask: Task<Void, Never>?
     private var anchorPersistDebounceTask: Task<Void, Never>?
     private var inFlightAttachTasks: [String: Task<String?, Never>] = [:]
@@ -38,6 +39,10 @@ final class SessionSyncCoordinator {
     }
 
     func resetOnServerSwitch() {
+        activeSessionsRefreshTask?.cancel()
+        activeSessionsRefreshTask = nil
+        pendingSessionsRefresh = false
+        pendingIncludeArchived = false
         hasLoadedArchivedOnce = false
         activeConversationContextId = UUID()
         nextActiveSessionsOffset = 0
@@ -49,6 +54,8 @@ final class SessionSyncCoordinator {
     }
 
     func resetOnDisconnect() {
+        activeSessionsRefreshTask?.cancel()
+        activeSessionsRefreshTask = nil
         sessionsRefreshDebounceTask?.cancel()
         sessionsRefreshDebounceTask = nil
         flushPendingReadingPositionImmediately()
@@ -161,25 +168,39 @@ final class SessionSyncCoordinator {
 
     func refreshSessions(includeArchived: Bool = false) async {
         guard let store = store, !store.isDemoMode else { return }
-        if store.sessionList.isLoadingSessions {
+        if let inFlight = activeSessionsRefreshTask {
             pendingSessionsRefresh = true
             pendingIncludeArchived = pendingIncludeArchived || includeArchived
+            await inFlight.value
             return
         }
-        let targetServerKey = store.connection.activeServerKey
-        let targetBackend = store.backend
-        store.sessionList.isLoadingSessions = true
-        defer {
-            store.sessionList.isLoadingSessions = false
-            if pendingSessionsRefresh {
-                pendingSessionsRefresh = false
-                let nextArchived = pendingIncludeArchived
-                pendingIncludeArchived = false
-                Task { [weak self] in
-                    await self?.refreshSessions(includeArchived: nextArchived)
-                }
+
+        let initialArchivedFlag = includeArchived
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            guard let self = self, let store = self.store, !store.isDemoMode else { return }
+            var nextArchivedFlag = initialArchivedFlag
+            store.sessionList.isLoadingSessions = true
+            defer {
+                store.sessionList.isLoadingSessions = false
+                self.activeSessionsRefreshTask = nil
+            }
+            while !Task.isCancelled {
+                await self.performSingleSessionsRefreshPass(includeArchived: nextArchivedFlag)
+                guard self.pendingSessionsRefresh, !Task.isCancelled else { break }
+                self.pendingSessionsRefresh = false
+                let queuedArchived = self.pendingIncludeArchived
+                self.pendingIncludeArchived = false
+                nextArchivedFlag = queuedArchived
             }
         }
+        activeSessionsRefreshTask = task
+        await task.value
+    }
+
+    private func performSingleSessionsRefreshPass(includeArchived: Bool) async {
+        guard let store = store, !store.isDemoMode else { return }
+        let targetServerKey = store.connection.activeServerKey
+        let targetBackend = store.backend
         do {
             let activeLimit = activeSessionsPageSize
             let archivedLimit = archivedSessionsPageSize
