@@ -169,6 +169,8 @@ jobs:
             -destination "id=${{ steps.sim.outputs.udid }}" \
             -derivedDataPath build/SimDerivedData \
             -only-testing:HermesGoTests \
+            -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 60 \
             ONLY_ACTIVE_ARCH=YES \
             CODE_SIGNING_ALLOWED=YES \
             CODE_SIGN_IDENTITY="-" \

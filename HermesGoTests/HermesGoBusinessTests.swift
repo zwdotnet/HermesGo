@@ -406,7 +406,7 @@ final class HermesGoBusinessTests: XCTestCase {
         }
 
         // Suspend A in handshake, then connect B immediately; B must stay connected even when A finishes/fails
-        mockBackend.suspendTargetHost = "192.168.1.10"
+        let connectGateA = mockBackend.armConnectGate(forHost: "192.168.1.10")
         mockBackend.sessionsByHost["192.168.1.10"] = [SessionSummary(id: "shared-s1", title: "From A", cwd: "/srv/a")]
         mockBackend.sessionsByHost["192.168.1.20"] = [SessionSummary(id: "shared-s1", title: "From B", cwd: "/srv/b")]
 
@@ -414,7 +414,7 @@ final class HermesGoBusinessTests: XCTestCase {
         store.connection.upsertServer(serverA, secret: "pass-A")
 
         let taskA = Task { await store.connect(to: serverA, userInitiated: true) }
-        try? await Task.sleep(nanoseconds: 60_000_000)
+        await connectGateA.waitUntilArrived()
 
         // Save & connect B through real store state while A is still suspended
         store.connection.upsertServer(serverB, secret: "tok-B")
@@ -423,7 +423,7 @@ final class HermesGoBusinessTests: XCTestCase {
         XCTAssertEqual(store.connection.connectionState, .connected(version: "1.2.0-192.168.1.20"))
 
         // Release suspended A with failure: B's connection MUST remain valid
-        mockBackend.releaseSuspended(throwing: AgentBackendError.networkError("A timed out"))
+        connectGateA.fail(AgentBackendError.networkError("A timed out"))
         await taskA.value
         XCTAssertEqual(store.connection.activeServerId, serverB.id)
         XCTAssertEqual(store.connection.connectionState, .connected(version: "1.2.0-192.168.1.20"))
@@ -473,22 +473,23 @@ final class HermesGoBusinessTests: XCTestCase {
         await store.connect(to: server, userInitiated: true)
 
         // 1. Open session A while suspending `resumeSession`, then tap "新对话" before A returns
-        mockBackend.suspendResumeSessionId = "sess-A"
+        let resumeGateA = mockBackend.armResumeGate(forSessionId: "sess-A")
         let openATask = Task { await store.openSession(id: "sess-A") }
-        try? await Task.sleep(nanoseconds: 40_000_000)
+        await resumeGateA.waitUntilArrived()
 
         store.startNewSession()
         XCTAssertNil(store.sessionList.selectedSessionId)
         XCTAssertNil(store.timeline.activeRuntimeSessionId)
 
         // Late completion of A's resume MUST NOT hijack the blank new conversation
-        mockBackend.releaseSuspendedResume(runtimeId: "rt-A")
+        resumeGateA.release("rt-A")
         await openATask.value
+        try? await Task.sleep(nanoseconds: 20_000_000)
         XCTAssertNil(store.sessionList.selectedSessionId)
         XCTAssertNil(store.timeline.activeRuntimeSessionId)
 
         // 2. Two rapid sends on the blank new conversation must share a single `createSession` call
-        mockBackend.suspendCreateSession = true
+        let createGate = mockBackend.armCreateGate()
         mockBackend.submitResponses = [
             PromptSubmitResult(status: "accepted", admissionId: nil, revision: 1, executionGeneration: 1),
             PromptSubmitResult(status: "queued", admissionId: "adm-2", admissionIdKind: .admission, revision: 2, executionGeneration: 1)
@@ -496,13 +497,13 @@ final class HermesGoBusinessTests: XCTestCase {
 
         store.composer.setComposerTextSilently("第一条首发消息")
         let send1 = Task { await store.sendCurrentMessage() }
-        try? await Task.sleep(nanoseconds: 30_000_000)
+        await createGate.waitUntilArrived()
 
         store.composer.setComposerTextSilently("紧接着第二条消息")
         let send2 = Task { await store.sendCurrentMessage() }
-        try? await Task.sleep(nanoseconds: 30_000_000)
+        try? await Task.sleep(nanoseconds: 25_000_000)
 
-        mockBackend.releaseSuspendedCreate(runtimeId: "rt-created-1", storedId: "st-created-1")
+        createGate.release(("rt-created-1", "st-created-1"))
         await send1.value
         await send2.value
 
@@ -513,10 +514,10 @@ final class HermesGoBusinessTests: XCTestCase {
         // 3. Selecting a model while resuming a saved session waits for resume and calls mutateSessionModel (ZERO setDefaultModel calls)
         store.sessionList.selectedSessionId = "sess-B"
         store.timeline.activeRuntimeSessionId = nil
-        mockBackend.suspendResumeSessionId = "sess-B"
+        let resumeGateB = mockBackend.armResumeGate(forSessionId: "sess-B")
         let modelSwitchTask = Task { await store.selectModel(provider: "provider-a", model: "claude-opus-5.5") }
-        try? await Task.sleep(nanoseconds: 30_000_000)
-        mockBackend.releaseSuspendedResume(runtimeId: "rt-B")
+        await resumeGateB.waitUntilArrived()
+        resumeGateB.release("rt-B")
         await modelSwitchTask.value
 
         XCTAssertEqual(mockBackend.setDefaultModelCallCount, 0, "Session model picker must NEVER silently overwrite gateway default model")
@@ -605,12 +606,12 @@ final class HermesGoBusinessTests: XCTestCase {
         ]
         let targetNode = store.timeline.messages[2]
         mockBackend.isConnected = false
-        mockBackend.suspendTargetHost = "192.168.1.10"
+        let branchConnectGate = mockBackend.armConnectGate(forHost: "192.168.1.10")
         let branchTask = Task { await store.branchSession(at: targetNode) }
-        try? await Task.sleep(nanoseconds: 30_000_000)
+        await branchConnectGate.waitUntilArrived()
         // Simulate user starting a blank conversation (messages count becomes 0) while reconnect is in flight
         store.startNewSession()
-        mockBackend.releaseSuspended()
+        branchConnectGate.release(())
         await branchTask.value
         XCTAssertNil(store.sessionList.selectedSessionId)
     }
@@ -782,15 +783,15 @@ final class HermesGoBusinessTests: XCTestCase {
         XCTAssertTrue(store.timeline.hasMoreHistory)
 
         // Suspend older page load, send a new message in the same session, then release the older page
-        mockBackend.suspendNextOlderFetch = true
+        let olderGate = mockBackend.armOlderFetchGate()
         let olderTask = Task { await store.loadOlderMessages(beforePrepend: {}) }
-        try? await Task.sleep(nanoseconds: 30_000_000)
+        await olderGate.waitUntilArrived()
         XCTAssertTrue(store.timeline.isLoadingOlderMessages)
 
         store.composer.setComposerTextSilently("翻页途中发出的新消息")
         await store.sendCurrentMessage()
 
-        mockBackend.releaseOlderFetch()
+        olderGate.release(())
         await olderTask.value
         XCTAssertFalse(store.timeline.isLoadingOlderMessages, "isLoadingOlderMessages must reset cleanly even when a prompt was sent mid-pagination")
         XCTAssertTrue(store.timeline.hasMoreHistory)
@@ -916,7 +917,90 @@ private final class OriginAuditURLProtocol: URLProtocol {
     override func stopLoading() {}
 }
 
+/// Thread-safe, deadlock-proof async rendezvous gate for deterministic concurrency unit tests.
+/// Buffers early `release`/`fail` calls and enforces a 5-second safety timeout so CI never hangs.
+final class AsyncTestGate<T> {
+    private let lock = NSLock()
+    private var pendingResult: Result<T, Error>?
+    private var waiter: CheckedContinuation<T, Error>?
+    private var arrivalWaiters: [CheckedContinuation<Void, Never>] = []
+    private var hasArrived: Bool = false
+
+    func wait(timeoutSeconds: Double = 5.0) async throws -> T {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<T, Error>) in
+            var toNotify: [CheckedContinuation<Void, Never>] = []
+            var immediate: Result<T, Error>?
+            lock.lock()
+            hasArrived = true
+            toNotify = arrivalWaiters
+            arrivalWaiters.removeAll()
+            if let res = pendingResult {
+                pendingResult = nil
+                immediate = res
+            } else {
+                waiter = cont
+            }
+            lock.unlock()
+
+            for w in toNotify { w.resume() }
+            if let immediate = immediate {
+                cont.resume(with: immediate)
+            } else {
+                DispatchQueue.global().asyncAfter(deadline: .now() + timeoutSeconds) { [weak self] in
+                    self?.fail(AgentBackendError.networkError("AsyncTestGate wait timed out"))
+                }
+            }
+        }
+    }
+
+    func waitUntilArrived(timeoutSeconds: Double = 5.0) async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            lock.lock()
+            if hasArrived {
+                lock.unlock()
+                cont.resume()
+            } else {
+                arrivalWaiters.append(cont)
+                lock.unlock()
+                DispatchQueue.global().asyncAfter(deadline: .now() + timeoutSeconds) { [weak self] in
+                    guard let self = self else { return }
+                    var timedOut: [CheckedContinuation<Void, Never>] = []
+                    self.lock.lock()
+                    if !self.arrivalWaiters.isEmpty {
+                        timedOut = self.arrivalWaiters
+                        self.arrivalWaiters.removeAll()
+                    }
+                    self.lock.unlock()
+                    for w in timedOut { w.resume() }
+                }
+            }
+        }
+    }
+
+    func release(_ value: T) {
+        resume(with: .success(value))
+    }
+
+    func fail(_ error: Error) {
+        resume(with: .failure(error))
+    }
+
+    private func resume(with result: Result<T, Error>) {
+        var target: CheckedContinuation<T, Error>?
+        lock.lock()
+        if let w = waiter {
+            waiter = nil
+            target = w
+        } else if pendingResult == nil {
+            pendingResult = result
+        }
+        lock.unlock()
+        target?.resume(with: result)
+    }
+}
+
 final class ControlledMockBackend: AgentBackend {
+    private let gateLock = NSLock()
     let backendKind: AgentBackendKind = .hermes
     let capabilities: BackendCapabilities = .fullFeatured
     var isConnected: Bool = false
@@ -929,12 +1013,9 @@ final class ControlledMockBackend: AgentBackend {
     var onLatencyMeasured: ((Int) -> Void)?
     var onPingSample: ((Bool, Int?, Bool) -> Void)?
 
-    var suspendTargetHost: String?
-    private var suspendedContinuation: CheckedContinuation<Void, Error>?
-    var suspendResumeSessionId: String?
-    private var suspendedResumeContinuation: CheckedContinuation<String, Never>?
-    var suspendCreateSession: Bool = false
-    private var suspendedCreateContinuation: CheckedContinuation<(String, String), Never>?
+    private var connectGatesByHost: [String: AsyncTestGate<Void>] = [:]
+    private var resumeGatesBySession: [String: AsyncTestGate<String>] = [:]
+    private var createGate: AsyncTestGate<(String, String)>?
 
     var recordedConnects: [(host: String, username: String, secret: String)] = []
     var sessionsByHost: [String: [SessionSummary]] = [:]
@@ -954,26 +1035,44 @@ final class ControlledMockBackend: AgentBackend {
     var replacedQueuedCalls: [(admissionId: String?, kind: QueuedPromptIdKind?, replacementSubmissionId: String, newText: String)] = []
     var cancelledQueuedCalls: [(admissionId: String?, kind: QueuedPromptIdKind?, submissionId: String?)] = []
 
-    func releaseSuspended(throwing error: Error? = nil) {
-        let cont = suspendedContinuation
-        suspendedContinuation = nil
-        if let error = error {
-            cont?.resume(throwing: error)
-        } else {
-            cont?.resume(returning: ())
+    private func withGateLock<T>(_ body: () throws -> T) rethrows -> T {
+        gateLock.lock()
+        defer { gateLock.unlock() }
+        return try body()
+    }
+
+    func armConnectGate(forHost host: String) -> AsyncTestGate<Void> {
+        let g = AsyncTestGate<Void>()
+        withGateLock { connectGatesByHost[host] = g }
+        return g
+    }
+
+    func armResumeGate(forSessionId sessionId: String) -> AsyncTestGate<String> {
+        let g = AsyncTestGate<String>()
+        withGateLock { resumeGatesBySession[sessionId] = g }
+        return g
+    }
+
+    func armCreateGate() -> AsyncTestGate<(String, String)> {
+        let g = AsyncTestGate<(String, String)>()
+        withGateLock { createGate = g }
+        return g
+    }
+
+    private func takeConnectGate(forHost host: String) -> AsyncTestGate<Void>? {
+        withGateLock { connectGatesByHost.removeValue(forKey: host) }
+    }
+
+    private func takeResumeGate(forSessionId sessionId: String) -> AsyncTestGate<String>? {
+        withGateLock { resumeGatesBySession.removeValue(forKey: sessionId) }
+    }
+
+    private func takeCreateGate() -> AsyncTestGate<(String, String)>? {
+        withGateLock {
+            let g = createGate
+            createGate = nil
+            return g
         }
-    }
-
-    func releaseSuspendedResume(runtimeId: String) {
-        let cont = suspendedResumeContinuation
-        suspendedResumeContinuation = nil
-        cont?.resume(returning: runtimeId)
-    }
-
-    func releaseSuspendedCreate(runtimeId: String, storedId: String) {
-        let cont = suspendedCreateContinuation
-        suspendedCreateContinuation = nil
-        cont?.resume(returning: (runtimeId, storedId))
     }
 
     func testConnection(profile: ServerProfile, secret: String) async throws -> (version: String, latencyMs: Int, authRequired: Bool) {
@@ -982,12 +1081,11 @@ final class ControlledMockBackend: AgentBackend {
 
     func connect(profile: ServerProfile, baseURL: URL, secret: String, reuseAuthCookie: Bool, isInBackground: Bool) async throws -> BackendConnectionHandshake {
         let host = baseURL.host ?? ""
-        recordedConnects.append((host: host, username: profile.username, secret: secret))
-        if suspendTargetHost == host {
-            suspendTargetHost = nil
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                self.suspendedContinuation = cont
-            }
+        withGateLock {
+            recordedConnects.append((host: host, username: profile.username, secret: secret))
+        }
+        if let gate = takeConnectGate(forHost: host) {
+            try await gate.wait()
         }
         activeHost = host
         isConnected = true
@@ -1033,23 +1131,17 @@ final class ControlledMockBackend: AgentBackend {
     }
     func fetchActiveSessionStatuses(profileName: String?, currentSessionId: String?) async -> [[String: Any]]? { nil }
     func createSession(cwd: String?, model: String?, provider: String?, reasoning: String?, profileName: String?) async throws -> SessionCreateResult {
-        createSessionCallCount += 1
-        if suspendCreateSession {
-            suspendCreateSession = false
-            let pair = await withCheckedContinuation { (cont: CheckedContinuation<(String, String), Never>) in
-                self.suspendedCreateContinuation = cont
-            }
+        withGateLock { createSessionCallCount += 1 }
+        if let gate = takeCreateGate() {
+            let pair = try await gate.wait()
             return SessionCreateResult(runtimeSessionId: pair.0, storedSessionId: pair.1, revision: 1, executionGeneration: 1, info: nil)
         }
         return SessionCreateResult(runtimeSessionId: "rt-1", storedSessionId: "st-1", revision: 1, executionGeneration: 1, info: nil)
     }
     func resumeSession(sessionId: String, profileName: String?, timeoutSeconds: Double) async throws -> SessionResumeResult {
-        resumeCallCount += 1
-        if suspendResumeSessionId == sessionId {
-            suspendResumeSessionId = nil
-            let runtimeId = await withCheckedContinuation { (cont: CheckedContinuation<String, Never>) in
-                self.suspendedResumeContinuation = cont
-            }
+        withGateLock { resumeCallCount += 1 }
+        if let gate = takeResumeGate(forSessionId: sessionId) {
+            let runtimeId = try await gate.wait()
             return SessionResumeResult(runtimeSessionId: runtimeId, revision: 1, executionGeneration: 1, running: false, info: nil, prompts: [])
         }
         return SessionResumeResult(runtimeSessionId: sessionId, revision: 1, executionGeneration: 1, running: false, info: nil, prompts: [])
@@ -1122,12 +1214,12 @@ final class PaginatedTranscriptMockBackend: AgentBackend {
     var onLatencyMeasured: ((Int) -> Void)?
     var onPingSample: ((Bool, Int?, Bool) -> Void)?
 
+    private let gateLock = NSLock()
     let allMessages: [ChatMessage]
     let pageSize: Int
     var useCursors: Bool = true
     var injectEmptyVisiblePageOnce: Bool = false
-    var suspendNextOlderFetch: Bool = false
-    private var olderContinuation: CheckedContinuation<Void, Never>?
+    private var olderFetchGate: AsyncTestGate<Void>?
 
     init(totalMessages: Int, pageSize: Int = 60) {
         self.pageSize = pageSize
@@ -1142,10 +1234,20 @@ final class PaginatedTranscriptMockBackend: AgentBackend {
         }
     }
 
-    func releaseOlderFetch() {
-        let c = olderContinuation
-        olderContinuation = nil
-        c?.resume()
+    func armOlderFetchGate() -> AsyncTestGate<Void> {
+        let g = AsyncTestGate<Void>()
+        gateLock.lock()
+        olderFetchGate = g
+        gateLock.unlock()
+        return g
+    }
+
+    private func takeOlderFetchGate() -> AsyncTestGate<Void>? {
+        gateLock.lock()
+        defer { gateLock.unlock() }
+        let g = olderFetchGate
+        olderFetchGate = nil
+        return g
     }
 
     func testConnection(profile: ServerProfile, secret: String) async throws -> (version: String, latencyMs: Int, authRequired: Bool) {
@@ -1166,10 +1268,9 @@ final class PaginatedTranscriptMockBackend: AgentBackend {
     func fetchSessions(archived: String, limit: Int, offset: Int) async throws -> [SessionSummary] { [] }
 
     func fetchMessagesPage(sessionId: String, limit: Int, beforeCursor: String?, offset: Int) async throws -> MessagePageResult {
-        if (beforeCursor != nil || offset > 0) && suspendNextOlderFetch {
-            suspendNextOlderFetch = false
-            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                self.olderContinuation = cont
+        if beforeCursor != nil || offset > 0 {
+            if let gate = takeOlderFetchGate() {
+                try await gate.wait()
             }
         }
         if (beforeCursor != nil || offset > 0) && injectEmptyVisiblePageOnce {

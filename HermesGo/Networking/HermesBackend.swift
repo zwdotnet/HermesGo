@@ -18,6 +18,12 @@ final class HermesBackend: AgentBackend {
     private var _onLatencyMeasured: ((_ ms: Int) -> Void)?
     private var _onPingSample: ((_ ok: Bool, _ rttMs: Int?, _ isAppLayer: Bool) -> Void)?
 
+    private func withStateLock<T>(_ body: () throws -> T) rethrows -> T {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return try body()
+    }
+
     var http: HermesHTTPClient {
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -307,20 +313,15 @@ final class HermesBackend: AgentBackend {
 
             // Bind non-disconnect callbacks before opening so early `gateway.ready` frames are never missed,
             // gated on this candidate having been promoted or still being the active attempt.
-            stateLock.lock()
-            let evCB = _onEvent
-            let reqCB = _onServerRequest
-            let latCB = _onLatencyMeasured
-            let pingCB = _onPingSample
-            let rtPref = prefersRealtimePing
-            stateLock.unlock()
+            let (evCB, reqCB, latCB, pingCB, rtPref) = withStateLock {
+                (_onEvent, _onServerRequest, _onLatencyMeasured, _onPingSample, prefersRealtimePing)
+            }
 
             candidateWS.onEvent = { [weak self, weak candidateWS] type, sid, gen, payload in
                 guard let self = self, let candidateWS = candidateWS else { return }
-                self.stateLock.lock()
-                let active = (self._ws === candidateWS) || (self.connectAttemptId == attemptId)
-                let cb = self._onEvent
-                self.stateLock.unlock()
+                let (active, cb) = self.withStateLock {
+                    ((self._ws === candidateWS) || (self.connectAttemptId == attemptId), self._onEvent)
+                }
                 if active { cb?(type, sid, gen, payload) }
             }
             candidateWS.onServerRequest = reqCB
@@ -335,20 +336,19 @@ final class HermesBackend: AgentBackend {
                 bearerToken: (profile.authMode == .bearerToken) ? secret : nil
             )
 
-            stateLock.lock()
-            guard connectAttemptId == attemptId && !Task.isCancelled else {
-                stateLock.unlock()
-                throw CancellationError()
+            let (oldHTTP, oldWS, discCB) = try withStateLock { () -> (HermesHTTPClient, HermesWebSocketClient, ((Error?, String) -> Void)?) in
+                guard connectAttemptId == attemptId && !Task.isCancelled else {
+                    throw CancellationError()
+                }
+                let prevHTTP = _http
+                let prevWS = _ws
+                _http = candidateHTTP
+                _ws = candidateWS
+                _connectionEpoch &+= 1
+                activeCredentialScope = targetScope
+                promoted = true
+                return (prevHTTP, prevWS, _onDisconnect)
             }
-            let oldHTTP = _http
-            let oldWS = _ws
-            _http = candidateHTTP
-            _ws = candidateWS
-            _connectionEpoch &+= 1
-            activeCredentialScope = targetScope
-            let discCB = _onDisconnect
-            promoted = true
-            stateLock.unlock()
 
             candidateWS.onEvent = evCB
             candidateWS.onDisconnect = discCB
