@@ -614,6 +614,258 @@ final class HermesGoBusinessTests: XCTestCase {
         await branchTask.value
         XCTAssertNil(store.sessionList.selectedSessionId)
     }
+
+    // MARK: - Cold-Start >200-Message Pagination Recovery & Nested Pagination Schema (R10, R15, R16)
+
+    func testNestedPaginationMetadataAndMalformedPayloadHandling() throws {
+        let ctx = LinkContext(baseURL: URL(string: "http://192.168.1.10:9120"), profileName: "default", sessionId: "s-1")
+
+        // 1. Missing `messages` field MUST throw decodingError rather than returning an empty page that wipes cache
+        let malformedData = try XCTUnwrap(#"{"ok": true}"#.data(using: .utf8))
+        XCTAssertThrowsError(try HermesHTTPClient.parseMessagesPagePayload(data: malformedData, requestedLimit: 60, linkContext: ctx))
+
+        // 2. Valid empty `messages: []` returns clean empty page
+        let validEmpty = try XCTUnwrap(#"{"messages": [], "pagination": {"has_more": false}}"#.data(using: .utf8))
+        let emptyPage = try HermesHTTPClient.parseMessagesPagePayload(data: validEmpty, requestedLimit: 60, linkContext: ctx)
+        XCTAssertTrue(emptyPage.messages.isEmpty)
+        XCTAssertFalse(emptyPage.hasMore)
+
+        // 3. Nested `pagination` with 19 rows (< limit 60) and explicit `has_more: true` + `next_before_cursor`
+        var rows: [[String: Any]] = []
+        for i in 1...19 {
+            rows.append(["id": i, "role": i % 2 == 1 ? "user" : "assistant", "content": "msg \(i)"])
+        }
+        let nestedObj: [String: Any] = [
+            "messages": rows,
+            "pagination": [
+                "has_more": true,
+                "next_before_cursor": "cur-before-1"
+            ]
+        ]
+        let nestedData = try JSONSerialization.data(withJSONObject: nestedObj)
+        let nestedPage = try HermesHTTPClient.parseMessagesPagePayload(data: nestedData, requestedLimit: 60, linkContext: ctx)
+        XCTAssertEqual(nestedPage.messages.count, 19)
+        XCTAssertTrue(nestedPage.hasMore, "Must honor nested pagination.has_more=true even when row count < limit")
+        XCTAssertEqual(nestedPage.nextBeforeCursor, "cur-before-1")
+    }
+
+    @MainActor
+    func testColdStartPaginationMatrixRecoversAllMessagesAcross200CapWithoutGaps() async throws {
+        // Covers the exact boundary matrix from the review experiment: 180, 200, 201, 220, 240, 300 messages,
+        // plus an empty-visible page and a local failed outbox bubble.
+        let cases: [(total: Int, pagesBeforeExit: Int)] = [
+            (180, 3),
+            (200, 4),
+            (201, 4),
+            (220, 4),
+            (240, 4),
+            (300, 4),
+            (300, 5)
+        ]
+
+        for testCase in cases {
+            let mockBackend = PaginatedTranscriptMockBackend(totalMessages: testCase.total, pageSize: 60)
+            let registry = AgentBackendRegistry()
+            registry.register(.hermes, isDefault: true) { mockBackend }
+
+            let server = ServerProfile(name: "MatrixNAS", baseURLString: "http://192.168.1.50:9120", authMode: .none)
+            let sid = "matrix-\(testCase.total)-\(testCase.pagesBeforeExit)"
+            defer {
+                LocalCacheDatabase.shared.deleteServer(serverId: server.id.uuidString)
+                LocalDraftOutboxStore.shared.removeAllOutboxEntries(forServer: server.id)
+                LocalCacheDatabase.shared.flushSync()
+            }
+
+            // Phase 1: Initial run loads `pagesBeforeExit` pages and persists to real SQLite
+            do {
+                let store1 = AppStore(demoMode: false, backendRegistry: registry, initialBackend: mockBackend)
+                store1.connection.upsertServer(server, secret: "")
+                await store1.connect(to: server, userInitiated: true)
+                store1.sessionList.sessions = [SessionSummary(id: sid, title: "Matrix", lastActive: Date().timeIntervalSince1970)]
+                store1.sessionList.persistSessionsToCache(serverId: server.id.uuidString, includeArchived: false)
+                await store1.openSession(id: sid)
+                for _ in 1..<testCase.pagesBeforeExit where store1.timeline.hasMoreHistory {
+                    await store1.loadOlderMessages(beforePrepend: {})
+                }
+                // Simulate user scrolling so `persistSessionUIState` also runs after >200 messages are in memory
+                store1.sessionCoordinator.persistSessionUIState(sessionId: sid, isPinnedToBottom: false, anchorMessageId: "row-\(testCase.total)")
+                LocalCacheDatabase.shared.flushSync()
+            }
+
+            // Phase 2: Cold-start fresh AppStore, hydrate from SQLite, merge latest 60, and paginate upward to the very beginning
+            let store2 = AppStore(demoMode: false, backendRegistry: registry, initialBackend: mockBackend)
+            store2.connection.upsertServer(server, secret: "")
+            store2.connection.activeServerId = server.id
+            store2.sessionCoordinator.hydrateOfflineSnapshot(for: server)
+            await store2.connect(to: server, userInitiated: true)
+            await store2.openSession(id: sid)
+
+            var guardLoops = 0
+            while store2.timeline.hasMoreHistory && guardLoops < 12 {
+                guardLoops += 1
+                await store2.loadOlderMessages(beforePrepend: {})
+            }
+
+            let expectedIds = (1...testCase.total).map { "row-\($0)" }
+            let actualIds = store2.timeline.messages.filter { $0.sendStatus == nil }.map(\.id)
+            XCTAssertEqual(
+                actualIds,
+                expectedIds,
+                "Cold-start recovery for total=\(testCase.total) preloadedPages=\(testCase.pagesBeforeExit) must have ZERO missing or duplicate rows"
+            )
+        }
+
+        // 1) Offset-only mode (no cursor) with a local failed outbox bubble: offset must remain 60 (never inflated to 61, which would skip row-60)
+        let offsetMock = PaginatedTranscriptMockBackend(totalMessages: 120, pageSize: 60)
+        offsetMock.useCursors = false
+        let offsetRegistry = AgentBackendRegistry()
+        offsetRegistry.register(.hermes, isDefault: true) { offsetMock }
+        let offsetServer = ServerProfile(name: "OffsetNAS", baseURLString: "http://192.168.1.55:9120", authMode: .none)
+        let offsetSid = "offset-local-bubble-120"
+        defer {
+            LocalCacheDatabase.shared.deleteServer(serverId: offsetServer.id.uuidString)
+            LocalDraftOutboxStore.shared.removeAllOutboxEntries(forServer: offsetServer.id)
+            LocalCacheDatabase.shared.flushSync()
+        }
+        LocalDraftOutboxStore.shared.recordSendingSync(OutboxEntry(
+            id: "local-failed-1",
+            submissionId: "sub-local-failed-1",
+            serverId: offsetServer.id.uuidString,
+            sessionId: offsetSid,
+            text: "本地失败待重试气泡",
+            attachments: [],
+            createdAt: Date().timeIntervalSince1970,
+            state: .failed,
+            lastError: "timeout"
+        ))
+        let offsetStore = AppStore(demoMode: false, backendRegistry: offsetRegistry, initialBackend: offsetMock)
+        offsetStore.connection.upsertServer(offsetServer, secret: "")
+        await offsetStore.connect(to: offsetServer, userInitiated: true)
+        await offsetStore.openSession(id: offsetSid)
+        XCTAssertEqual(offsetStore.timeline.messages.count, 61)
+        await offsetStore.loadOlderMessages(beforePrepend: {})
+        let offsetConfirmedIds = offsetStore.timeline.messages.filter { $0.sendStatus == nil }.map(\.id)
+        XCTAssertEqual(offsetConfirmedIds, (1...120).map { "row-\($0)" }, "Offset fallback must ignore local unsent/failed bubbles")
+
+        // 2) Empty-visible page (e.g. hidden/tool-only raw batch) must advance cursor and continue without premature stop
+        let hopMock = PaginatedTranscriptMockBackend(totalMessages: 120, pageSize: 60)
+        hopMock.injectEmptyVisiblePageOnce = true
+        let hopRegistry = AgentBackendRegistry()
+        hopRegistry.register(.hermes, isDefault: true) { hopMock }
+        let hopServer = ServerProfile(name: "HopNAS", baseURLString: "http://192.168.1.56:9120", authMode: .none)
+        let hopSid = "cursor-empty-visible-120"
+        defer {
+            LocalCacheDatabase.shared.deleteServer(serverId: hopServer.id.uuidString)
+            LocalCacheDatabase.shared.flushSync()
+        }
+        let hopStore = AppStore(demoMode: false, backendRegistry: hopRegistry, initialBackend: hopMock)
+        hopStore.connection.upsertServer(hopServer, secret: "")
+        await hopStore.connect(to: hopServer, userInitiated: true)
+        await hopStore.openSession(id: hopSid)
+        await hopStore.loadOlderMessages(beforePrepend: {})
+        let hopConfirmedIds = hopStore.timeline.messages.filter { $0.sendStatus == nil }.map(\.id)
+        XCTAssertEqual(hopConfirmedIds, (1...120).map { "row-\($0)" }, "Empty-visible page with advancing cursor must hop across to older visible history")
+    }
+
+    @MainActor
+    func testSendingDuringUpwardPaginationDoesNotStrandLoadingFlag() async throws {
+        let mockBackend = PaginatedTranscriptMockBackend(totalMessages: 180, pageSize: 60)
+        let registry = AgentBackendRegistry()
+        registry.register(.hermes, isDefault: true) { mockBackend }
+        let store = AppStore(demoMode: false, backendRegistry: registry, initialBackend: mockBackend)
+
+        let server = ServerProfile(name: "NAS", baseURLString: "http://192.168.1.51:9120", authMode: .none)
+        defer { store.deleteServer(server) }
+        store.connection.upsertServer(server, secret: "")
+        await store.connect(to: server, userInitiated: true)
+        await store.openSession(id: "s-pag")
+        XCTAssertTrue(store.timeline.hasMoreHistory)
+
+        // Suspend older page load, send a new message in the same session, then release the older page
+        mockBackend.suspendNextOlderFetch = true
+        let olderTask = Task { await store.loadOlderMessages(beforePrepend: {}) }
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertTrue(store.timeline.isLoadingOlderMessages)
+
+        store.composer.setComposerTextSilently("翻页途中发出的新消息")
+        await store.sendCurrentMessage()
+
+        mockBackend.releaseOlderFetch()
+        await olderTask.value
+        XCTAssertFalse(store.timeline.isLoadingOlderMessages, "isLoadingOlderMessages must reset cleanly even when a prompt was sent mid-pagination")
+        XCTAssertTrue(store.timeline.hasMoreHistory)
+    }
+
+    // MARK: - Sidebar Multi-Page Sessions, Archived Cache Protection, CWD Grouping, Bookmarks & Delete Draft (R17, R18, R19, R22)
+
+    @MainActor
+    func testSidebarPaginationArchivedFailureProtectionWorkspaceDisambiguationAndDeleteDraft() async throws {
+        let mockBackend = ControlledMockBackend()
+        let registry = AgentBackendRegistry()
+        registry.register(.hermes, isDefault: true) { mockBackend }
+        let store = AppStore(demoMode: false, backendRegistry: registry, initialBackend: mockBackend)
+
+        let server = ServerProfile(name: "NAS", baseURLString: "http://192.168.1.52:9120", authMode: .none)
+        defer {
+            LocalCacheDatabase.shared.deleteServer(serverId: server.id.uuidString)
+            LocalDraftOutboxStore.shared.removeAllDrafts(forServer: server.id)
+            LocalCacheDatabase.shared.flushSync()
+        }
+        store.connection.upsertServer(server, secret: "")
+        await store.connect(to: server, userInitiated: true)
+
+        // 1. Prepare 105 active sessions across two colliding leaf directory names (`/work/a/app` & `/work/b/app`) and 55 archived sessions
+        mockBackend.allActiveSessions = (1...105).map { idx in
+            let cwd = (idx % 2 == 0) ? "/work/a/app" : "/work/b/app"
+            return SessionSummary(id: "act-\(idx)", title: "Active #\(idx)", startedAt: Double(2000 - idx), lastActive: Double(2000 - idx), cwd: cwd)
+        }
+        mockBackend.allArchivedSessions = (1...55).map { idx in
+            SessionSummary(id: "arch-\(idx)", title: "Archived #\(idx)", startedAt: Double(1000 - idx), lastActive: Double(1000 - idx), cwd: "/work/a/app", archived: true)
+        }
+
+        await store.refreshSessions(includeArchived: true)
+        LocalCacheDatabase.shared.flushSync()
+
+        // Both the 105th active and 55th archived session are fetched and searchable
+        XCTAssertEqual(store.sessionList.sessions.count, 105)
+        XCTAssertTrue(store.sessionList.sessions.contains(where: { $0.id == "act-105" }))
+        XCTAssertEqual(store.sessionList.archivedSessions.count, 55)
+        XCTAssertTrue(store.sessionList.archivedSessions.contains(where: { $0.id == "arch-55" }))
+
+        // Same leaf directory name `app` under distinct paths MUST remain 2 separate groups with disambiguated labels and distinct cwds
+        let groups = store.sessionList.groupedWorkspaces
+        XCTAssertEqual(groups.count, 2)
+        XCTAssertEqual(Set(groups.map(\.cwd)), ["/work/a/app", "/work/b/app"])
+        XCTAssertEqual(Set(groups.map(\.name)), ["a/app", "b/app"])
+
+        // 2. When archived fetch fails on subsequent refresh, previous 55 archived records MUST survive in memory and SQLite
+        mockBackend.shouldFailArchivedSessions = true
+        await store.refreshSessions(includeArchived: true)
+        LocalCacheDatabase.shared.flushSync()
+        XCTAssertEqual(store.sessionList.archivedSessions.count, 55)
+        let cachedArch = LocalCacheDatabase.shared.loadSessionsSync(SessionSummary.self, serverId: server.id.uuidString, archived: true)
+        XCTAssertEqual(cachedArch.count, 55, "Transient archived fetch failure must NOT wipe cached archived index")
+
+        // 3. Bookmarking a newly streamed UUID message with historyRowId=77 stays matched after reload as `row-77`
+        let liveUUIDMsg = ChatMessage(id: UUID().uuidString, role: .assistant, text: "实时回复结论", historyRowId: 77)
+        store.sessionList.selectedSessionId = "act-1"
+        store.toggleBookmark(for: liveUUIDMsg)
+        XCTAssertTrue(store.timeline.isBookmarked(message: liveUUIDMsg))
+
+        let reloadedRowMsg = ChatMessage(id: "row-77", role: .assistant, text: "实时回复结论", historyRowId: 77)
+        XCTAssertTrue(store.timeline.isBookmarked(message: reloadedRowMsg), "Bookmark must remain matched after transcript reload re-keys UUID to row-N")
+
+        // 4. Deleting the active session while a non-empty draft is in the composer MUST NOT write the deleted draft back on disk
+        let doomedSession = SessionSummary(id: "act-1", title: "To Delete", cwd: "/work/a/app")
+        store.composer.updateDraftContext(serverId: server.id, sessionId: "act-1", restoreSaved: false)
+        store.composer.composerText = "即将被删除会话里的未发送草稿"
+        LocalDraftOutboxStore.shared.flushSync()
+
+        await store.deleteSession(doomedSession)
+        LocalDraftOutboxStore.shared.flushSync()
+        let deletedKey = LocalDraftOutboxStore.draftKey(serverId: server.id, sessionId: "act-1")
+        XCTAssertEqual(LocalDraftOutboxStore.shared.loadDraft(for: deletedKey), "", "Deleted session draft must never be resurrected by startNewSession()")
+    }
 }
 
 // MARK: - Test Doubles for HTTP Origin Auditing & Controlled Backend Timing
@@ -686,6 +938,9 @@ final class ControlledMockBackend: AgentBackend {
 
     var recordedConnects: [(host: String, username: String, secret: String)] = []
     var sessionsByHost: [String: [SessionSummary]] = [:]
+    var allActiveSessions: [SessionSummary]? = nil
+    var allArchivedSessions: [SessionSummary]? = nil
+    var shouldFailArchivedSessions: Bool = false
     private var activeHost: String = ""
 
     var createSessionCallCount: Int = 0
@@ -757,7 +1012,21 @@ final class ControlledMockBackend: AgentBackend {
     }
     func fetchWorkspaces() async throws -> (options: [WorkspaceOption], defaultCwd: String) { ([], "/srv") }
     func fetchSessions(archived: String, limit: Int, offset: Int) async throws -> [SessionSummary] {
-        archived == "only" ? [] : (sessionsByHost[activeHost] ?? [])
+        if archived == "only" {
+            if shouldFailArchivedSessions {
+                throw AgentBackendError.networkError("archived endpoint timeout")
+            }
+            if let all = allArchivedSessions {
+                guard offset < all.count else { return [] }
+                return Array(all[offset..<min(all.count, offset + limit)])
+            }
+            return []
+        }
+        if let all = allActiveSessions {
+            guard offset < all.count else { return [] }
+            return Array(all[offset..<min(all.count, offset + limit)])
+        }
+        return sessionsByHost[activeHost] ?? []
     }
     func fetchMessagesPage(sessionId: String, limit: Int, beforeCursor: String?, offset: Int) async throws -> MessagePageResult {
         MessagePageResult(messages: [], hasMore: false, nextBeforeCursor: nil, rawRowCount: 0)
@@ -832,6 +1101,135 @@ final class ControlledMockBackend: AgentBackend {
             throw AgentBackendError.networkError("请求超时: approval.respond")
         }
     }
+    func respondClarify(request: PendingClarifyRequest, answers: [String: String], fallbackGeneration: Int, profileName: String?) async throws {}
+    func respondErrorToServerRequest(rpcId: AnyCodableValue, code: Int, message: String) async {}
+    func fetchCronJobs() async throws -> [CronJobItem] { [] }
+    func setCronPaused(jobId: String, paused: Bool) async throws {}
+    func triggerCronJob(jobId: String) async throws {}
+}
+
+/// Synthetic cursor/offset paginated backend for deterministic R10 & R15 matrix verification.
+final class PaginatedTranscriptMockBackend: AgentBackend {
+    let backendKind: AgentBackendKind = .hermes
+    let capabilities: BackendCapabilities = .fullFeatured
+    var isConnected: Bool = true
+    var authCookies: [HTTPCookie] = []
+    var authBearerToken: String? = nil
+
+    var onEvent: ((String, String?, Int?, [String: Any]) -> Void)?
+    var onServerRequest: ((AnyCodableValue, String, [String: Any]) -> Void)?
+    var onDisconnect: ((Error?, String) -> Void)?
+    var onLatencyMeasured: ((Int) -> Void)?
+    var onPingSample: ((Bool, Int?, Bool) -> Void)?
+
+    let allMessages: [ChatMessage]
+    let pageSize: Int
+    var useCursors: Bool = true
+    var injectEmptyVisiblePageOnce: Bool = false
+    var suspendNextOlderFetch: Bool = false
+    private var olderContinuation: CheckedContinuation<Void, Never>?
+
+    init(totalMessages: Int, pageSize: Int = 60) {
+        self.pageSize = pageSize
+        self.allMessages = (1...totalMessages).map { i in
+            ChatMessage(
+                id: "row-\(i)",
+                role: i % 2 == 1 ? .user : .assistant,
+                text: "Message #\(i)",
+                timestamp: Date(timeIntervalSince1970: Double(1_700_000_000 + i)),
+                historyRowId: i
+            )
+        }
+    }
+
+    func releaseOlderFetch() {
+        let c = olderContinuation
+        olderContinuation = nil
+        c?.resume()
+    }
+
+    func testConnection(profile: ServerProfile, secret: String) async throws -> (version: String, latencyMs: Int, authRequired: Bool) {
+        ("1.2.0", 1, false)
+    }
+    func connect(profile: ServerProfile, baseURL: URL, secret: String, reuseAuthCookie: Bool, isInBackground: Bool) async throws -> BackendConnectionHandshake {
+        isConnected = true
+        return BackendConnectionHandshake(version: "1.2.0", commit: "abc1234", latencyMs: 1, userDisplay: nil, hasAuthCookie: false)
+    }
+    func disconnect(notify: Bool, clearCookies: Bool) { isConnected = false }
+    func setPausedForBackground(_ paused: Bool) {}
+    func sendProtocolPing(timeoutSeconds: Double) async throws -> Int { 1 }
+    func advertiseClientCapabilities(appVersion: String) async {}
+    func measureDiagnostics(baseURL: URL?, channel: NetworkChannelKind, isVPNActive: Bool) async -> LiveDiagnosticResult {
+        LiveDiagnosticResult(measuredAt: Date(), wsSpacedSamples: [], wsSpacedError: nil, wsBurstSamples: [], wsBurstError: nil, rpcSpacedSamples: [], rpcSpacedError: nil, tcpDirectSamples: [], tcpDirectError: nil)
+    }
+    func fetchWorkspaces() async throws -> (options: [WorkspaceOption], defaultCwd: String) { ([], "/srv") }
+    func fetchSessions(archived: String, limit: Int, offset: Int) async throws -> [SessionSummary] { [] }
+
+    func fetchMessagesPage(sessionId: String, limit: Int, beforeCursor: String?, offset: Int) async throws -> MessagePageResult {
+        if (beforeCursor != nil || offset > 0) && suspendNextOlderFetch {
+            suspendNextOlderFetch = false
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                self.olderContinuation = cont
+            }
+        }
+        if (beforeCursor != nil || offset > 0) && injectEmptyVisiblePageOnce {
+            injectEmptyVisiblePageOnce = false
+            // Simulate a page of 0 visible messages (4 raw hidden/tool rows) that advances the cursor
+            let nextCur = (beforeCursor ?? "before-\(max(1, allMessages.count - offset + 1))") + "-hop"
+            return MessagePageResult(messages: [], hasMore: true, nextBeforeCursor: nextCur, rawRowCount: 4)
+        }
+        let endExclusive: Int
+        if let cursor = beforeCursor {
+            let cleanCursor = cursor.replacingOccurrences(of: "-hop", with: "")
+            if cleanCursor.hasPrefix("before-"), let boundaryRow = Int(cleanCursor.dropFirst(7)) {
+                endExclusive = min(allMessages.count, max(0, boundaryRow - 1))
+            } else {
+                endExclusive = max(0, allMessages.count - offset)
+            }
+        } else {
+            endExclusive = max(0, allMessages.count - offset)
+        }
+        let effLimit = limit > 0 ? limit : pageSize
+        let startInclusive = max(0, endExclusive - effLimit)
+        let slice = Array(allMessages[startInclusive..<endExclusive])
+        let hasMore = startInclusive > 0
+        let nextCursor = (useCursors && hasMore) ? "before-\(startInclusive + 1)" : nil
+        return MessagePageResult(messages: slice, hasMore: hasMore, nextBeforeCursor: nextCursor, rawRowCount: slice.count)
+    }
+
+    func fetchActiveSessionStatuses(profileName: String?, currentSessionId: String?) async -> [[String: Any]]? { nil }
+    func createSession(cwd: String?, model: String?, provider: String?, reasoning: String?, profileName: String?) async throws -> SessionCreateResult {
+        SessionCreateResult(runtimeSessionId: "rt-p", storedSessionId: "s-pag", revision: 1, executionGeneration: 1, info: nil)
+    }
+    func resumeSession(sessionId: String, profileName: String?, timeoutSeconds: Double) async throws -> SessionResumeResult {
+        SessionResumeResult(runtimeSessionId: sessionId, revision: 1, executionGeneration: 1, running: false, info: nil, prompts: [])
+    }
+    func renameSession(sessionId: String, title: String) async throws {}
+    func deleteSession(sessionId: String) async throws {}
+    func archiveSession(sessionId: String, archived: Bool) async throws {}
+    func branchSession(sessionId: String, runtimeSessionId: String?, throughMessageId: Int?, prefixMessageCount: Int?, title: String?, cwd: String?, expectedRevision: Int, expectedGeneration: Int, profileName: String?) async throws -> SessionForkResult {
+        SessionForkResult(sessionId: "fork-p", title: title, cwd: cwd, parentRevision: 2)
+    }
+    func submitPrompt(runtimeSessionId: String, submissionId: String, text: String, attachments: [OutboxAttachmentRef], profileName: String?) async throws -> PromptSubmitResult {
+        PromptSubmitResult(status: "accepted", admissionId: nil, revision: 2, executionGeneration: 1)
+    }
+    func cancelQueuedPrompt(runtimeSessionId: String, admissionId: String?, admissionIdKind: QueuedPromptIdKind?, submissionId: String?, profileName: String?) async throws {}
+    func replaceQueuedPrompt(runtimeSessionId: String, admissionId: String?, admissionIdKind: QueuedPromptIdKind?, replacementSubmissionId: String, newText: String, profileName: String?) async throws -> QueuedPromptReplaceResult {
+        QueuedPromptReplaceResult(newAdmissionId: admissionId, text: newText)
+    }
+    func interruptSession(runtimeSessionId: String, executionGeneration: Int, profileName: String?) async throws -> Int? { 1 }
+    func executeSlashCommand(runtimeSessionId: String, command: String, profileName: String?) async throws -> String { "ok" }
+    func uploadImage(data: Data, filename: String, mimeType: String) async throws -> String { "/tmp/\(filename)" }
+    func fetchImageData(from urlString: String, sessionId: String?) async throws -> Data { Data() }
+    func fetchModelOptions(refresh: Bool) async throws -> ModelOptionsResponse { ModelOptionsResponse(providers: []) }
+    func fetchUIPreferences() async throws -> UIPreferencesModelConfig {
+        UIPreferencesModelConfig(visibleModelKeys: nil, knownModelKeys: nil, modelEffortPresets: [:])
+    }
+    func setDefaultModel(provider: String, model: String, confirmExpensive: Bool) async throws {}
+    func mutateSessionModel(runtimeSessionId: String, provider: String, model: String, reasoning: String?, expectedRevision: Int, expectedGeneration: Int, profileName: String?) async throws -> (revision: Int, generation: Int) { (1, 1) }
+    func setReasoningEffort(runtimeSessionId: String, effort: String, profileName: String?) async throws {}
+    func setApprovalMode(mode: String, profileName: String?) async throws {}
+    func respondApproval(request: PendingApprovalRequest, choice: String, fallbackGeneration: Int, profileName: String?) async throws {}
     func respondClarify(request: PendingClarifyRequest, answers: [String: String], fallbackGeneration: Int, profileName: String?) async throws {}
     func respondErrorToServerRequest(rpcId: AnyCodableValue, code: Int, message: String) async {}
     func fetchCronJobs() async throws -> [CronJobItem] { [] }

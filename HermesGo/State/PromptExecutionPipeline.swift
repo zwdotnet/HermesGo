@@ -70,13 +70,21 @@ final class PromptExecutionPipeline {
             guard let path = item.serverPath else { return nil }
             return OutboxAttachmentRef(path: path, mime: item.mimeType)
         }
-        let localImages: [ChatImageItem] = readyImages.compactMap { item in
-            if let existingKey = item.diskCacheKey {
-                return ChatImageItem(diskCacheKey: existingKey)
-            }
-            guard let data = item.image.jpegData(compressionQuality: 0.72) else { return nil }
-            let diskKey = DiskImageCache.shared.storeDataSync(data)
-            return ChatImageItem(diskCacheKey: diskKey)
+        // Reuse pre-encoded disk cache keys prepared on the background upload worker (zero main-thread JPEG re-encoding)
+        let localImages: [ChatImageItem]
+        if readyImages.allSatisfy({ $0.diskCacheKey != nil }) {
+            localImages = readyImages.compactMap { $0.diskCacheKey.map { ChatImageItem(diskCacheKey: $0) } }
+        } else {
+            localImages = await Task.detached(priority: .userInitiated) {
+                readyImages.compactMap { item -> ChatImageItem? in
+                    if let existingKey = item.diskCacheKey {
+                        return ChatImageItem(diskCacheKey: existingKey)
+                    }
+                    guard let data = item.image.jpegData(compressionQuality: 0.72) else { return nil }
+                    let diskKey = DiskImageCache.shared.storeDataSync(data)
+                    return ChatImageItem(diskCacheKey: diskKey)
+                }
+            }.value
         }
         let nowDate = Date()
         let userMsg = ChatMessage(

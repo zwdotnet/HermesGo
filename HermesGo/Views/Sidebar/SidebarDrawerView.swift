@@ -139,7 +139,30 @@ struct SidebarDrawerView: View {
             // Scrollable workspace / session tree (memoized `groupedWorkspaces`)
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVStack(alignment: .leading, spacing: 4) {
-                    if sessionList.isLoadingSessions && sessionList.sessions.isEmpty {
+                    if navigation.sidebarTab == .archived, let archErr = sessionList.archivedLoadError {
+                        Button {
+                            Haptic.light()
+                            Task { await store.refreshSessions(includeArchived: true) }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text("归档同步失败（\(archErr)）· 点击重试")
+                                    .font(.system(size: 11.5))
+                                    .lineLimit(1)
+                            }
+                            .foregroundColor(theme.warningAmber)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .frame(maxWidth: .infinity)
+                            .background(RoundedRectangle(cornerRadius: 9).fill(theme.surfaceElevated))
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 4)
+                    }
+
+                    if sessionList.isLoadingSessions && sessionList.groupedWorkspaces.isEmpty {
                         HStack {
                             Spacer()
                             ProgressView()
@@ -159,7 +182,34 @@ struct SidebarDrawerView: View {
                         .padding(.vertical, 48)
                     } else {
                         ForEach(sessionList.groupedWorkspaces) { group in
-                            workspaceSection(name: group.name, cwd: group.cwd, items: group.items)
+                            workspaceSection(group: group)
+                        }
+
+                        let hasMore = (navigation.sidebarTab == .active)
+                            ? sessionList.hasMoreActiveSessions
+                            : sessionList.hasMoreArchivedSessions
+                        if hasMore {
+                            Button {
+                                Haptic.light()
+                                Task { await store.loadMoreSessions() }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Spacer()
+                                    if sessionList.isLoadingMoreSessions {
+                                        ProgressView().scaleEffect(0.68)
+                                    } else {
+                                        Image(systemName: "arrow.down.circle")
+                                            .font(.system(size: 12))
+                                    }
+                                    Text(sessionList.isLoadingMoreSessions ? "正在加载更多会话…" : "加载更多会话")
+                                        .font(.system(size: 12, weight: .medium))
+                                    Spacer()
+                                }
+                                .foregroundColor(theme.accent)
+                                .padding(.vertical, 9)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(sessionList.isLoadingMoreSessions)
                         }
                     }
                 }
@@ -286,10 +336,13 @@ struct SidebarDrawerView: View {
         }
     }
 
-    private func workspaceSection(name: String, cwd: String, items: [SessionSummary]) -> some View {
+    private func workspaceSection(group: WorkspaceSessionGroup) -> some View {
+        let name = group.name
+        let cwd = group.cwd
+        let items = group.items
         let isSearching = !sessionList.sessionSearchText.isEmpty
-        let isExpanded = sessionList.expandedWorkspaces.contains(name) || isSearching
-        let isShowingAll = sessionList.fullyExpandedWorkspaceFolders.contains(name) || isSearching
+        let isExpanded = sessionList.isWorkspaceExpanded(group) || isSearching
+        let isShowingAll = sessionList.isWorkspaceFullyExpanded(group) || isSearching
         let hasOverflow = items.count > maxVisibleSessionsPerFolder
         let displayedItems = (hasOverflow && !isShowingAll) ? Array(items.prefix(maxVisibleSessionsPerFolder)) : items
         let hiddenCount = items.count - displayedItems.count
@@ -298,13 +351,9 @@ struct SidebarDrawerView: View {
             HStack(spacing: 8) {
                 Button {
                     Haptic.selection()
-                    let closing = sessionList.expandedWorkspaces.contains(name)
+                    let closing = sessionList.isWorkspaceExpanded(group)
                     withAnimation(closing ? MotionCurves.foldClose : MotionCurves.foldOpen) {
-                        if closing {
-                            sessionList.expandedWorkspaces.remove(name)
-                        } else {
-                            sessionList.expandedWorkspaces.insert(name)
-                        }
+                        sessionList.toggleWorkspaceExpanded(group)
                     }
                 } label: {
                     HStack(spacing: 9) {
@@ -354,11 +403,7 @@ struct SidebarDrawerView: View {
                     Button {
                         Haptic.selection()
                         withAnimation(isShowingAll ? MotionCurves.foldClose : MotionCurves.foldOpen) {
-                            if isShowingAll {
-                                sessionList.fullyExpandedWorkspaceFolders.remove(name)
-                            } else {
-                                sessionList.fullyExpandedWorkspaceFolders.insert(name)
-                            }
+                            sessionList.toggleWorkspaceFullyExpanded(group)
                         }
                     } label: {
                         HStack(spacing: 5) {

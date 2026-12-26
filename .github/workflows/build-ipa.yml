@@ -188,7 +188,7 @@ jobs:
             -destination "id=${{ steps.sim.outputs.udid }}" \
             -resultBundlePath build/TestResults.xcresult \
             -derivedDataPath build/SimDerivedData \
-            -only-testing:HermesGoUITests \
+            -only-testing:HermesGoUITests/HermesGoSnapshotTests/testCaptureV030Screens \
             ONLY_ACTIVE_ARCH=YES \
             CODE_SIGNING_ALLOWED=YES \
             CODE_SIGN_IDENTITY="-" \
@@ -203,19 +203,64 @@ jobs:
           fi
           echo "Verified 0 Swift compiler warnings in Debug & Test builds."
 
+      - name: Run iPad Landscape Split-View Verification (if iPad Simulator available)
+        run: |
+          IPAD_ID=$(python3 - <<'PY'
+          import json, subprocess
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+          candidates = []
+          for runtime, devices in data.get("devices", {}).items():
+              if "iOS" not in runtime:
+                  continue
+              for d in devices:
+                  if d.get("isAvailable") and "iPad" in d.get("name", ""):
+                      candidates.append((runtime, d["name"], d["udid"]))
+          if candidates:
+              candidates.sort(key=lambda x: x[0], reverse=True)
+              print(candidates[0][2])
+          PY
+          )
+          if [ -n "$IPAD_ID" ]; then
+            echo "Running iPad landscape split-view test on UDID: $IPAD_ID"
+            xcrun simctl boot "$IPAD_ID" || true
+            xcrun simctl ui "$IPAD_ID" appearance dark || true
+            rm -rf build/TestResultsIPad.xcresult
+            xcodebuild \
+              -project HermesGo.xcodeproj \
+              -scheme HermesGo \
+              -configuration Debug \
+              -sdk iphonesimulator \
+              -destination "id=${IPAD_ID}" \
+              -resultBundlePath build/TestResultsIPad.xcresult \
+              -derivedDataPath build/SimDerivedData \
+              -only-testing:HermesGoUITests/HermesGoSnapshotTests/testIPadLandscapeSplitLayout \
+              ONLY_ACTIVE_ARCH=YES \
+              CODE_SIGNING_ALLOWED=YES \
+              CODE_SIGN_IDENTITY="-" \
+              DEVELOPMENT_TEAM="" \
+              test-without-building | tee build/xcodebuild-ipad-uitest.log
+          else
+            echo "No iPad simulator available in runner image; skipped optional iPad run." | tee build/xcodebuild-ipad-uitest.log
+          fi
+
       - name: Export PNG screenshots from xcresult
         if: always()
         run: |
           mkdir -p build/screenshots_raw build/screenshots
-          if [ -d "build/TestResults.xcresult" ] && xcrun xcresulttool export attachments --path build/TestResults.xcresult --output-path build/screenshots_raw 2>/dev/null; then
-            python3 - <<'PY'
-          import json, os, shutil
-          manifest_path = "build/screenshots_raw/manifest.json"
+          for bundle in build/TestResults.xcresult build/TestResultsIPad.xcresult; do
+            [ -d "$bundle" ] || continue
+            OUT_DIR="build/screenshots_raw/$(basename "$bundle" .xcresult)"
+            mkdir -p "$OUT_DIR"
+            if xcrun xcresulttool export attachments --path "$bundle" --output-path "$OUT_DIR" 2>/dev/null; then
+              python3 - "$OUT_DIR" <<'PY'
+          import json, os, shutil, sys
+          raw_dir = sys.argv[1]
+          manifest_path = os.path.join(raw_dir, "manifest.json")
           if os.path.exists(manifest_path):
               manifest = json.load(open(manifest_path))
               for item in manifest:
                   for att in item.get("attachments", []):
-                      src = os.path.join("build/screenshots_raw", att.get("exportedFileName", ""))
+                      src = os.path.join(raw_dir, att.get("exportedFileName", ""))
                       suggested = att.get("suggestedHumanReadableName", "")
                       if os.path.isfile(src) and src.lower().endswith(".png"):
                           base = suggested.split("_0_")[0] if "_0_" in suggested else os.path.splitext(suggested)[0]
@@ -223,18 +268,59 @@ jobs:
                               base = os.path.splitext(os.path.basename(src))[0]
                           dst = os.path.join("build/screenshots", base + ".png")
                           shutil.copy2(src, dst)
-          # Fallback copy any pngs if manifest parsing yielded none
-          if not os.listdir("build/screenshots"):
-              for root, _, files in os.walk("build/screenshots_raw"):
-                  for f in files:
-                      if f.lower().endswith(".png"):
-                          shutil.copy2(os.path.join(root, f), os.path.join("build/screenshots", f))
           PY
-          else
-            # Fallback for older xcresulttool
-            xcrun simctl io "${{ steps.sim.outputs.udid }}" screenshot build/screenshots/fallback_screen.png || true
-          fi
+            fi
+          done
           ls -lh build/screenshots
+
+      - name: Verify zero-jump deltas and all 12 required UI screenshots
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+
+          log_text = open("build/xcodebuild-uitest.log", encoding="utf-8", errors="replace").read()
+          required_metrics = [
+              "PROCESS_TOGGLE_Y",
+              "PROCESS_COLLAPSE_Y",
+              "LONG_CHAT_PROCESS_TOGGLE_Y",
+              "LONG_CHAT_PROCESS_COLLAPSE_Y",
+          ]
+          for metric in required_metrics:
+              m = re.search(rf"{metric}\s+before=([-\d.]+)\s+after=([-\d.]+)\s+delta=([-\d.]+)\s+bodyDelta=([-\d.]+)", log_text)
+              if not m:
+                  print(f"::error::Missing required zero-jump metric line: {metric}")
+                  sys.exit(1)
+              delta = abs(float(m.group(3)))
+              body_delta = abs(float(m.group(4)))
+              print(f"Verified {metric}: delta={m.group(3)} bodyDelta={m.group(4)}")
+              if delta > 0.5 or body_delta > 0.5:
+                  print(f"::error::{metric} exceeded zero-jump threshold: delta={delta}, bodyDelta={body_delta}")
+                  sys.exit(1)
+
+          required_screenshots = [
+              "01_chat_dark_typography.png",
+              "02_chat_dark_process_summary.png",
+              "03_chat_dark_process_expanded.png",
+              "04_chat_dark_after_switch.png",
+              "05_chat_light_streaming_queued.png",
+              "06_sidebar_status.png",
+              "07_network_report_bottom.png",
+              "08_chat_failed_retry_and_clarify.png",
+              "09_settings_typography.png",
+              "10_composer_long_draft_clamped.png",
+              "11_bookmarks_sheet.png",
+              "12_long_chat_220_virtualized.png",
+          ]
+          missing = []
+          for name in required_screenshots:
+              p = os.path.join("build/screenshots", name)
+              if not os.path.isfile(p) or os.path.getsize(p) < 4096:
+                  missing.append(name)
+          if missing:
+              print(f"::error::Missing or empty required UI screenshots: {missing}")
+              sys.exit(1)
+          print("Verified all 12 required UI screenshots and 4 bidirectional zero-jump metrics.")
+          PY
 
       - name: Upload UI screenshots artifact
         if: always()
@@ -245,7 +331,8 @@ jobs:
             build/screenshots/*.png
             build/xcodebuild-unittest.log
             build/xcodebuild-uitest.log
-          if-no-files-found: warn
+            build/xcodebuild-ipad-uitest.log
+          if-no-files-found: error
           retention-days: 14
 
   publish-release:

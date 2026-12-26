@@ -848,11 +848,13 @@ final class ChatCollectionViewController: UIViewController, UICollectionViewData
         collectionView.layoutIfNeeded()
         if animated && distanceFromBottom <= max(1200, collectionView.bounds.height * 4) {
             applyOffsetY(maxOffsetY, animated: true)
+            reportReadingPosition()
         } else {
             UIView.performWithoutAnimation {
                 applyOffsetY(maxOffsetY, animated: false)
                 settleVisibleHeights(pinBottom: true)
             }
+            reportReadingPosition()
         }
     }
 
@@ -1071,6 +1073,7 @@ final class ChatCollectionViewController: UIViewController, UICollectionViewData
                 settleVisibleHeights(pinBottom: true)
             }
         }
+        reportReadingPosition()
     }
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {

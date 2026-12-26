@@ -323,6 +323,71 @@ final class AgentAppCoreTests: XCTestCase {
         XCTAssertEqual(InAppBrowserController.sanitizeDownloadFilename("   "), "download.bin")
         XCTAssertEqual(InAppBrowserController.sanitizeDownloadFilename("/srv/logs/report 2026.pdf"), "report 2026.pdf")
     }
+
+    // MARK: - Sync Image Cache Budget, On-Device Speech Guard & Atomic Storage Recovery (R20, R21, R22)
+
+    func testDiskImageCacheSyncWritesTriggerCoalescedBudgetPruning() {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DiskImageBudgetTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let budget: UInt64 = 64 * 1024
+        let cache = DiskImageCache(directoryURL: tmpDir, diskByteLimit: budget)
+
+        // Continuously write 10 distinct 12 KB blobs ONLY via `storeDataSync` (120 KB > 64 KB budget)
+        for i in 0..<10 {
+            var bytes = [UInt8](repeating: UInt8(i + 1), count: 12 * 1024)
+            bytes[0] = UInt8(i * 17 + 3)
+            _ = cache.storeDataSync(Data(bytes), key: "sync_img_\(i)")
+        }
+        cache.flushSync()
+
+        let finalBytes = cache.diskUsageBytes()
+        XCTAssertGreaterThan(finalBytes, 0)
+        XCTAssertLessThanOrEqual(finalBytes, budget, "Sync cache writes must converge within the configured byte budget")
+    }
+
+    @MainActor
+    func testSpeechCapabilityGuardEnforcesStrictlyOnDeviceRecognition() {
+        XCTAssertNil(SpeechInputManager.validateOnDeviceCapability(isAvailable: true, supportsOnDeviceRecognition: true))
+        XCTAssertNotNil(SpeechInputManager.validateOnDeviceCapability(isAvailable: true, supportsOnDeviceRecognition: false))
+        XCTAssertNotNil(SpeechInputManager.validateOnDeviceCapability(isAvailable: false, supportsOnDeviceRecognition: true))
+    }
+
+    func testKeychainAtomicUpdateAndSQLiteMidBatchRollback() {
+        let testKey = "agentcore.test.secret.\(UUID().uuidString)"
+        defer { KeychainStore.delete(forKey: testKey) }
+
+        XCTAssertTrue(KeychainStore.save("initial-secret", forKey: testKey))
+        XCTAssertEqual(KeychainStore.load(forKey: testKey), "initial-secret")
+        // Second save exercises `SecItemUpdate` in-place without delete-first gap
+        XCTAssertTrue(KeychainStore.save("updated-secret", forKey: testKey))
+        XCTAssertEqual(KeychainStore.load(forKey: testKey), "updated-secret")
+        XCTAssertTrue(KeychainStore.delete(forKey: testKey))
+        XCTAssertNil(KeychainStore.load(forKey: testKey))
+
+        // SQLite transaction rollback: mid-batch insert failure MUST preserve previous committed snapshot
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SQLiteRollbackTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let db = LocalCacheDatabase(databaseURL: tmpDir.appendingPathComponent("rollback.sqlite3"))
+        let m1 = ChatMessage(id: "m-1", role: .user, text: "快照一")
+        let m2 = ChatMessage(id: "m-2", role: .assistant, text: "快照二")
+        db.saveMessages([(id: m1.id, value: m1), (id: m2.id, value: m2)], serverId: "srv", sessionId: "s-1")
+        db.flushSync()
+        XCTAssertEqual(db.loadMessagesSync(ChatMessage.self, serverId: "srv", sessionId: "s-1").map(\.id), ["m-1", "m-2"])
+
+        db.simulateInsertFailureAtRowIndex = 1
+        let n1 = ChatMessage(id: "new-1", role: .user, text: "新数据1")
+        let n2 = ChatMessage(id: "new-2", role: .assistant, text: "新数据2")
+        db.saveMessages([(id: n1.id, value: n1), (id: n2.id, value: n2)], serverId: "srv", sessionId: "s-1")
+        db.flushSync()
+        db.simulateInsertFailureAtRowIndex = nil
+
+        let preserved = db.loadMessagesSync(ChatMessage.self, serverId: "srv", sessionId: "s-1")
+        XCTAssertEqual(preserved.map(\.id), ["m-1", "m-2"], "Failed batch replacement must roll back and preserve previous snapshot")
+    }
 }
 
 private final class DummyBackend: AgentBackend {

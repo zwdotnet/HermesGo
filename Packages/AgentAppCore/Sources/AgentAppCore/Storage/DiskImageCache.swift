@@ -11,10 +11,12 @@ public final class DiskImageCache {
     public static let defaultDiskByteLimit: UInt64 = 150 * 1024 * 1024 // 150 MB
     public static let defaultMemoryByteLimit: Int = 32 * 1024 * 1024   // 32 MB
 
+    public let diskByteLimit: UInt64
     private let ioQueue = DispatchQueue(label: "\(AgentAppIdentity.current.subsystemPrefix).core.diskimagecache", qos: .utility)
     private let fileManager = FileManager.default
     private let cacheDirectoryURL: URL
     private var memoryWarningObserver: NSObjectProtocol?
+    private var pendingPruneScheduled: Bool = false
 
     private let memoryCache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
@@ -23,7 +25,8 @@ public final class DiskImageCache {
         return c
     }()
 
-    public init(directoryURL: URL? = nil) {
+    public init(directoryURL: URL? = nil, diskByteLimit: UInt64 = DiskImageCache.defaultDiskByteLimit) {
+        self.diskByteLimit = max(16 * 1024, diskByteLimit)
         if let customDir = directoryURL {
             self.cacheDirectoryURL = customDir
         } else {
@@ -137,7 +140,8 @@ public final class DiskImageCache {
 
     // MARK: - Disk Persistence
 
-    /// Synchronously writes image bytes on the cache I/O queue (safe to call from background parsing tasks).
+    /// Synchronously writes image bytes on the cache I/O queue (safe to call from background parsing tasks)
+    /// and coalesces disk-budget pruning onto `ioQueue` so continuous sync writes never exceed `diskByteLimit`.
     @discardableResult
     public func storeDataSync(_ data: Data, key overrideKey: String? = nil) -> String {
         let key = overrideKey ?? Self.cacheKey(for: data)
@@ -148,6 +152,7 @@ public final class DiskImageCache {
             }
             if !fileManager.fileExists(atPath: url.path) {
                 try? data.write(to: url, options: .atomic)
+                scheduleCoalescedPruneLocked()
             } else {
                 try? fileManager.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
             }
@@ -163,8 +168,24 @@ public final class DiskImageCache {
                 try? self.fileManager.createDirectory(at: self.cacheDirectoryURL, withIntermediateDirectories: true)
             }
             try? data.write(to: url, options: .atomic)
+            self.scheduleCoalescedPruneLocked()
+        }
+    }
+
+    private func scheduleCoalescedPruneLocked() {
+        guard !pendingPruneScheduled else { return }
+        pendingPruneScheduled = true
+        ioQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.pendingPruneScheduled = false
             self.pruneDiskIfNeededLocked()
         }
+    }
+
+    /// Drains all queued disk writes and coalesced LRU prune passes (deterministic for tests).
+    public func flushSync() {
+        ioQueue.sync {}
+        ioQueue.sync {}
     }
 
     public func hasDiskEntry(forKey key: String) -> Bool {
@@ -249,8 +270,8 @@ public final class DiskImageCache {
             total += size
         }
 
-        guard total > Self.defaultDiskByteLimit else { return }
-        let target = UInt64(Double(Self.defaultDiskByteLimit) * 0.80)
+        guard total > diskByteLimit else { return }
+        let target = UInt64(Double(diskByteLimit) * 0.80)
         entries.sort { $0.date < $1.date }
         for item in entries where total > target {
             try? fileManager.removeItem(at: item.url)

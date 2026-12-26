@@ -405,30 +405,58 @@ final class HermesHTTPClient {
         let capturedSessionId = sessionId
         let requestedLimit = limit
         // Decode JSON + offload inline base64 images to DiskImageCache off the main actor
-        return await Task.detached(priority: .userInitiated) {
-            guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let rawMessages = root["messages"] as? [[String: Any]] else {
-                return MessagePageResult(messages: [], hasMore: false, nextBeforeCursor: nil, rawRowCount: 0)
-            }
+        return try await Task.detached(priority: .userInitiated) {
             let ctx = LinkContext(baseURL: capturedBase, profileName: capturedProfile, sessionId: capturedSessionId)
-            let parsed = Self.parseTranscriptRows(rawMessages, linkContext: ctx)
-
-            let rawNextCursor = (root["next_cursor"] as? String)
-                ?? (root["next_before_cursor"] as? String)
-                ?? (root["before_cursor"] as? String)
-            let nextCursor = (rawNextCursor?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
-                ? rawNextCursor?.trimmingCharacters(in: .whitespacesAndNewlines)
-                : nil
-            let explicitHasMore = (root["has_more"] as? Bool) ?? (root["hasMore"] as? Bool)
-            let hasMore = explicitHasMore ?? (nextCursor != nil || (requestedLimit > 0 && rawMessages.count >= requestedLimit))
-
-            return MessagePageResult(
-                messages: parsed,
-                hasMore: hasMore,
-                nextBeforeCursor: nextCursor,
-                rawRowCount: rawMessages.count
+            return try Self.parseMessagesPagePayload(
+                data: data,
+                requestedLimit: requestedLimit,
+                linkContext: ctx
             )
         }.value
+    }
+
+    static func parseMessagesPagePayload(
+        data: Data,
+        requestedLimit: Int,
+        linkContext: LinkContext
+    ) throws -> MessagePageResult {
+        let jsonObj: Any
+        do {
+            jsonObj = try JSONSerialization.jsonObject(with: data)
+        } catch {
+            throw HermesHTTPError.decodingError("历史消息 JSON 解析失败: \(error.localizedDescription)")
+        }
+        guard let root = jsonObj as? [String: Any],
+              let rawMessages = root["messages"] as? [[String: Any]] else {
+            throw HermesHTTPError.decodingError("历史消息响应缺少合法的 messages 数组")
+        }
+
+        let parsed = Self.parseTranscriptRows(rawMessages, linkContext: linkContext)
+
+        // Official Hermes `web_routers/sessions.py` nests `has_more` and cursor metadata under `pagination`,
+        // while older standalone gateways emit top-level fields. Prefer nested `pagination` with top-level fallback.
+        let pagination = root["pagination"] as? [String: Any]
+        let rawNextCursor = (pagination?["next_before_cursor"] as? String)
+            ?? (pagination?["next_cursor"] as? String)
+            ?? (pagination?["before_cursor"] as? String)
+            ?? (root["next_before_cursor"] as? String)
+            ?? (root["next_cursor"] as? String)
+            ?? (root["before_cursor"] as? String)
+        let trimmedCursor = rawNextCursor?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nextCursor = (trimmedCursor?.isEmpty == false) ? trimmedCursor : nil
+
+        let explicitHasMore = (pagination?["has_more"] as? Bool)
+            ?? (pagination?["hasMore"] as? Bool)
+            ?? (root["has_more"] as? Bool)
+            ?? (root["hasMore"] as? Bool)
+        let hasMore = explicitHasMore ?? (nextCursor != nil || (requestedLimit > 0 && rawMessages.count >= requestedLimit))
+
+        return MessagePageResult(
+            messages: parsed,
+            hasMore: hasMore,
+            nextBeforeCursor: nextCursor,
+            rawRowCount: rawMessages.count
+        )
     }
 
     func fetchSessionMessages(sessionId: String, limit: Int = 60) async throws -> [ChatMessage] {
@@ -812,8 +840,14 @@ final class HermesHTTPClient {
                 if let dur = computedDuration {
                     result[msgIdx].durationSeconds = dur
                 }
+                if let prevRid = result[msgIdx].historyRowId, !result[msgIdx].mergedRowIds.contains(prevRid) {
+                    result[msgIdx].mergedRowIds.append(prevRid)
+                }
                 if let rid = parsedRowId {
                     result[msgIdx].historyRowId = rid
+                    if !result[msgIdx].mergedRowIds.contains(rid) {
+                        result[msgIdx].mergedRowIds.append(rid)
+                    }
                 }
             } else {
                 let msgIdx = result.count

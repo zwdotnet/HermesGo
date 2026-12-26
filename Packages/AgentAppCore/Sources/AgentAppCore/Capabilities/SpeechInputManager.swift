@@ -3,8 +3,9 @@ import Foundation
 import Speech
 import SwiftUI
 
-/// Native iOS 15+ on-device speech-to-text manager powered by `SFSpeechRecognizer` + `AVAudioEngine`.
-/// Prefers on-device recognition when supported and falls back gracefully without external dependencies.
+/// Native iOS 15+ strictly on-device speech-to-text manager powered by `SFSpeechRecognizer` + `AVAudioEngine`.
+/// Enforces `requiresOnDeviceRecognition = true` and refuses to activate the microphone if offline speech
+/// models are unavailable, honoring the app's on-device privacy commitment.
 @MainActor
 public final class SpeechInputManager: ObservableObject {
     @Published public private(set) var isRecording: Bool = false
@@ -12,6 +13,18 @@ public final class SpeechInputManager: ObservableObject {
     @Published public private(set) var audioLevel: CGFloat = 0
     @Published public private(set) var liveTranscript: String = ""
     @Published public var errorMessage: String? = nil
+
+    /// Validates recognizer capability before touching `AVAudioSession` or `AVAudioEngine`.
+    /// Returns a localized user-facing error if on-device recognition cannot be guaranteed, or `nil` when ready.
+    public static func validateOnDeviceCapability(isAvailable: Bool, supportsOnDeviceRecognition: Bool) -> String? {
+        guard isAvailable else {
+            return "当前设备语音识别服务暂不可用"
+        }
+        guard supportsOnDeviceRecognition else {
+            return "当前设备或语言离线语音包未就绪，为保护隐私已停止录音（仅支持设备端本地识别）"
+        }
+        return nil
+    }
 
     private var speechRecognizer: SFSpeechRecognizer?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
@@ -125,10 +138,15 @@ public final class SpeechInputManager: ObservableObject {
         let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN"))
             ?? SFSpeechRecognizer(locale: Locale.current)
             ?? SFSpeechRecognizer()
-        guard let recognizer = recognizer, recognizer.isAvailable else {
-            errorMessage = "当前设备语音识别服务暂不可用"
+        if let capabilityError = Self.validateOnDeviceCapability(
+            isAvailable: recognizer?.isAvailable ?? false,
+            supportsOnDeviceRecognition: recognizer?.supportsOnDeviceRecognition ?? false
+        ) {
+            self.isOnDevice = false
+            self.errorMessage = capabilityError
             return
         }
+        guard let recognizer = recognizer else { return }
         self.speechRecognizer = recognizer
         self.prefixText = prefix
         self.onTextChanged = onTextChanged
@@ -141,12 +159,8 @@ public final class SpeechInputManager: ObservableObject {
 
             let request = SFSpeechAudioBufferRecognitionRequest()
             request.shouldReportPartialResults = true
-            if recognizer.supportsOnDeviceRecognition {
-                request.requiresOnDeviceRecognition = true
-                self.isOnDevice = true
-            } else {
-                self.isOnDevice = false
-            }
+            request.requiresOnDeviceRecognition = true
+            self.isOnDevice = true
             self.recognitionRequest = request
 
             let inputNode = audioEngine.inputNode

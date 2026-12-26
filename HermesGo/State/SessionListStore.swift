@@ -2,15 +2,16 @@ import AgentAppCore
 import Foundation
 
 struct WorkspaceSessionGroup: Identifiable, Equatable {
+    let groupKey: String
     let name: String
     let cwd: String
     let items: [SessionSummary]
 
-    var id: String { name }
+    var id: String { groupKey }
 }
 
 /// Isolated sidebar session list, workspace grouping, search, pin/unread/running status domain.
-/// Precomputes `groupedWorkspaces` on mutation so SwiftUI view bodies never re-sort up to 100 sessions per frame.
+/// Precomputes `groupedWorkspaces` on mutation so SwiftUI view bodies never re-sort up to 100+ sessions per frame.
 @MainActor
 final class SessionListStore: ObservableObject {
     private enum Keys {
@@ -28,6 +29,10 @@ final class SessionListStore: ObservableObject {
     @Published var defaultWorkspaceCwd: String = ""
     @Published var selectedSessionId: String?
     @Published var isLoadingSessions: Bool = false
+    @Published var isLoadingMoreSessions: Bool = false
+    @Published var hasMoreActiveSessions: Bool = false
+    @Published var hasMoreArchivedSessions: Bool = false
+    @Published var archivedLoadError: String? = nil
     @Published var sessionSearchText: String = "" {
         didSet { rebuildDerivedGroups() }
     }
@@ -79,6 +84,89 @@ final class SessionListStore: ObservableObject {
         }
     }
 
+    static func normalizedWorkspaceGroupKey(for cwd: String?) -> String {
+        let trimmed = (cwd ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "__default__" }
+        var normalized = trimmed
+        while normalized.count > 1 && normalized.hasSuffix("/") {
+            normalized.removeLast()
+        }
+        return normalized
+    }
+
+    /// Computes shortest disambiguating suffix labels when two distinct server workspace paths share
+    /// the same leaf directory name (e.g. `/work/a/app` -> `a/app` vs `/work/b/app` -> `b/app`).
+    static func disambiguatedWorkspaceNames(for groupKeys: [String], rawCwdsByKey: [String: String]) -> [String: String] {
+        var segmentsByKey: [String: [String]] = [:]
+        var baseNameCounts: [String: Int] = [:]
+
+        for key in groupKeys {
+            if key == "__default__" {
+                segmentsByKey[key] = ["默认工作区"]
+                baseNameCounts["默认工作区", default: 0] += 1
+                continue
+            }
+            let raw = rawCwdsByKey[key] ?? key
+            let parts = raw.split(separator: "/").map(String.init).filter { !$0.isEmpty }
+            let segs = parts.isEmpty ? [raw] : parts
+            segmentsByKey[key] = segs
+            let leaf = segs.last ?? raw
+            baseNameCounts[leaf, default: 0] += 1
+        }
+
+        var result: [String: String] = [:]
+        for key in groupKeys {
+            guard let segs = segmentsByKey[key], let leaf = segs.last else {
+                result[key] = "默认工作区"
+                continue
+            }
+            if (baseNameCounts[leaf] ?? 0) <= 1 || segs.count <= 1 {
+                result[key] = leaf
+                continue
+            }
+            var chosen = segs.joined(separator: "/")
+            for depth in 2...segs.count {
+                let candidate = segs.suffix(depth).joined(separator: "/")
+                let collides = groupKeys.contains { otherKey in
+                    guard otherKey != key, let otherSegs = segmentsByKey[otherKey] else { return false }
+                    return otherSegs.suffix(min(depth, otherSegs.count)).joined(separator: "/") == candidate
+                }
+                if !collides {
+                    chosen = candidate
+                    break
+                }
+            }
+            result[key] = chosen
+        }
+        return result
+    }
+
+    func isWorkspaceExpanded(_ group: WorkspaceSessionGroup) -> Bool {
+        expandedWorkspaces.contains(group.groupKey) || expandedWorkspaces.contains(group.name)
+    }
+
+    func toggleWorkspaceExpanded(_ group: WorkspaceSessionGroup) {
+        if isWorkspaceExpanded(group) {
+            expandedWorkspaces.remove(group.groupKey)
+            expandedWorkspaces.remove(group.name)
+        } else {
+            expandedWorkspaces.insert(group.groupKey)
+        }
+    }
+
+    func isWorkspaceFullyExpanded(_ group: WorkspaceSessionGroup) -> Bool {
+        fullyExpandedWorkspaceFolders.contains(group.groupKey) || fullyExpandedWorkspaceFolders.contains(group.name)
+    }
+
+    func toggleWorkspaceFullyExpanded(_ group: WorkspaceSessionGroup) {
+        if isWorkspaceFullyExpanded(group) {
+            fullyExpandedWorkspaceFolders.remove(group.groupKey)
+            fullyExpandedWorkspaceFolders.remove(group.name)
+        } else {
+            fullyExpandedWorkspaceFolders.insert(group.groupKey)
+        }
+    }
+
     func rebuildDerivedGroups() {
         let pool = (activeTab == .active) ? sessions : archivedSessions
         let q = sessionSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -90,6 +178,7 @@ final class SessionListStore: ObservableObject {
                 $0.displayTitle.lowercased().contains(q)
                     || ($0.preview ?? "").lowercased().contains(q)
                     || $0.workspaceName.lowercased().contains(q)
+                    || ($0.cwd ?? "").lowercased().contains(q)
             }
         }
         let sorted = filtered.sorted { a, b in
@@ -100,17 +189,27 @@ final class SessionListStore: ObservableObject {
         }
         var map: [String: (cwd: String, items: [SessionSummary])] = [:]
         var order: [String] = []
+        var cwdsByKey: [String: String] = [:]
         for s in sorted {
-            let name = s.workspaceName
-            if map[name] == nil {
-                order.append(name)
-                map[name] = (cwd: s.cwd ?? "", items: [])
+            let key = Self.normalizedWorkspaceGroupKey(for: s.cwd)
+            if map[key] == nil {
+                order.append(key)
+                let cleanCwd = (key == "__default__") ? "" : key
+                map[key] = (cwd: cleanCwd, items: [])
+                cwdsByKey[key] = cleanCwd
             }
-            map[name]?.items.append(s)
+            map[key]?.items.append(s)
         }
-        let next = order.compactMap { name -> WorkspaceSessionGroup? in
-            guard let entry = map[name] else { return nil }
-            return WorkspaceSessionGroup(name: name, cwd: entry.cwd, items: entry.items)
+        let displayNames = Self.disambiguatedWorkspaceNames(for: order, rawCwdsByKey: cwdsByKey)
+        let next = order.compactMap { key -> WorkspaceSessionGroup? in
+            guard let entry = map[key] else { return nil }
+            let dispName = displayNames[key] ?? "默认工作区"
+            return WorkspaceSessionGroup(
+                groupKey: key,
+                name: dispName,
+                cwd: entry.cwd,
+                items: entry.items
+            )
         }
         if groupedWorkspaces != next {
             groupedWorkspaces = next
@@ -254,7 +353,7 @@ final class SessionListStore: ObservableObject {
         } else {
             sessions.insert(summary, at: 0)
         }
-        expandedWorkspaces.insert(summary.workspaceName)
+        expandedWorkspaces.insert(Self.normalizedWorkspaceGroupKey(for: summary.cwd))
         mergeWorkspaces(fetched: workspaces)
 
         if !isDemoMode {
@@ -277,7 +376,7 @@ final class SessionListStore: ObservableObject {
             sessions = cachedActive
             mergeWorkspaces(fetched: workspaces)
             if expandedWorkspaces.isEmpty, let first = groupedWorkspaces.first {
-                expandedWorkspaces.insert(first.name)
+                expandedWorkspaces.insert(first.groupKey)
             }
         }
         if !cachedArchived.isEmpty {

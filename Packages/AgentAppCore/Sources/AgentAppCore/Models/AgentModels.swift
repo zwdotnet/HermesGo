@@ -431,13 +431,15 @@ public struct ChatMessage: Identifiable, Equatable, Codable {
     public var attachmentRefs: [OutboxAttachmentRef]
     /// Authoritative remote transcript row ID used for node-level branching when supported by the backend.
     public var historyRowId: Int?
+    /// Additional remote row IDs coalesced into this assistant turn (for stable bookmark relocation across multi-row tool merges).
+    public var mergedRowIds: [Int]
 
     enum CodingKeys: String, CodingKey {
         case id, role, text, reasoning, toolCalls, timestamp
         case tokenCount, errorMessage, images, durationSeconds
         case submissionId, admissionId, admissionIdKind
         case pendingEditSubmissionId, pendingEditText, canEditQueued, canCancelQueued
-        case hasAuthoritativeTimestamp, attachmentRefs, historyRowId
+        case hasAuthoritativeTimestamp, attachmentRefs, historyRowId, mergedRowIds
     }
 
     public init(
@@ -464,7 +466,8 @@ public struct ChatMessage: Identifiable, Equatable, Codable {
         canCancelQueued: Bool? = nil,
         hasAuthoritativeTimestamp: Bool = true,
         attachmentRefs: [OutboxAttachmentRef] = [],
-        historyRowId: Int? = nil
+        historyRowId: Int? = nil,
+        mergedRowIds: [Int] = []
     ) {
         self.id = id
         self.role = role
@@ -490,6 +493,7 @@ public struct ChatMessage: Identifiable, Equatable, Codable {
         self.hasAuthoritativeTimestamp = hasAuthoritativeTimestamp
         self.attachmentRefs = attachmentRefs
         self.historyRowId = historyRowId
+        self.mergedRowIds = mergedRowIds
     }
 
     public init(from decoder: Decoder) throws {
@@ -518,6 +522,7 @@ public struct ChatMessage: Identifiable, Equatable, Codable {
         self.hasAuthoritativeTimestamp = try c.decodeIfPresent(Bool.self, forKey: .hasAuthoritativeTimestamp) ?? true
         self.attachmentRefs = try c.decodeIfPresent([OutboxAttachmentRef].self, forKey: .attachmentRefs) ?? []
         self.historyRowId = try c.decodeIfPresent(Int.self, forKey: .historyRowId)
+        self.mergedRowIds = try c.decodeIfPresent([Int].self, forKey: .mergedRowIds) ?? []
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -544,6 +549,24 @@ public struct ChatMessage: Identifiable, Equatable, Codable {
         }
         try c.encode(attachmentRefs, forKey: .attachmentRefs)
         try c.encodeIfPresent(historyRowId, forKey: .historyRowId)
+        if !mergedRowIds.isEmpty {
+            try c.encode(mergedRowIds, forKey: .mergedRowIds)
+        }
+    }
+
+    public func matchesBookmark(targetMessageId: String, targetHistoryRowId: Int?) -> Bool {
+        if id == targetMessageId { return true }
+        if let rid = targetHistoryRowId, rid > 0 {
+            if historyRowId == rid || id == "row-\(rid)" || mergedRowIds.contains(rid) {
+                return true
+            }
+        }
+        if targetMessageId.hasPrefix("row-"), let parsed = Int(targetMessageId.dropFirst(4)), parsed > 0 {
+            if historyRowId == parsed || mergedRowIds.contains(parsed) {
+                return true
+            }
+        }
+        return false
     }
 
     public var hasProcess: Bool {

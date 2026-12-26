@@ -39,7 +39,7 @@ public struct BrowserLaunchRequest: Identifiable, Equatable {
 
 public enum LinkResolver {
     /// Pluggable server file-download URL rewriter for `MEDIA:`, `@image:`, `@file:`, and `file://` links.
-    /// Host adapters (such as `HermesBackend`) inject their own protocol-specific URL builder at startup.
+    /// Host protocol adapters inject their own endpoint builder at startup.
     public static var fileDownloadURLBuilder: (_ fsPath: String, _ context: LinkContext) -> URL? = { _, _ in
         nil
     }

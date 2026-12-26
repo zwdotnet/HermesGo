@@ -32,14 +32,8 @@ private enum ChatModalSheet: Identifiable {
 /// 33ms streaming ticks on a 220-message timeline compute row signatures in O(1) per historical message.
 private final class CompletedMessageSignatureCache {
     struct Entry {
-        let textBytes: Int
+        let contentHash: Int
         let reasoningBytes: Int
-        let toolCount: Int
-        let imageCount: Int
-        let errorText: String?
-        let tokenCount: Int?
-        let durationSeconds: Double?
-        let edgeSampleHash: Int
         let bodyDigest: Int
         let processDigest: Int
         let estimatedBodyLines: Int
@@ -53,28 +47,38 @@ private final class CompletedMessageSignatureCache {
     }
 
     func lookupOrCompute(for message: ChatMessage) -> Entry {
-        let textBytes = message.text.utf8.count
-        let reasoningBytes = message.reasoning.utf8.count
-        let toolCount = message.toolCalls.count
-        let imageCount = message.images.count
+        var fullHasher = Hasher()
+        fullHasher.combine(message.text)
+        fullHasher.combine(message.reasoning)
+        fullHasher.combine(message.errorMessage)
+        fullHasher.combine(message.tokenCount)
+        fullHasher.combine(message.durationSeconds)
+        fullHasher.combine(message.images.count)
+        for img in message.images {
+            fullHasher.combine(img.id)
+            fullHasher.combine(img.remoteURL)
+            fullHasher.combine(img.diskCacheKey)
+        }
+        fullHasher.combine(message.toolCalls.count)
+        for tc in message.toolCalls {
+            fullHasher.combine(tc.id)
+            fullHasher.combine(tc.status.rawValue)
+            fullHasher.combine(tc.durationSeconds)
+            fullHasher.combine(tc.summary)
+            fullHasher.combine(tc.resultText)
+            fullHasher.combine(tc.inlineDiff)
+            fullHasher.combine(tc.progressPercent)
+            fullHasher.combine(tc.progressMessage)
+        }
+        let contentHash = fullHasher.finalize()
 
-        var sampleHasher = Hasher()
-        sampleHasher.combine(message.text.prefix(24))
-        sampleHasher.combine(message.text.suffix(24))
-        sampleHasher.combine(message.toolCalls.last?.status.rawValue)
-        let edgeSampleHash = sampleHasher.finalize()
-
-        if let hit = entries[message.id],
-           hit.textBytes == textBytes,
-           hit.reasoningBytes == reasoningBytes,
-           hit.toolCount == toolCount,
-           hit.imageCount == imageCount,
-           hit.errorText == message.errorMessage,
-           hit.tokenCount == message.tokenCount,
-           hit.durationSeconds == message.durationSeconds,
-           hit.edgeSampleHash == edgeSampleHash {
+        if let hit = entries[message.id], hit.contentHash == contentHash {
             return hit
         }
+
+        let reasoningBytes = message.reasoning.utf8.count
+        let imageCount = message.images.count
+        let toolCount = message.toolCalls.count
 
         var bh = Hasher()
         bh.combine(message.text)
@@ -99,8 +103,8 @@ private final class CompletedMessageSignatureCache {
             ph.combine(tc.progressPercent)
             ph.combine(tc.progressMessage)
             ph.combine(tc.summary)
-            ph.combine(tc.inlineDiff?.count)
-            ph.combine(tc.resultText?.count)
+            ph.combine(tc.inlineDiff)
+            ph.combine(tc.resultText)
         }
         let processDigest = ph.finalize()
 
@@ -109,14 +113,8 @@ private final class CompletedMessageSignatureCache {
         let estLines = max(1, (charCount + 23) / 24)
 
         let entry = Entry(
-            textBytes: textBytes,
+            contentHash: contentHash,
             reasoningBytes: reasoningBytes,
-            toolCount: toolCount,
-            imageCount: imageCount,
-            errorText: message.errorMessage,
-            tokenCount: message.tokenCount,
-            durationSeconds: message.durationSeconds,
-            edgeSampleHash: edgeSampleHash,
             bodyDigest: bodyDigest,
             processDigest: processDigest,
             estimatedBodyLines: estLines,
@@ -346,6 +344,7 @@ private struct ChatTopBarView: View {
                         .font(theme.font(15.5, weight: .medium, scalable: false))
                         .foregroundColor(theme.textPrimary)
                         .lineLimit(1)
+                        .accessibilityIdentifier("chat_top_bar_title")
                 }
                 Spacer(minLength: 4)
 
@@ -746,7 +745,7 @@ private struct ChatMessageListSection: View {
         }
 
         for message in timeline.messages {
-            let isBookmarked = timeline.isBookmarked(messageId: message.id)
+            let isBookmarked = timeline.isBookmarked(message: message)
             let isHighlighted = (timeline.highlightedMessageId == message.id)
             let staticEntry: CompletedMessageSignatureCache.Entry? = (!message.isStreaming && message.sendStatus == nil)
                 ? signatureCache.lookupOrCompute(for: message)

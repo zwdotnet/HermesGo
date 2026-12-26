@@ -252,6 +252,10 @@ final class AppStore: ObservableObject {
         await sessionCoordinator.refreshSessions(includeArchived: includeArchived)
     }
 
+    func loadMoreSessions(archived: Bool? = nil) async {
+        await sessionCoordinator.loadMoreSessions(archived: archived)
+    }
+
     func refreshActiveSessionStatuses() async {
         await sessionCoordinator.refreshActiveSessionStatuses()
     }

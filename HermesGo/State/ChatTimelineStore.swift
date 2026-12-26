@@ -7,6 +7,16 @@ struct ScrollToMessageRequest: Equatable {
     let animated: Bool
 }
 
+/// Tracks a verified contiguous tail-page boundary so disk truncation at 200 messages always commits
+/// a matching `(oldestCursor, hasMoreRemote, loadedRemoteRowCount)` tuple in the same SQLite transaction.
+struct PaginationPageCheckpoint: Equatable, Codable {
+    var retainedMessageCount: Int
+    var boundaryFirstMessageId: String?
+    var oldestCursor: String?
+    var hasMoreRemote: Bool
+    var loadedRemoteRowCount: Int
+}
+
 /// Isolated active-conversation timeline, streaming coalescer, upward pagination,
 /// approvals/clarifies, usage telemetry, and local bookmark domain.
 @MainActor
@@ -42,6 +52,7 @@ final class ChatTimelineStore: ObservableObject {
     // Bookmarks
     @Published var bookmarks: [BookmarkedMessageRecord] = []
     @Published var bookmarkedMessageIds: Set<String> = []
+    @Published var bookmarkedHistoryRowIds: Set<Int> = []
 
     // Imperative scroll triggers
     @Published var scrollToBottomToken: Int = 0
@@ -58,6 +69,7 @@ final class ChatTimelineStore: ObservableObject {
     var activeExecutionGeneration: Int = 0
     var oldestCursor: String? = nil
     var loadedRemoteRowCount: Int = 0
+    var paginationCheckpoints: [PaginationPageCheckpoint] = []
     var hasSyncedCurrentSession: Bool = false
     var lastStreamMessageId: String? = nil
     var currentIsPinnedToBottom: Bool = true
@@ -125,14 +137,130 @@ final class ChatTimelineStore: ObservableObject {
     }
 
     func persistMessages(_ msgs: [ChatMessage], serverId: String, sessionId: String) {
-        let memKey = Self.memoryCacheKey(serverId: serverId, sessionId: sessionId)
+        persistMessagesAndUIState(
+            msgs,
+            serverId: serverId,
+            sessionId: sessionId,
+            isPinnedToBottom: currentIsPinnedToBottom,
+            anchorMessageId: currentAnchorMessageId,
+            includeUIState: false
+        )
+    }
+
+    /// Selects the largest verified full-page checkpoint fitting within `LocalCacheDatabase.maxCachedMessagesPerSession`
+    /// and returns both the aligned message slice and its matching `SessionUIStateRecord`.
+    func buildAlignedDiskSnapshot(
+        from msgs: [ChatMessage],
+        serverId: String,
+        sessionId: String,
+        isPinnedToBottom: Bool,
+        anchorMessageId: String?
+    ) -> (confirmedAll: [ChatMessage], diskSlice: [ChatMessage], uiState: SessionUIStateRecord) {
         let confirmedOnly = msgs.filter {
             $0.sendStatus != .sending && $0.sendStatus != .failed && $0.sendStatus != .unconfirmed
         }
-        storeInMemoryCache(confirmedOnly, forKey: memKey)
+        let maxCap = LocalCacheDatabase.maxCachedMessagesPerSession
+
+        let diskSlice: [ChatMessage]
+        let alignedCursor: String?
+        let alignedHasMore: Bool
+        let alignedRemoteRows: Int
+        let boundaryFirstId: String?
+        let boundaryVerified: Bool
+
+        if confirmedOnly.count <= maxCap {
+            diskSlice = confirmedOnly
+            alignedCursor = oldestCursor
+            alignedHasMore = hasMoreHistory
+            alignedRemoteRows = loadedRemoteRowCount
+            boundaryFirstId = confirmedOnly.first?.id
+            boundaryVerified = hasSyncedCurrentSession || !paginationCheckpoints.isEmpty
+        } else if let bestCP = paginationCheckpoints
+            .filter({ cp in
+                guard cp.retainedMessageCount > 0 && cp.retainedMessageCount <= maxCap && cp.retainedMessageCount <= confirmedOnly.count else {
+                    return false
+                }
+                guard let expectedFirst = cp.boundaryFirstMessageId else { return true }
+                let candidateFirst = confirmedOnly[confirmedOnly.count - cp.retainedMessageCount].id
+                return candidateFirst == expectedFirst
+            })
+            .max(by: { $0.retainedMessageCount < $1.retainedMessageCount }) {
+            diskSlice = Array(confirmedOnly.suffix(bestCP.retainedMessageCount))
+            alignedCursor = bestCP.oldestCursor
+            alignedHasMore = bestCP.hasMoreRemote
+            alignedRemoteRows = bestCP.loadedRemoteRowCount
+            boundaryFirstId = diskSlice.first?.id
+            boundaryVerified = true
+        } else {
+            diskSlice = Array(confirmedOnly.suffix(maxCap))
+            alignedCursor = nil
+            alignedHasMore = true
+            alignedRemoteRows = 0
+            boundaryFirstId = nil
+            boundaryVerified = false
+        }
+
+        let rawAnchor = isPinnedToBottom
+            ? diskSlice.last?.id
+            : (anchorMessageId ?? currentAnchorMessageId ?? diskSlice.last?.id)
+        let clampedAnchor: String?
+        if let rawAnchor = rawAnchor, diskSlice.contains(where: { $0.id == rawAnchor }) {
+            clampedAnchor = rawAnchor
+        } else {
+            clampedAnchor = isPinnedToBottom ? diskSlice.last?.id : diskSlice.first?.id
+        }
+
+        let record = SessionUIStateRecord(
+            serverId: serverId,
+            sessionId: sessionId,
+            lastOpenedAt: Date().timeIntervalSince1970,
+            isPinnedToBottom: isPinnedToBottom,
+            anchorMessageId: clampedAnchor,
+            oldestCursor: alignedCursor,
+            hasMoreRemote: alignedHasMore,
+            loadedRemoteRowCount: alignedRemoteRows,
+            lastSyncedAt: hasSyncedCurrentSession ? Date().timeIntervalSince1970 : 0,
+            boundaryFirstMessageId: boundaryFirstId,
+            isBoundaryVerified: boundaryVerified
+        )
+        return (confirmedOnly, diskSlice, record)
+    }
+
+    func persistMessagesAndUIState(
+        _ msgs: [ChatMessage],
+        serverId: String,
+        sessionId: String,
+        isPinnedToBottom: Bool,
+        anchorMessageId: String?,
+        includeUIState: Bool = true
+    ) {
+        let memKey = Self.memoryCacheKey(serverId: serverId, sessionId: sessionId)
+        let snapshot = buildAlignedDiskSnapshot(
+            from: msgs,
+            serverId: serverId,
+            sessionId: sessionId,
+            isPinnedToBottom: isPinnedToBottom,
+            anchorMessageId: anchorMessageId
+        )
+        storeInMemoryCache(snapshot.confirmedAll, forKey: memKey)
         guard !isDemoMode else { return }
-        let rows = confirmedOnly.map { (id: $0.id, value: $0) }
-        LocalCacheDatabase.shared.saveMessages(rows, serverId: serverId, sessionId: sessionId)
+        let rows = snapshot.diskSlice.map { (id: $0.id, value: $0) }
+        LocalCacheDatabase.shared.saveMessagesAndUIState(
+            rows,
+            serverId: serverId,
+            sessionId: sessionId,
+            uiState: includeUIState ? snapshot.uiState : nil
+        )
+    }
+
+    func recordTailMessagesAppended(confirmedDelta: Int, rawRowDelta: Int? = nil) {
+        guard confirmedDelta > 0 else { return }
+        let rowDelta = rawRowDelta ?? confirmedDelta
+        loadedRemoteRowCount += rowDelta
+        for i in paginationCheckpoints.indices {
+            paginationCheckpoints[i].retainedMessageCount += confirmedDelta
+            paginationCheckpoints[i].loadedRemoteRowCount += rowDelta
+        }
     }
 
     func clearMemoryCache() {
@@ -265,13 +393,50 @@ final class ChatTimelineStore: ObservableObject {
     func refreshBookmarkIdSet(forSessionId sessionId: String?) {
         guard let sid = sessionId else {
             bookmarkedMessageIds = []
+            bookmarkedHistoryRowIds = []
             return
         }
-        bookmarkedMessageIds = Set(bookmarks.filter { $0.sessionId == sid }.map { $0.messageId })
+        let matching = bookmarks.filter { $0.sessionId == sid }
+        var ids = Set<String>()
+        var rowIds = Set<Int>()
+        for bm in matching {
+            ids.insert(bm.messageId)
+            if let rid = bm.historyRowId, rid > 0 {
+                rowIds.insert(rid)
+                ids.insert("row-\(rid)")
+            } else if bm.messageId.hasPrefix("row-"), let parsed = Int(bm.messageId.dropFirst(4)), parsed > 0 {
+                rowIds.insert(parsed)
+            }
+        }
+        bookmarkedMessageIds = ids
+        bookmarkedHistoryRowIds = rowIds
     }
 
     func isBookmarked(messageId: String) -> Bool {
         bookmarkedMessageIds.contains(messageId)
+    }
+
+    func isBookmarked(message: ChatMessage) -> Bool {
+        if bookmarkedMessageIds.contains(message.id) { return true }
+        if let rid = message.historyRowId, rid > 0, bookmarkedHistoryRowIds.contains(rid) {
+            return true
+        }
+        for mrid in message.mergedRowIds where bookmarkedHistoryRowIds.contains(mrid) {
+            return true
+        }
+        return false
+    }
+
+    func bindCompletedMessageRowId(messageId: String, rowId: Int) {
+        guard rowId > 0 else { return }
+        for idx in bookmarks.indices where bookmarks[idx].messageId == messageId {
+            bookmarks[idx].historyRowId = rowId
+            bookmarkedHistoryRowIds.insert(rowId)
+            bookmarkedMessageIds.insert("row-\(rowId)")
+            if !isDemoMode {
+                LocalCacheDatabase.shared.saveBookmark(bookmarks[idx])
+            }
+        }
     }
 
     @discardableResult
@@ -281,12 +446,22 @@ final class ChatTimelineStore: ObservableObject {
         sessionId: String,
         sessionTitle: String
     ) -> Bool {
-        let recordId = BookmarkedMessageRecord.makeId(serverId: serverId, sessionId: sessionId, messageId: message.id)
-        if let existingIdx = bookmarks.firstIndex(where: { $0.id == recordId }) {
-            bookmarks.remove(at: existingIdx)
-            bookmarkedMessageIds.remove(message.id)
+        let canonicalMessageId = message.historyRowId.flatMap { $0 > 0 ? "row-\($0)" : nil } ?? message.id
+        let recordId = BookmarkedMessageRecord.makeId(
+            serverId: serverId,
+            sessionId: sessionId,
+            messageId: canonicalMessageId,
+            historyRowId: message.historyRowId
+        )
+        if let existingIdx = bookmarks.firstIndex(where: { rec in
+            rec.serverId == serverId
+                && rec.sessionId == sessionId
+                && (rec.id == recordId || message.matchesBookmark(targetMessageId: rec.messageId, targetHistoryRowId: rec.historyRowId))
+        }) {
+            let removed = bookmarks.remove(at: existingIdx)
+            refreshBookmarkIdSet(forSessionId: sessionId)
             if !isDemoMode {
-                LocalCacheDatabase.shared.removeBookmark(id: recordId)
+                LocalCacheDatabase.shared.removeBookmark(id: removed.id)
             }
             return false
         }
@@ -299,14 +474,15 @@ final class ChatTimelineStore: ObservableObject {
             serverId: serverId,
             sessionId: sessionId,
             sessionTitle: sessionTitle,
-            messageId: message.id,
+            messageId: canonicalMessageId,
+            historyRowId: message.historyRowId,
             role: message.role.rawValue,
             snippet: snippet,
             fullText: fullText,
             createdAt: Date().timeIntervalSince1970
         )
         bookmarks.insert(record, at: 0)
-        bookmarkedMessageIds.insert(message.id)
+        refreshBookmarkIdSet(forSessionId: sessionId)
         if !isDemoMode {
             LocalCacheDatabase.shared.saveBookmark(record)
         }
@@ -316,6 +492,10 @@ final class ChatTimelineStore: ObservableObject {
     func removeBookmark(_ record: BookmarkedMessageRecord) {
         bookmarks.removeAll(where: { $0.id == record.id })
         bookmarkedMessageIds.remove(record.messageId)
+        if let rid = record.historyRowId {
+            bookmarkedHistoryRowIds.remove(rid)
+            bookmarkedMessageIds.remove("row-\(rid)")
+        }
         if !isDemoMode {
             LocalCacheDatabase.shared.removeBookmark(id: record.id)
         }
@@ -345,6 +525,7 @@ final class ChatTimelineStore: ObservableObject {
         olderHistoryError = nil
         oldestCursor = nil
         loadedRemoteRowCount = 0
+        paginationCheckpoints = []
         hasSyncedCurrentSession = false
         currentIsPinnedToBottom = true
         currentAnchorMessageId = nil
@@ -352,6 +533,7 @@ final class ChatTimelineStore: ObservableObject {
         highlightClearTask?.cancel()
         highlightedMessageId = nil
         bookmarkedMessageIds = []
+        bookmarkedHistoryRowIds = []
         usage = SessionUsage(model: model, provider: provider)
     }
 }

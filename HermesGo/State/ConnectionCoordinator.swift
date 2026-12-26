@@ -106,6 +106,7 @@ final class ConnectionCoordinator {
             }
             store.backend.setPausedForBackground(true)
             store.streamEngine.stopStreamWatchdog()
+            store.sessionCoordinator.flushPendingReadingPositionImmediately()
             store.composer.flushCurrentDraftImmediately()
             LocalDraftOutboxStore.shared.flush()
             reconnectTask?.cancel()

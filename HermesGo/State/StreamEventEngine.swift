@@ -444,6 +444,7 @@ final class StreamEventEngine {
             }
             if let rowId = (payload["message_id"] as? Int) ?? (payload["row_id"] as? Int), rowId > 0 {
                 store.timeline.messages[idx].historyRowId = rowId
+                store.timeline.bindCompletedMessageRowId(messageId: store.timeline.messages[idx].id, rowId: rowId)
             }
             let usageDict = payload["usage"] as? [String: Any]
             if let usageDict = usageDict {
@@ -464,11 +465,13 @@ final class StreamEventEngine {
                 store.timeline.messages[idx].toolCalls[i].status = .completed
             }
             store.timeline.lastStreamMessageId = nil
+            store.timeline.recordTailMessagesAppended(confirmedDelta: 2)
             store.timeline.updateTurnCount()
             store.timeline.requestScrollToBottom(animated: true, onlyIfPinned: true)
             if let sid = store.sessionList.selectedSessionId {
-                store.timeline.persistMessages(store.timeline.messages, serverId: store.connection.activeServerKey, sessionId: sid)
-                store.sessionCoordinator.persistSessionUIState(
+                store.timeline.persistMessagesAndUIState(
+                    store.timeline.messages,
+                    serverId: store.connection.activeServerKey,
                     sessionId: sid,
                     isPinnedToBottom: store.timeline.currentIsPinnedToBottom,
                     anchorMessageId: store.timeline.currentAnchorMessageId
