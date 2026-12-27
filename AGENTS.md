@@ -16,7 +16,7 @@
 - **零重型第三方依赖**：仅使用纯 Swift 与系统原生框架（`SwiftUI`、`UIKit`、`CoreAnimation`、`Network`、`WebKit`、`QuickLook`、`PhotosUI`、`Speech`、`UserNotifications`、`MetricKit`、`SQLite3`、`Security` 等）。禁止引入外部 SPM/CocoaPods 重型依赖，禁止内嵌 JS/WASM/ONNX 运行时，保持 IPA 体积紧凑（~2–4 MB）。
 - **服务端零入侵**：直连官方 Hermes Gateway HTTP 与 `/api/ws` JSON-RPC 2.0 接口，不依赖自定义服务端插件或公网中转服务。
 - **底座边界红线**：
-  - `Packages/AgentAppCore/` 必须保持 **100% 后端无关**（零 `Hermes*` 类型或协议硬编码），所有需要外部访问的 API 与 `struct` 构造器必须显式声明 `public`。
+  - `Packages/AgentAppCore/` 必须保持 **100% 后端无关**（零 `Hermes*` 类型、零 `/api/fs/download` 等后端路径硬编码；`LinkResolver.fileDownloadURLBuilder` 默认为 `nil`、`AgentBackendRegistry` 不得对未注册 `backendKind` 静默回退），所有需要外部访问的 API 与 `struct` 构造器必须显式声明 `public`。
   - `HermesGo/State/` 中的协调引擎与领域 Store 必须仅依赖 `AgentAppCore` 协议与模型（禁止直接引用 `HermesHTTPClient` / `HermesWebSocketClient` / `HermesHTTPError` / `HermesBackend`）。
 
 ---
@@ -37,7 +37,7 @@
 - `HermesGo/State/`：7 个重绘隔离领域 Store（`AppPreferencesStore`、`AppNavigationStore`、`ConnectionStore`、`SessionListStore`、`ChatTimelineStore`、`ComposerStore`、`ModelConfigStore`）+ 薄总控 `AppStore` + 5 个单一职责运行引擎（`ConnectionCoordinator`、`StreamEventEngine`、`SessionSyncCoordinator`、`PromptExecutionPipeline`、`AgentControlCoordinator`）+ `DemoDataSeeder`。
 - `HermesGo/Views/`：`Branding/`（`HermesLogoMark`）、`Chat/`（`ChatScreenView`、`ChatComposerSectionView`、`VirtualizedChatListView`、`MarkdownParser`、`MarkdownRendererView`、`ComposerOverlaysView`、`InteractionCardsView`）、`Sidebar/`（`SidebarDrawerView`、`BookmarksSheetView`）、`Settings/`（`SettingsView`、`NetworkReportView`）。
 - `HermesGoTests/`：`AgentAppCore` 与宿主核心业务单元测试套件（`AgentAppCoreTests`、`HermesGoBusinessTests`）。
-- `HermesGoUITests/`：自动化 XCUITest 与 12 张截图验收套件（`HermesGoSnapshotTests`）。
+- `HermesGoUITests/`：自动化 XCUITest 与 12 张 iPhone + iPad 横屏分栏截图验收套件（`HermesGoSnapshotTests`）。
 
 ---
 
@@ -59,7 +59,8 @@
 2. **长对话虚拟化与原生划词纪律**：
    - 保持 `VirtualizedChatListView`（`UICollectionView` + `AnchorPreservingChatLayout` + Cell 复用），严禁在 `HostingChatCell.viewDidLayoutSubviews()` 内反向调用 `setNeedsLayout()`（防止 CoreAnimation 死循环）。
    - 已完成回复连续文本合并为单个 `NSAttributedString` 交由 `SelectableRichTextView`（配单实例离屏测量 + `NSCache`）渲染实现原生直接划词复制；流式输出期间保持纯 SwiftUI `Text` 33ms 极速渲染。
-   - 必须保住标准与 220 条长对话的 `PROCESS_TOGGLE_Y delta=0.0`（展开/折叠思考与工具步骤只能向上延展，正文起始 Y 坐标零跳动）。
+   - 必须保住标准与 220 条长对话的双向 4 项零跳动指标（`PROCESS_TOGGLE_Y`、`PROCESS_COLLAPSE_Y`、`LONG_CHAT_PROCESS_TOGGLE_Y`、`LONG_CHAT_PROCESS_COLLAPSE_Y` 均为 `delta=0.0` 且 `bodyDelta=0.0`，展开/折叠思考与工具步骤只能向上延展，正文起始 Y 坐标零跳动）。
+  - 超过 200 条的长对话本地持久化必须在同一 SQLite 事务中原子写入完整分页检查点切片与 `SessionUIStateRecord`（`olderPaginationToken` 独立于实时发送），确保冷启动向上分页零缺口。
    - 用户上滑翻看历史时，`message.complete` 绝不能强制拉回底部（坚持 `onlyIfPinned` 逻辑）。
    - 引用块（`blockquote`）左侧竖条必须用 `.overlay(alignment: .leading)` 绘制；输入框 `UITextView` 高度严格限制并裁剪在 `36...132pt`。
 3. **无障碍标识符作用域**：
@@ -70,23 +71,25 @@
 ## 5. Hermes 协议与鉴权约定
 
 - **本地/内网文件与图片链接转写**：
-  - `MEDIA:/abs/path`、`@image:/abs/path`、`@file:/abs/path` 与 `file://` 链接统一经 `LinkResolver.fileDownloadURLBuilder`（Hermes 默认 `buildHermesDownloadURL`）转写为：
+  - `MEDIA:/abs/path`、`@image:/abs/path`、`@file:/abs/path` 与 `file://` 链接统一经 `LinkResolver.fileDownloadURLBuilder`（`AgentAppCore` 默认 `nil`，由 `HermesGoApp` 启动时注入 `HermesBackend.buildHermesDownloadURL`）转写为：
     `<serverBaseURL>/api/fs/download?path=<URL编码路径>&profile=<profile>&session_id=<sessionId>`
 - **节点分支协议**：
-  - Canonical Gateway 走 WS RPC `session.mutate`（`operation: "branch"`，携带 `expected_revision`、`expected_generation`、`through_message_id`，冲突自动 `session.resume` 重试）；Legacy 回退 `session.branch` / `session.branch_whole` / `session.branch_stored`。
-- **同域鉴权同步**：
-  - 访问当前服务器的请求（HTTP、远程图片、内置 `WKWebView` 与文件下载）均须携带登录会话 Cookie，并同步附带 `Authorization: Bearer <token>` 与 `X-Hermes-Session-Token: <token>`。
-- **可靠性保障**：
-  - 失败消息重试必须复用原 `submission_id` 保证服务端幂等。
-  - 18s/35s 流式看门狗与切前台对账在等待审批（Approval）或提问（Clarify）期间必须暂停。
+  - Canonical Gateway 走 WS RPC `session.mutate`（`operation: "branch"`，携带 `expected_revision`、`expected_generation`、`through_message_id`，冲突自动 `session.resume` 重试，跨 `await` 按消息 ID 重定位防索引越界）；Legacy 回退 `session.branch` / `session.branch_whole` / `session.branch_stored`。
+- **严格同源鉴权与凭据边界**：
+  - 同源判定统一基于 `(scheme, host, effectivePort)`：访问当前服务器的请求（HTTP、远程图片、内置 `WKWebView` 与文件下载）携带登录会话 Cookie、`Authorization: Bearer <token>` 与 `X-Hermes-Session-Token: <token>`；跨源请求与 302 跨源跳转必须剥离凭据并禁用 Cookie（登录请求遇跨源跳转直接中止）；内置 `WKWebView` 强制使用 `.nonPersistent()` 非持久存储。
+  - 服务器编辑仅在来源、后端种类、认证方式与账号均未变更时才允许留空复用 Keychain 旧密钥；Keychain 写入优先 `SecItemUpdate` 原子更新，SQLite 事务异常必须 `ROLLBACK`。
+- **可靠性与交互护栏**：
+  - 发送消息前先同步落盘发件箱再清空草稿，失败消息重试复用原 `submission_id` 保证服务端幂等，并仅凭匹配的权威 `submission_id` 回执清理发件箱（未确认本地气泡不参与自证）。
+  - 审批（Approval）/提问（Clarify）卡片必须等待服务端确认或核实已解决后再消卡（失败保留卡片并提示）；等待期间流式看门狗与切前台对账均须暂停；通知栏快捷审批必须携带完整上下文、要求设备解锁并经 `session.resume` 复核。
+  - 已有会话切换模型须先等待运行时会话挂载再调 `mutateSessionModel`，严禁静默改写网关全局默认模型；端侧语音识别必须强制 `requiresOnDeviceRecognition` 且设备支持离线识别，禁止静默上传云端。
 
 ---
 
 ## 6. 构建、CI 与验收流程
 
-- **工程生成与云端构建**：GitHub Actions（`.github/workflows/build-ipa.yml`，运行在 `macos-15`）在每次推送 `main` 时执行 `xcodegen generate`，产出免签 arm64 `HermesGo-iOS15-TrollStore.ipa` 并在 iOS 模拟器上跑完 `HermesGoTests` 与 `HermesGoUITests`。
+- **工程生成与测试门禁发布**：GitHub Actions（`.github/workflows/build-ipa.yml`，运行在 `macos-15`）在每次推送 `main` 或 `v*` 标签时执行 `xcodegen generate`，并行运行 `Build Unsigned IPA (iOS 15.0+ / TrollStore)` 与 `Simulator UI Verification & Screenshots`（覆盖 `HermesGoTests` 29 项单元测试与 `HermesGoUITests` 12 张 iPhone + iPad 横屏双栏验收），仅当两项全部通过后才由独立 `publish-release` 任务更新 `latest`（带 `main` HEAD 新鲜度校验）或发布 `v*` 正式 Release。
 - **推送前静态检查**：提交推送前须校验括号配平、`Info.plist` XML 合法性、无 iOS 16+ 独占 API 回归，以及 `AgentAppCore` 零 Hermes 耦合与 `public` API 完整。
 - **推送后自查自审**：
-  - 等待 `Build Unsigned IPA (iOS 15.0+ / TrollStore)` 与 `Simulator UI Verification & Screenshots` 两项任务全部通过。
-  - 凡涉及 UI、排版、手势或架构大改，必须下载 `ui-screenshots` 产物包核对 `xcodebuild-uitest.log`（确认 **0 Swift warnings**、`HermesGoTests` 全绿、**`PROCESS_TOGGLE_Y ... delta=0.0`** 与 **`LONG_CHAT_PROCESS_TOGGLE_Y ... delta=0.0`**）并复核关键截图。
-- **正式版本标签**：推送 `main` 会自动更新 `latest` 预发布 IPA；**未经用户真机验证确认，严禁提前创建或推送 `v*` 正式发布 tag**。
+  - 等待 `Build Unsigned IPA (iOS 15.0+ / TrollStore)`、`Simulator UI Verification & Screenshots` 与 `Publish Verified GitHub Release` 三项任务全部通过。
+  - 凡涉及 UI、排版、手势或架构大改，必须下载 `ui-screenshots` 产物包核对 `xcodebuild-unittest.log`、`xcodebuild-uitest.log` 与 `xcodebuild-ipad-uitest.log`（确认 **0 Swift warnings**、`HermesGoTests` 全绿、4 项双向 **`delta=0.0 bodyDelta=0.0`** 零跳动指标）并复核关键截图。
+- **正式版本标签**：推送 `main` 经测试门禁后自动更新 `latest` 预发布 IPA；**未经用户真机验证确认，严禁提前创建或推送 `v*` 正式发布 tag**。
