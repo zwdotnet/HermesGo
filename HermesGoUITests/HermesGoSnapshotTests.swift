@@ -128,10 +128,16 @@ final class HermesGoSnapshotTests: XCTestCase {
         folderBtn.coordinate(withNormalizedOffset: CGVector(dx: 0.72, dy: 0.5)).tap()
 
         // 8. Network report bottom (4 probes) + logs version check
+        // Use normalized coordinate drag rather than `app.swipeUp()` so active `--uitest-streaming` spinners
+        // never stall XCTest's full-hierarchy idle query detector on loaded CI runners.
         let pingBtn = app.buttons["sidebar_ping_button"]
         XCTAssertTrue(pingBtn.waitForExistence(timeout: 4))
         pingBtn.tap()
-        app.swipeUp()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.7))
+        let reportDragStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.78))
+        let reportDragEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.22))
+        reportDragStart.press(forDuration: 0.05, thenDragTo: reportDragEnd)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.5))
         capture("07_network_report_bottom")
         app.terminate()
 
@@ -228,8 +234,10 @@ final class HermesGoSnapshotTests: XCTestCase {
         XCTAssertLessThanOrEqual(abs(longCollapseDelta), 0.5, "220-message virtualized list must preserve delta=0.0 on collapse")
         XCTAssertLessThanOrEqual(abs(longBodyCollapseDelta), 0.5, "220-message body start must preserve delta=0.0 on collapse")
 
-        app.swipeDown()
-        app.swipeDown()
+        let flingStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.24))
+        let flingEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.80))
+        flingStart.press(forDuration: 0.04, thenDragTo: flingEnd)
+        flingStart.press(forDuration: 0.04, thenDragTo: flingEnd)
         let longScrollBtn = app.buttons["scroll_to_bottom_button"]
         XCTAssertTrue(longScrollBtn.waitForExistence(timeout: 4), "Scroll-to-bottom pill should appear after scrolling up in 220-message chat")
         longScrollBtn.tap()

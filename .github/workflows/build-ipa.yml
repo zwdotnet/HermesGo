@@ -11,11 +11,11 @@ on:
       runner:
         description: "macOS runner label"
         required: false
-        default: "macos-15-intel"
+        default: "macos-15"
         type: choice
         options:
-          - macos-15-intel
           - macos-15
+          - macos-15-intel
           - macos-26
 
 permissions:
@@ -24,7 +24,7 @@ permissions:
 jobs:
   build-ipa:
     name: Build Unsigned IPA (iOS 15.0+ / TrollStore)
-    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -105,7 +105,7 @@ jobs:
 
   ui-screenshots:
     name: Simulator UI Verification & Screenshots
-    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
