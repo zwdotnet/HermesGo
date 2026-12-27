@@ -905,6 +905,232 @@ final class HermesGoBusinessTests: XCTestCase {
         let deletedKey = LocalDraftOutboxStore.draftKey(serverId: server.id, sessionId: "act-1")
         XCTAssertEqual(LocalDraftOutboxStore.shared.loadDraft(for: deletedKey), "", "Deleted session draft must never be resurrected by startNewSession()")
     }
+
+    // MARK: - Canonical Prompt Submit & Pending Executing vs. Queued Status
+
+    @MainActor
+    func testCanonicalPromptSubmitAndPendingStatusDistinguishesExecutingVsQueued() async throws {
+        // 1. Direct `HermesBackend.parsePromptSubmitResult` contract verification
+        let acceptedWithAdmission = HermesBackend.parsePromptSubmitResult([
+            "ok": true,
+            "admission_id": "adm-plain"
+        ])
+        XCTAssertEqual(acceptedWithAdmission.status, "accepted")
+        XCTAssertFalse(acceptedWithAdmission.isQueued, "Presence of admission_id alone without status=queued or queued=true must NOT mark queued")
+        XCTAssertEqual(acceptedWithAdmission.admissionId, "adm-plain")
+        XCTAssertEqual(acceptedWithAdmission.admissionIdKind, .admission)
+
+        let explicitQueued = HermesBackend.parsePromptSubmitResult([
+            "status": "queued",
+            "admission_id": "adm-q",
+            "revision": 3,
+            "execution_generation": 2
+        ])
+        XCTAssertTrue(explicitQueued.isQueued)
+        XCTAssertEqual(explicitQueued.admissionId, "adm-q")
+
+        let legacyQueuedFlag = HermesBackend.parsePromptSubmitResult([
+            "queued": true,
+            "input_id": "inp-q"
+        ])
+        XCTAssertTrue(legacyQueuedFlag.isQueued)
+        XCTAssertEqual(legacyQueuedFlag.admissionId, "inp-q")
+        XCTAssertEqual(legacyQueuedFlag.admissionIdKind, .input)
+
+        // 2. End-to-end canonical idle send -> transient pre-claim pending -> message.start(user_submission_id)
+        //    -> session.info(pending: status="started") -> genuine queued second turn -> promotion -> cross-device queued
+        let mockBackend = ControlledMockBackend()
+        let registry = AgentBackendRegistry()
+        registry.register(.hermes, isDefault: true) { mockBackend }
+        let store = AppStore(demoMode: false, backendRegistry: registry, initialBackend: mockBackend)
+
+        let server = ServerProfile(name: "NAS", baseURLString: "http://192.168.1.60:9120", authMode: .none)
+        defer {
+            store.deleteServer(server)
+            LocalCacheDatabase.shared.deleteServer(serverId: server.id.uuidString)
+            LocalDraftOutboxStore.shared.removeAllOutboxEntries(forServer: server.id)
+            LocalCacheDatabase.shared.flushSync()
+        }
+        store.connection.upsertServer(server, secret: "")
+        await store.connect(to: server, userInitiated: true)
+        store.sessionList.selectedSessionId = "sess-live"
+        store.timeline.activeRuntimeSessionId = "rt-live"
+
+        // Case A: Idle session send where canonical `prompt.submit` returns `status: "queued"` before claiming
+        mockBackend.submitResponses = [
+            PromptSubmitResult(status: "queued", admissionId: "adm-1", admissionIdKind: .admission, revision: 2, executionGeneration: 1)
+        ]
+        store.composer.setComposerTextSilently("第一条消息")
+        await store.sendCurrentMessage()
+
+        let msg1 = try XCTUnwrap(store.timeline.messages.first(where: { $0.role == .user && $0.text == "第一条消息" }))
+        let sub1 = try XCTUnwrap(msg1.submissionId)
+        XCTAssertNil(msg1.sendStatus, "Idle first turn must NOT display '排队中' when canonical prompt.submit returns transient admission status=queued")
+        XCTAssertEqual(msg1.admissionId, "adm-1")
+        XCTAssertTrue(store.timeline.isStreaming)
+
+        // Transient pre-claim `session.info` right after `admit()` (running: false, single unheld head item)
+        mockBackend.onEvent?("session.info", "rt-live", 1, [
+            "running": false,
+            "queue_held": false,
+            "pending": [
+                [
+                    "admission_id": "adm-1",
+                    "input_id": sub1,
+                    "status": "queued",
+                    "text": "第一条消息",
+                    "controls": ["steer", "replace"]
+                ]
+            ]
+        ])
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        let msg1AfterPreClaim = try XCTUnwrap(store.timeline.messages.first(where: { $0.id == msg1.id }))
+        XCTAssertNil(msg1AfterPreClaim.sendStatus, "Uncontested single head item on idle unheld session must not flash queued")
+        XCTAssertTrue(store.timeline.isStreaming, "Optimistic streaming state must not flicker off during pre-claim gap")
+
+        // Server claims row -> emits `message.start` with canonical `user_submission_id` & `admission_id`, then `session.info` with `status: "started"`
+        mockBackend.onEvent?("message.start", "rt-live", 2, [
+            "user_submission_id": sub1,
+            "admission_id": "adm-1"
+        ])
+        mockBackend.onEvent?("session.info", "rt-live", 2, [
+            "running": true,
+            "queue_held": false,
+            "pending": [
+                [
+                    "admission_id": "adm-1",
+                    "input_id": sub1,
+                    "status": "started",
+                    "text": "第一条消息",
+                    "controls": [] as [String]
+                ]
+            ]
+        ])
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        let msg1Running = try XCTUnwrap(store.timeline.messages.first(where: { $0.id == msg1.id }))
+        XCTAssertNil(msg1Running.sendStatus, "Currently executing admission (status=started) in pending MUST NOT display queued")
+        XCTAssertEqual(store.timeline.messages.filter { $0.role == .user && $0.text == "第一条消息" }.count, 1, "Matching via input_id must never synthesize a duplicate user bubble")
+
+        // Case B: While turn 1 is streaming, user sends turn 2 -> genuinely queued with edit & cancel enabled
+        mockBackend.submitResponses = [
+            PromptSubmitResult(status: "queued", admissionId: "adm-2", admissionIdKind: .admission, revision: 3, executionGeneration: 2)
+        ]
+        store.composer.setComposerTextSilently("第二条真正排队的消息")
+        await store.sendCurrentMessage()
+
+        let msg2 = try XCTUnwrap(store.timeline.messages.first(where: { $0.role == .user && $0.text == "第二条真正排队的消息" }))
+        let sub2 = try XCTUnwrap(msg2.submissionId)
+        XCTAssertEqual(msg2.sendStatus, .queued, "Second turn sent while turn 1 is streaming MUST show queued")
+
+        mockBackend.onEvent?("session.info", "rt-live", 2, [
+            "running": true,
+            "queue_held": false,
+            "pending": [
+                [
+                    "admission_id": "adm-1",
+                    "input_id": sub1,
+                    "status": "started",
+                    "text": "第一条消息",
+                    "controls": [] as [String]
+                ],
+                [
+                    "admission_id": "adm-2",
+                    "input_id": sub2,
+                    "status": "queued",
+                    "text": "第二条真正排队的消息",
+                    "controls": ["steer", "replace"]
+                ]
+            ]
+        ])
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        let msg1Check = try XCTUnwrap(store.timeline.messages.first(where: { $0.id == msg1.id }))
+        let msg2Check = try XCTUnwrap(store.timeline.messages.first(where: { $0.id == msg2.id }))
+        XCTAssertNil(msg1Check.sendStatus)
+        XCTAssertEqual(msg2Check.sendStatus, .queued)
+        XCTAssertEqual(msg2Check.canEditQueued, true)
+        XCTAssertEqual(msg2Check.canCancelQueued, true, "Canonical controls ['steer','replace'] omit 'cancel', yet prompt.cancel remains valid")
+
+        // Turn 1 finishes and Turn 2 starts -> Turn 2 clears from `.queued` to `nil`
+        mockBackend.onEvent?("message.complete", "rt-live", 2, ["text": "回复一"])
+        mockBackend.onEvent?("message.start", "rt-live", 3, ["user_submission_id": sub2, "admission_id": "adm-2"])
+        mockBackend.onEvent?("session.info", "rt-live", 3, [
+            "running": true,
+            "queue_held": false,
+            "pending": [
+                [
+                    "admission_id": "adm-2",
+                    "input_id": sub2,
+                    "status": "started",
+                    "text": "第二条真正排队的消息",
+                    "controls": [] as [String]
+                ]
+            ]
+        ])
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        let msg2Started = try XCTUnwrap(store.timeline.messages.first(where: { $0.id == msg2.id }))
+        XCTAssertNil(msg2Started.sendStatus, "Queued turn must clear queued badge once promoted to started")
+
+        // Complete turn 2 so session returns idle
+        mockBackend.onEvent?("message.complete", "rt-live", 3, ["text": "回复二"])
+        mockBackend.onEvent?("session.info", "rt-live", 3, ["running": false, "queue_held": false, "pending": [] as [[String: Any]]])
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertFalse(store.timeline.isStreaming)
+
+        // Case C: Race where `message.start` + `session.info(status=started)` arrive BEFORE `prompt.submit` RPC returns `status: "queued"`
+        let submitGate = mockBackend.armSubmitGate()
+        mockBackend.submitResponses = [
+            PromptSubmitResult(status: "queued", admissionId: "adm-3", admissionIdKind: .admission, revision: 4, executionGeneration: 4)
+        ]
+        store.composer.setComposerTextSilently("竞态先启动再回执")
+        let raceSendTask = Task { await store.sendCurrentMessage() }
+        await submitGate.waitUntilArrived()
+
+        let msg3Pending = try XCTUnwrap(store.timeline.messages.first(where: { $0.role == .user && $0.text == "竞态先启动再回执" }))
+        let sub3 = try XCTUnwrap(msg3Pending.submissionId)
+
+        // Server emits `message.start` and `session.info(status: started)` while `prompt.submit` is still in flight
+        mockBackend.onEvent?("message.start", "rt-live", 4, ["user_submission_id": sub3, "admission_id": "adm-3"])
+        mockBackend.onEvent?("session.info", "rt-live", 4, [
+            "running": true,
+            "pending": [
+                ["admission_id": "adm-3", "input_id": sub3, "status": "started", "text": "竞态先启动再回执", "controls": [] as [String]]
+            ]
+        ])
+        try? await Task.sleep(nanoseconds: 30_000_000)
+
+        // Now release late `prompt.submit` returning `status: "queued"`
+        submitGate.release(())
+        await raceSendTask.value
+        let msg3Final = try XCTUnwrap(store.timeline.messages.first(where: { $0.id == msg3Pending.id }))
+        XCTAssertNil(msg3Final.sendStatus, "Late prompt.submit status=queued response MUST NOT overwrite an already-started turn back to queued")
+
+        // Complete turn 3, then test Case D: Cross-device busy session (Mobile thinks idle, Desktop is running `adm-desktop`)
+        mockBackend.onEvent?("message.complete", "rt-live", 4, ["text": "回复三"])
+        mockBackend.onEvent?("session.info", "rt-live", 4, ["running": false, "pending": [] as [[String: Any]]])
+        try? await Task.sleep(nanoseconds: 30_000_000)
+
+        mockBackend.submitResponses = [
+            PromptSubmitResult(status: "queued", admissionId: "adm-4", admissionIdKind: .admission, revision: 5, executionGeneration: 5)
+        ]
+        store.composer.setComposerTextSilently("跨端并发时真正排队")
+        await store.sendCurrentMessage()
+        let msg4 = try XCTUnwrap(store.timeline.messages.first(where: { $0.role == .user && $0.text == "跨端并发时真正排队" }))
+        let sub4 = try XCTUnwrap(msg4.submissionId)
+
+        mockBackend.onEvent?("session.info", "rt-live", 5, [
+            "running": true,
+            "queue_held": false,
+            "pending": [
+                ["admission_id": "adm-desktop", "input_id": "sub-desktop", "status": "started", "text": "桌面端执行中", "controls": [] as [String]],
+                ["admission_id": "adm-4", "input_id": sub4, "status": "queued", "text": "跨端并发时真正排队", "controls": ["replace"]]
+            ]
+        ])
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        let msg4Queued = try XCTUnwrap(store.timeline.messages.first(where: { $0.id == msg4.id }))
+        XCTAssertEqual(msg4Queued.sendStatus, .queued, "When another device is genuinely running a turn, authoritative pending snapshot MUST promote our waiting turn to queued")
+        XCTAssertEqual(msg4Queued.canEditQueued, true)
+        XCTAssertEqual(msg4Queued.canCancelQueued, true)
+    }
 }
 
 // MARK: - Test Doubles for HTTP Origin Auditing & Controlled Backend Timing
@@ -1054,6 +1280,7 @@ final class ControlledMockBackend: AgentBackend {
     private var connectGatesByHost: [String: AsyncTestGate<Void>] = [:]
     private var resumeGatesBySession: [String: AsyncTestGate<String>] = [:]
     private var createGate: AsyncTestGate<(String, String)>?
+    private var submitGate: AsyncTestGate<Void>?
 
     var recordedConnects: [(host: String, username: String, secret: String)] = []
     var sessionsByHost: [String: [SessionSummary]] = [:]
@@ -1097,6 +1324,12 @@ final class ControlledMockBackend: AgentBackend {
         return g
     }
 
+    func armSubmitGate() -> AsyncTestGate<Void> {
+        let g = AsyncTestGate<Void>()
+        withGateLock { submitGate = g }
+        return g
+    }
+
     private func takeConnectGate(forHost host: String) -> AsyncTestGate<Void>? {
         withGateLock { connectGatesByHost.removeValue(forKey: host) }
     }
@@ -1109,6 +1342,14 @@ final class ControlledMockBackend: AgentBackend {
         withGateLock {
             let g = createGate
             createGate = nil
+            return g
+        }
+    }
+
+    private func takeSubmitGate() -> AsyncTestGate<Void>? {
+        withGateLock {
+            let g = submitGate
+            submitGate = nil
             return g
         }
     }
@@ -1192,6 +1433,9 @@ final class ControlledMockBackend: AgentBackend {
     }
     func submitPrompt(runtimeSessionId: String, submissionId: String, text: String, attachments: [OutboxAttachmentRef], profileName: String?) async throws -> PromptSubmitResult {
         submittedPrompts.append((runtimeSessionId: runtimeSessionId, submissionId: submissionId, text: text))
+        if let gate = takeSubmitGate() {
+            try await gate.wait()
+        }
         if !submitResponses.isEmpty {
             return submitResponses.removeFirst()
         }

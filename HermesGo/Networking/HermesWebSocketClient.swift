@@ -757,9 +757,16 @@ final class HermesWebSocketClient: NSObject, URLSessionWebSocketDelegate {
         if let method = hasMethod {
             if method == "event", let params = json["params"] as? [String: Any] {
                 let eventType = (params["type"] as? String) ?? (params["event"] as? String) ?? ""
-                let payload = (params["payload"] as? [String: Any]) ?? [:]
+                var payload = (params["payload"] as? [String: Any]) ?? [:]
                 let sessionId = (params["session_id"] as? String) ?? (payload["session_id"] as? String)
                 let execGen = (params["execution_generation"] as? Int) ?? (payload["execution_generation"] as? Int)
+                for correlationKey in ["admission_id", "user_submission_id", "submission_id", "input_id"] {
+                    if payload[correlationKey] == nil,
+                       let val = params[correlationKey] as? String,
+                       !val.isEmpty {
+                        payload[correlationKey] = val
+                    }
+                }
                 if !eventType.isEmpty {
                     if eventType == "error" || eventType == "gateway.ready" || eventType == "message.start" || eventType == "message.complete" || eventType == "session.updated" {
                         AppLogger.shared.rpc("WS", "<- event \(eventType) sid=\(sessionId ?? "-") gen=\(execGen.map(String.init) ?? "-")")

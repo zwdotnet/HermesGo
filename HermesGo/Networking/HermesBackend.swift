@@ -547,12 +547,22 @@ final class HermesBackend: AgentBackend {
         if let profile = profileName, !profile.isEmpty { params["profile"] = profile }
         let res = try await ws.request(method: "session.resume", params: params, timeoutSeconds: timeoutSeconds, quietLog: timeoutSeconds <= 12)
         let runtimeId = (res["session_id"] as? String) ?? sessionId
+        var mergedInfo = (res["info"] as? [String: Any]) ?? [:]
+        if mergedInfo["pending"] == nil, let pending = res["pending"] {
+            mergedInfo["pending"] = pending
+        }
+        if mergedInfo["queue_held"] == nil, let held = res["queue_held"] {
+            mergedInfo["queue_held"] = held
+        }
+        if mergedInfo["running"] == nil, let running = res["running"] {
+            mergedInfo["running"] = running
+        }
         return SessionResumeResult(
             runtimeSessionId: runtimeId,
             revision: res["revision"] as? Int,
             executionGeneration: res["execution_generation"] as? Int,
             running: res["running"] as? Bool,
-            info: res["info"] as? [String: Any],
+            info: mergedInfo.isEmpty ? nil : mergedInfo,
             prompts: (res["prompts"] as? [[String: Any]]) ?? []
         )
     }
@@ -743,6 +753,48 @@ final class HermesBackend: AgentBackend {
 
     // MARK: - Messaging & Queue Control
 
+    static func parsePromptSubmitResult(_ res: [String: Any]) -> PromptSubmitResult {
+        let receipt = res["receipt"] as? [String: Any]
+
+        let admissionId: String?
+        let admissionKind: QueuedPromptIdKind?
+        if let aid = (res["admission_id"] as? String) ?? (receipt?["admission_id"] as? String), !aid.isEmpty {
+            admissionId = aid
+            admissionKind = .admission
+        } else if let iid = (res["input_id"] as? String) ?? (receipt?["input_id"] as? String), !iid.isEmpty {
+            admissionId = iid
+            admissionKind = .input
+        } else if let qid = (res["queue_id"] as? String) ?? (receipt?["queue_id"] as? String), !qid.isEmpty {
+            admissionId = qid
+            admissionKind = .queue
+        } else {
+            admissionId = nil
+            admissionKind = nil
+        }
+
+        let outcome = (res["outcome"] as? String) ?? (receipt?["outcome"] as? String)
+        let status: String
+        if let explicit = ((res["status"] as? String) ?? (receipt?["status"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicit.isEmpty {
+            status = explicit
+        } else if (res["queued"] as? Bool) == true || (receipt?["queued"] as? Bool) == true {
+            status = "queued"
+        } else if (res["ok"] as? Bool) == true || (res["accepted"] as? Bool) == true || admissionId != nil {
+            status = "accepted"
+        } else {
+            status = "unknown"
+        }
+
+        return PromptSubmitResult(
+            status: status,
+            admissionId: admissionId,
+            admissionIdKind: admissionKind,
+            outcome: outcome,
+            revision: res["revision"] as? Int,
+            executionGeneration: res["execution_generation"] as? Int
+        )
+    }
+
     func submitPrompt(
         runtimeSessionId: String,
         submissionId: String,
@@ -762,45 +814,7 @@ final class HermesBackend: AgentBackend {
 
         do {
             let res = try await ws.request(method: "prompt.submit", params: params, timeoutSeconds: 30)
-            let receipt = res["receipt"] as? [String: Any]
-
-            let admissionId: String?
-            let admissionKind: QueuedPromptIdKind?
-            if let aid = (res["admission_id"] as? String) ?? (receipt?["admission_id"] as? String), !aid.isEmpty {
-                admissionId = aid
-                admissionKind = .admission
-            } else if let iid = (res["input_id"] as? String) ?? (receipt?["input_id"] as? String), !iid.isEmpty {
-                admissionId = iid
-                admissionKind = .input
-            } else if let qid = (res["queue_id"] as? String) ?? (receipt?["queue_id"] as? String), !qid.isEmpty {
-                admissionId = qid
-                admissionKind = .queue
-            } else {
-                admissionId = nil
-                admissionKind = nil
-            }
-
-            let outcome = (res["outcome"] as? String) ?? (receipt?["outcome"] as? String)
-            let status: String
-            if let explicit = ((res["status"] as? String) ?? (receipt?["status"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !explicit.isEmpty {
-                status = explicit
-            } else if (res["queued"] as? Bool) == true || admissionId != nil {
-                status = "queued"
-            } else if (res["ok"] as? Bool) == true || (res["accepted"] as? Bool) == true {
-                status = "accepted"
-            } else {
-                status = "unknown"
-            }
-
-            return PromptSubmitResult(
-                status: status,
-                admissionId: admissionId,
-                admissionIdKind: admissionKind,
-                outcome: outcome,
-                revision: res["revision"] as? Int,
-                executionGeneration: res["execution_generation"] as? Int
-            )
+            return Self.parsePromptSubmitResult(res)
         } catch let wsErr as HermesWSError {
             throw AgentBackendError.networkError(wsErr.localizedDescription)
         }

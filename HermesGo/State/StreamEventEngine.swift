@@ -8,6 +8,8 @@ final class StreamEventEngine {
     private weak var store: AppStore?
 
     private var turnStartTimes: [String: Date] = [:]
+    private var startedSubmissionIds: Set<String> = []
+    private var startedAdmissionIds: Set<String> = []
     private var lastStreamEventAt: Date?
     private var lastWatchdogReconcileAt: Date = .distantPast
     private var streamWatchdogTask: Task<Void, Never>?
@@ -24,6 +26,29 @@ final class StreamEventEngine {
 
     func clearTurnStartTimes() {
         turnStartTimes.removeAll()
+        startedSubmissionIds.removeAll()
+        startedAdmissionIds.removeAll()
+    }
+
+    func hasPromptStarted(submissionId: String?, admissionId: String?) -> Bool {
+        if let sid = submissionId, !sid.isEmpty, startedSubmissionIds.contains(sid) {
+            return true
+        }
+        if let aid = admissionId, !aid.isEmpty, startedAdmissionIds.contains(aid) {
+            return true
+        }
+        return false
+    }
+
+    private func markPromptStarted(submissionId: String?, admissionId: String?) {
+        if let sid = submissionId, !sid.isEmpty {
+            if startedSubmissionIds.count >= 256 { startedSubmissionIds.removeAll(keepingCapacity: true) }
+            startedSubmissionIds.insert(sid)
+        }
+        if let aid = admissionId, !aid.isEmpty {
+            if startedAdmissionIds.count >= 256 { startedAdmissionIds.removeAll(keepingCapacity: true) }
+            startedAdmissionIds.insert(aid)
+        }
     }
 
     func recordTurnStart(runtimeSessionId: String, startedAt: Date) {
@@ -465,6 +490,7 @@ final class StreamEventEngine {
                 store.timeline.messages[idx].toolCalls[i].status = .completed
             }
             store.timeline.lastStreamMessageId = nil
+            clearCompletedTurnPromptStatus(from: payload, completedAssistantIndex: idx)
             store.timeline.recordTailMessagesAppended(confirmedDelta: 2)
             store.timeline.updateTurnCount()
             store.timeline.requestScrollToBottom(animated: true, onlyIfPinned: true)
@@ -716,13 +742,21 @@ final class StreamEventEngine {
         if let m = info["model"] as? String, !m.isEmpty { store.modelConfig.currentModel = m }
         if let p = info["provider"] as? String, !p.isEmpty { store.modelConfig.currentProvider = p }
         if let cwd = info["cwd"] as? String, !cwd.isEmpty { store.composer.selectedWorkspaceCwd = cwd }
+        let queueHeld = (info["queue_held"] as? Bool) ?? false
+        let pendingArr = info["pending"] as? [[String: Any]]
+        let hasUnheldQueuedHead = !queueHeld && (pendingArr?.contains {
+            (($0["status"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "queued")
+        } ?? false)
         if let running = info["running"] as? Bool {
-            store.timeline.isStreaming = running
             if running {
+                store.timeline.isStreaming = true
                 if let sel = store.sessionList.selectedSessionId { store.sessionList.runningSessionIds.insert(sel) }
                 if let rt = store.timeline.activeRuntimeSessionId { store.sessionList.runningSessionIds.insert(rt) }
                 startStreamWatchdogIfNeeded()
-            } else {
+            } else if !(hasUnheldQueuedHead && store.timeline.isStreaming && store.timeline.activeTurnStartedAt != nil) {
+                // Keep optimistic streaming state during the brief ~1-10ms gap between `admit()`
+                // and `_stamp_claim()` when an unheld queued head is about to start immediately.
+                store.timeline.isStreaming = false
                 if let sel = store.sessionList.selectedSessionId { store.sessionList.runningSessionIds.remove(sel) }
                 if let rt = store.timeline.activeRuntimeSessionId { store.sessionList.runningSessionIds.remove(rt) }
                 stopStreamWatchdog()
@@ -744,27 +778,59 @@ final class StreamEventEngine {
         syncAuthoritativePendingQueue(from: info)
     }
 
+    private func nonEmptyCorrelationString(_ raw: Any?) -> String? {
+        guard let s = raw as? String else { return nil }
+        let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private func extractPromptCorrelation(from payload: [String: Any]) -> (submissionId: String?, admissionId: String?) {
+        let promptDict = payload["prompt"] as? [String: Any]
+        let subId = nonEmptyCorrelationString(payload["user_submission_id"])
+            ?? nonEmptyCorrelationString(payload["submission_id"])
+            ?? nonEmptyCorrelationString(payload["input_id"])
+            ?? nonEmptyCorrelationString(promptDict?["user_submission_id"])
+            ?? nonEmptyCorrelationString(promptDict?["submission_id"])
+            ?? nonEmptyCorrelationString(promptDict?["input_id"])
+        let admId = nonEmptyCorrelationString(payload["admission_id"])
+            ?? nonEmptyCorrelationString(promptDict?["admission_id"])
+        return (subId, admId)
+    }
+
     /// Clears ONLY the specific user prompt that actually started execution on `message.start`,
     /// preserving `.queued` edit/cancel controls on subsequent items still waiting in the queue.
     private func clearStartedQueuedPrompt(from payload: [String: Any]) {
         guard let store = store else { return }
-        let subId = (payload["submission_id"] as? String)
-            ?? ((payload["prompt"] as? [String: Any])?["submission_id"] as? String)
-        let admId = (payload["admission_id"] as? String)
-            ?? (payload["input_id"] as? String)
-            ?? ((payload["prompt"] as? [String: Any])?["admission_id"] as? String)
+        let (subId, admId) = extractPromptCorrelation(from: payload)
+        markPromptStarted(submissionId: subId, admissionId: admId)
 
-        if let subId = subId, !subId.isEmpty,
+        if let subId = subId,
            let idx = store.timeline.messages.firstIndex(where: { $0.role == .user && $0.submissionId == subId }) {
+            if let admId = admId, store.timeline.messages[idx].admissionId == nil {
+                store.timeline.messages[idx].admissionId = admId
+                store.timeline.messages[idx].admissionIdKind = .admission
+            }
+            markPromptStarted(
+                submissionId: store.timeline.messages[idx].submissionId,
+                admissionId: store.timeline.messages[idx].admissionId
+            )
             store.timeline.messages[idx].sendStatus = nil
             store.timeline.messages[idx].sendStatusDetail = nil
+            store.timeline.messages[idx].canEditQueued = nil
+            store.timeline.messages[idx].canCancelQueued = nil
             LocalDraftOutboxStore.shared.removeOutboxEntry(id: store.timeline.messages[idx].id)
             return
         }
-        if let admId = admId, !admId.isEmpty,
+        if let admId = admId,
            let idx = store.timeline.messages.firstIndex(where: { $0.role == .user && $0.admissionId == admId }) {
+            markPromptStarted(
+                submissionId: store.timeline.messages[idx].submissionId,
+                admissionId: store.timeline.messages[idx].admissionId
+            )
             store.timeline.messages[idx].sendStatus = nil
             store.timeline.messages[idx].sendStatusDetail = nil
+            store.timeline.messages[idx].canEditQueued = nil
+            store.timeline.messages[idx].canCancelQueued = nil
             LocalDraftOutboxStore.shared.removeOutboxEntry(id: store.timeline.messages[idx].id)
             return
         }
@@ -772,49 +838,173 @@ final class StreamEventEngine {
         if let earliestIdx = store.timeline.messages.firstIndex(where: {
             $0.role == .user && ($0.sendStatus == .sending || $0.sendStatus == .queued)
         }) {
+            markPromptStarted(
+                submissionId: store.timeline.messages[earliestIdx].submissionId,
+                admissionId: store.timeline.messages[earliestIdx].admissionId
+            )
             store.timeline.messages[earliestIdx].sendStatus = nil
             store.timeline.messages[earliestIdx].sendStatusDetail = nil
+            store.timeline.messages[earliestIdx].canEditQueued = nil
+            store.timeline.messages[earliestIdx].canCancelQueued = nil
+            LocalDraftOutboxStore.shared.removeOutboxEntry(id: store.timeline.messages[earliestIdx].id)
+        }
+    }
+
+    private func clearCompletedTurnPromptStatus(from payload: [String: Any], completedAssistantIndex: Int) {
+        guard let store = store else { return }
+        let (subId, admId) = extractPromptCorrelation(from: payload)
+        if subId != nil || admId != nil {
+            markPromptStarted(submissionId: subId, admissionId: admId)
+            if let idx = store.timeline.messages.firstIndex(where: { msg in
+                guard msg.role == .user, (msg.sendStatus == .sending || msg.sendStatus == .queued) else { return false }
+                if let subId = subId, msg.submissionId == subId { return true }
+                if let admId = admId, msg.admissionId == admId { return true }
+                return false
+            }) {
+                store.timeline.messages[idx].sendStatus = nil
+                store.timeline.messages[idx].sendStatusDetail = nil
+                store.timeline.messages[idx].canEditQueued = nil
+                store.timeline.messages[idx].canCancelQueued = nil
+                LocalDraftOutboxStore.shared.removeOutboxEntry(id: store.timeline.messages[idx].id)
+            }
+            return
+        }
+        if completedAssistantIndex > 0, completedAssistantIndex < store.timeline.messages.count {
+            let prevIdx = completedAssistantIndex - 1
+            if store.timeline.messages[prevIdx].role == .user,
+               store.timeline.messages[prevIdx].sendStatus == .sending {
+                store.timeline.messages[prevIdx].sendStatus = nil
+                store.timeline.messages[prevIdx].sendStatusDetail = nil
+                LocalDraftOutboxStore.shared.removeOutboxEntry(id: store.timeline.messages[prevIdx].id)
+            }
         }
     }
 
     /// Reconciles local `.queued` messages and per-item `controls` (`can_edit` / `can_cancel`) against
     /// authoritative `pending` snapshots carried in `session.info` or `session.resume`.
+    /// Canonical `pending` arrays include BOTH currently executing (`status == "started"`) and genuinely
+    /// queued (`status == "queued"`) admissions — only truly queued items may display `.queued`.
     private func syncAuthoritativePendingQueue(from info: [String: Any]) {
         guard let store = store else { return }
         let rawItems: [[String: Any]]?
+        let isLegacyQueuedOnlyList: Bool
         if let arr = info["pending"] as? [[String: Any]] {
             rawItems = arr
+            isLegacyQueuedOnlyList = false
         } else if let pendingDict = info["pending"] as? [String: Any] {
             let q1 = (pendingDict["queued"] as? [[String: Any]]) ?? []
             let q2 = (pendingDict["inputs"] as? [[String: Any]]) ?? []
             let q3 = (pendingDict["items"] as? [[String: Any]]) ?? []
             rawItems = q1 + q2 + q3
+            isLegacyQueuedOnlyList = false
         } else if let arr = (info["queued_prompts"] as? [[String: Any]]) ?? (info["pending_inputs"] as? [[String: Any]]) {
             rawItems = arr
+            isLegacyQueuedOnlyList = true
         } else {
             rawItems = nil
+            isLegacyQueuedOnlyList = false
         }
         guard let items = rawItems else { return }
 
-        var seenMessageIndices = Set<Int>()
-        for item in items {
+        let infoRunning = (info["running"] as? Bool) ?? false
+        let queueHeld = (info["queue_held"] as? Bool) ?? false
+        let hasExecutingPendingItem = items.contains { item in
+            let st = (nonEmptyCorrelationString(item["status"]) ?? "").lowercased()
+            let steering = (item["steering"] as? Bool) ?? false
+            return st == "started" || st == "running" || st == "executing" || steering
+        }
+
+        var queuedMessageIndices = Set<Int>()
+        for (itemOffset, item) in items.enumerated() {
+            let rawAdmissionId = nonEmptyCorrelationString(item["admission_id"])
+            let rawInputId = nonEmptyCorrelationString(item["input_id"])
+            let rawQueueId = nonEmptyCorrelationString(item["queue_id"])
+            let rawSubmissionId = nonEmptyCorrelationString(item["submission_id"])
+                ?? nonEmptyCorrelationString(item["user_submission_id"])
+                ?? nonEmptyCorrelationString(item["request_id"])
+                ?? rawInputId
+
             let aid: String?
             let kind: QueuedPromptIdKind?
-            if let a = item["admission_id"] as? String, !a.isEmpty {
+            if let a = rawAdmissionId {
                 aid = a
                 kind = .admission
-            } else if let i = item["input_id"] as? String, !i.isEmpty {
+            } else if let i = rawInputId {
                 aid = i
                 kind = .input
-            } else if let q = item["queue_id"] as? String, !q.isEmpty {
+            } else if let q = rawQueueId {
                 aid = q
                 kind = .queue
             } else {
                 aid = nil
                 kind = nil
             }
-            let sid = item["submission_id"] as? String
+
+            let status = (nonEmptyCorrelationString(item["status"]) ?? "").lowercased()
+            let isSteering = (item["steering"] as? Bool) ?? false
             let text = (item["text"] as? String) ?? (item["content"] as? String) ?? ""
+            let isHiddenOrAutomation = ((item["display_kind"] as? String)?.lowercased() == "hidden")
+                || ((item["automation"] as? Bool) == true)
+
+            let matchIdx = store.timeline.messages.firstIndex(where: { msg in
+                guard msg.role == .user else { return false }
+                if let a = rawAdmissionId, msg.admissionId == a { return true }
+                if let i = rawInputId, msg.admissionId == i { return true }
+                if let q = rawQueueId, msg.admissionId == q { return true }
+                if let s = rawSubmissionId, msg.submissionId == s { return true }
+                if let i = rawInputId, msg.submissionId == i { return true }
+                return false
+            })
+
+            // 1. Currently executing / steering admissions are NEVER queued.
+            if status == "started" || status == "running" || status == "executing" || isSteering {
+                markPromptStarted(submissionId: rawSubmissionId, admissionId: aid)
+                if let idx = matchIdx {
+                    if let aid = aid { store.timeline.messages[idx].admissionId = aid }
+                    if let kind = kind { store.timeline.messages[idx].admissionIdKind = kind }
+                    if let sid = rawSubmissionId, store.timeline.messages[idx].submissionId == nil {
+                        store.timeline.messages[idx].submissionId = sid
+                    }
+                    if store.timeline.messages[idx].sendStatus == .queued || store.timeline.messages[idx].sendStatus == .sending {
+                        store.timeline.messages[idx].sendStatus = nil
+                        store.timeline.messages[idx].sendStatusDetail = nil
+                    }
+                    store.timeline.messages[idx].canEditQueued = nil
+                    store.timeline.messages[idx].canCancelQueued = nil
+                    LocalDraftOutboxStore.shared.removeOutboxEntry(id: store.timeline.messages[idx].id)
+                }
+                continue
+            }
+
+            // 2. Terminal / settled admissions are no longer queued.
+            if status == "terminal" || status == "completed" || status == "cancelled" || status == "canceled" || status == "failed" || status == "rejected" {
+                markPromptStarted(submissionId: rawSubmissionId, admissionId: aid)
+                if let idx = matchIdx,
+                   (store.timeline.messages[idx].sendStatus == .queued || store.timeline.messages[idx].sendStatus == .sending) {
+                    store.timeline.messages[idx].sendStatus = nil
+                    store.timeline.messages[idx].sendStatusDetail = nil
+                    store.timeline.messages[idx].canEditQueued = nil
+                    store.timeline.messages[idx].canCancelQueued = nil
+                }
+                continue
+            }
+
+            // 3. Unknown admissions (e.g. lost across owner restart) must not be labeled as queued.
+            if status == "unknown" {
+                if let idx = matchIdx,
+                   (store.timeline.messages[idx].sendStatus == .queued || store.timeline.messages[idx].sendStatus == .sending) {
+                    store.timeline.messages[idx].sendStatus = .unconfirmed
+                    store.timeline.messages[idx].sendStatusDetail = "提交状态待核对，请刷新会话确认"
+                    store.timeline.messages[idx].canEditQueued = nil
+                    store.timeline.messages[idx].canCancelQueued = nil
+                }
+                continue
+            }
+
+            // 4. Only `status == "queued"` (or legacy queued-only arrays omitting `status`) can be queued.
+            guard status == "queued" || (status.isEmpty && isLegacyQueuedOnlyList) else {
+                continue
+            }
 
             var canEdit: Bool? = nil
             var canCancel: Bool? = nil
@@ -828,37 +1018,43 @@ final class StreamEventEngine {
             } else if let controlsArr = item["controls"] as? [String] {
                 let lowerSet = Set(controlsArr.map { $0.lowercased() })
                 canEdit = lowerSet.contains("replace") || lowerSet.contains("replace_queued") || lowerSet.contains("edit")
-                canCancel = lowerSet.contains("cancel")
+                // Canonical `queued_controls()` only lists optional `steer`/`replace`; `prompt.cancel`
+                // remains valid on every genuinely queued admission.
+                canCancel = true
             }
 
-            if let matchIdx = store.timeline.messages.firstIndex(where: { msg in
-                guard msg.role == .user else { return false }
-                if let aid = aid, msg.admissionId == aid { return true }
-                if let sid = sid, !sid.isEmpty, msg.submissionId == sid { return true }
-                return false
-            }) {
-                seenMessageIndices.insert(matchIdx)
-                store.timeline.messages[matchIdx].sendStatus = .queued
-                if !text.isEmpty { store.timeline.messages[matchIdx].text = text }
-                if let aid = aid { store.timeline.messages[matchIdx].admissionId = aid }
-                if let kind = kind { store.timeline.messages[matchIdx].admissionIdKind = kind }
-                if let sid = sid, !sid.isEmpty { store.timeline.messages[matchIdx].submissionId = sid }
-                store.timeline.messages[matchIdx].canEditQueued = canEdit
-                store.timeline.messages[matchIdx].canCancelQueued = canCancel
-            } else if !text.isEmpty && (aid != nil || sid != nil) {
+            let isWaitingBehindWork = isLegacyQueuedOnlyList
+                || queueHeld
+                || infoRunning
+                || hasExecutingPendingItem
+                || itemOffset > 0
+                || (matchIdx.map { store.timeline.messages[$0].sendStatus == .queued } ?? false)
+
+            if let idx = matchIdx {
+                if let aid = aid { store.timeline.messages[idx].admissionId = aid }
+                if let kind = kind { store.timeline.messages[idx].admissionIdKind = kind }
+                if let sid = rawSubmissionId, !sid.isEmpty { store.timeline.messages[idx].submissionId = sid }
+                store.timeline.messages[idx].canEditQueued = canEdit
+                store.timeline.messages[idx].canCancelQueued = canCancel
+                if isWaitingBehindWork && !hasPromptStarted(submissionId: rawSubmissionId, admissionId: aid) {
+                    queuedMessageIndices.insert(idx)
+                    store.timeline.messages[idx].sendStatus = .queued
+                    if !text.isEmpty { store.timeline.messages[idx].text = text }
+                }
+            } else if isWaitingBehindWork && !isHiddenOrAutomation && !text.isEmpty && (aid != nil || rawSubmissionId != nil) {
                 let restoredMsg = ChatMessage(
-                    id: aid ?? sid ?? UUID().uuidString,
+                    id: aid ?? rawSubmissionId ?? UUID().uuidString,
                     role: .user,
                     text: text,
                     sendStatus: .queued,
-                    submissionId: sid,
+                    submissionId: rawSubmissionId,
                     admissionId: aid,
                     admissionIdKind: kind,
                     canEditQueued: canEdit,
                     canCancelQueued: canCancel
                 )
                 store.timeline.messages.append(restoredMsg)
-                seenMessageIndices.insert(store.timeline.messages.count - 1)
+                queuedMessageIndices.insert(store.timeline.messages.count - 1)
             }
         }
 
@@ -866,9 +1062,11 @@ final class StreamEventEngine {
         for idx in store.timeline.messages.indices
             where store.timeline.messages[idx].role == .user
             && store.timeline.messages[idx].sendStatus == .queued
-            && !seenMessageIndices.contains(idx) {
+            && !queuedMessageIndices.contains(idx) {
             store.timeline.messages[idx].sendStatus = nil
             store.timeline.messages[idx].sendStatusDetail = nil
+            store.timeline.messages[idx].canEditQueued = nil
+            store.timeline.messages[idx].canCancelQueued = nil
         }
     }
 }

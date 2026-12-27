@@ -499,14 +499,24 @@ final class PromptExecutionPipeline {
                 if let gen = res.executionGeneration { store.timeline.activeExecutionGeneration = gen }
                 if let rev = res.revision { store.timeline.activeSessionRevision = rev }
                 if let uIdx = store.timeline.messages.lastIndex(where: { $0.id == msgId }) {
-                    store.timeline.messages[uIdx].sendStatus = res.isQueued ? .queued : nil
-                    store.timeline.messages[uIdx].sendStatusDetail = nil
                     if let aid = res.admissionId {
                         store.timeline.messages[uIdx].admissionId = aid
                     }
                     if let kind = res.admissionIdKind {
                         store.timeline.messages[uIdx].admissionIdKind = kind
                     }
+                    let currentStatus = store.timeline.messages[uIdx].sendStatus
+                    let alreadyStarted = store.streamEngine.hasPromptStarted(
+                        submissionId: submissionId,
+                        admissionId: res.admissionId
+                    ) || (currentStatus == nil)
+                    let alreadyConfirmedQueued = (currentStatus == .queued)
+                    // Canonical Hermes Gateway admits every prompt as `status: "queued"` before
+                    // immediately claiming it on an idle session. Show `.queued` only when this
+                    // turn has NOT already started and is genuinely waiting behind active work.
+                    let shouldShowQueued = res.isQueued && !alreadyStarted && (wasAlreadyStreaming || alreadyConfirmedQueued)
+                    store.timeline.messages[uIdx].sendStatus = shouldShowQueued ? .queued : nil
+                    store.timeline.messages[uIdx].sendStatusDetail = nil
                 }
                 if let sid = storedId {
                     store.timeline.persistMessages(store.timeline.messages, serverId: originServerKey, sessionId: sid)
