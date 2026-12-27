@@ -207,9 +207,11 @@ jobs:
 
       - name: Run iPad Landscape Split-View Verification (if iPad Simulator available)
         run: |
+          set -o pipefail
           IPAD_ID=$(python3 - <<'PY'
           import json, subprocess
           data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+          preferred = ["iPad Air 11-inch (M3)", "iPad Air 11-inch (M2)", "iPad (A16)", "iPad (10th generation)", "iPad Air (5th generation)"]
           candidates = []
           for runtime, devices in data.get("devices", {}).items():
               if "iOS" not in runtime:
@@ -217,13 +219,20 @@ jobs:
               for d in devices:
                   if d.get("isAvailable") and "iPad" in d.get("name", ""):
                       candidates.append((runtime, d["name"], d["udid"]))
+          for pref in preferred:
+              matches = [c for c in candidates if c[1] == pref]
+              if matches:
+                  matches.sort(key=lambda x: x[0], reverse=True)
+                  print(matches[0][2])
+                  raise SystemExit(0)
           if candidates:
               candidates.sort(key=lambda x: x[0], reverse=True)
               print(candidates[0][2])
           PY
           )
           if [ -n "$IPAD_ID" ]; then
-            echo "Running iPad landscape split-view test on UDID: $IPAD_ID"
+            echo "Shutting down iPhone simulator before booting iPad UDID: $IPAD_ID"
+            xcrun simctl shutdown "${{ steps.sim.outputs.udid }}" || true
             xcrun simctl boot "$IPAD_ID" || true
             xcrun simctl ui "$IPAD_ID" appearance dark || true
             rm -rf build/TestResultsIPad.xcresult

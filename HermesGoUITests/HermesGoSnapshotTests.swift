@@ -261,18 +261,21 @@ final class HermesGoSnapshotTests: XCTestCase {
 
     func testIPadLandscapeSplitLayout() throws {
         guard UIDevice.current.userInterfaceIdiom == .pad else { return }
-        XCUIDevice.shared.orientation = .landscapeLeft
         defer { XCUIDevice.shared.orientation = .portrait }
 
         let app = XCUIApplication()
         app.launchArguments = ["--uitest-demo", "--uitest-chat"]
         app.launch()
 
+        let modelBtn = app.buttons["composer_model_button"]
+        XCTAssertTrue(modelBtn.waitForExistence(timeout: 20), "Chat composer must render on iPad launch")
+
+        XCUIDevice.shared.orientation = .landscapeLeft
+        RunLoop.current.run(until: Date().addingTimeInterval(1.0))
+
         // In iPad landscape regular width (>= 768pt), permanent two-column split layout renders sidebar & chat simultaneously
         let settingsBtn = app.buttons["sidebar_settings_button"]
-        let modelBtn = app.buttons["composer_model_button"]
-        XCTAssertTrue(modelBtn.waitForExistence(timeout: 20), "Chat composer must render in iPad landscape split main column")
-        XCTAssertTrue(settingsBtn.waitForExistence(timeout: 6), "Permanent sidebar must render alongside chat in iPad landscape")
+        XCTAssertTrue(settingsBtn.waitForExistence(timeout: 8), "Permanent sidebar must render alongside chat in iPad landscape")
         XCTAssertTrue(settingsBtn.isHittable)
         XCTAssertTrue(modelBtn.isHittable)
         capture("13_ipad_landscape_split")
