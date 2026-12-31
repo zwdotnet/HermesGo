@@ -1259,6 +1259,28 @@ final class HermesGoBusinessTests: XCTestCase {
         XCTAssertEqual(mockBackend.attachedFiles.count, 1)
         XCTAssertEqual(mockBackend.submittedPrompts.last?.text, "@file:uploads/季度汇报(6).pptx\n请把第3页改成毛玻璃")
     }
+
+    func testDisplayFilenameForFileRefStripsPathAndHermesPrefixAndHonorsRecordedName() {
+        let unrecordedStaged = "@file:.hermes/attachments/web-3f47ed8014307ba4-attachment.docx"
+        XCTAssertEqual(MarkdownParser.displayFilenameForFileRef(unrecordedStaged), "attachment.docx")
+
+        let unrecordedAscii = "@file:.hermes/attachments/web-0123456789abcdef-report_v2.pptx"
+        XCTAssertEqual(MarkdownParser.displayFilenameForFileRef(unrecordedAscii), "report_v2.pptx")
+
+        let quotedWithSpaces = "@file:\"/vol1/1000/download/2027 元旦 (6)班.pptx\""
+        XCTAssertEqual(MarkdownParser.displayFilenameForFileRef(quotedWithSpaces), "2027 元旦 (6)班.pptx")
+
+        let mediaRef = "MEDIA:/vol1/1000/download/2027元旦_实小一(6)班_班级联欢会_毛玻璃版.pptx"
+        XCTAssertEqual(MarkdownParser.displayFilenameForFileRef(mediaRef), "2027元旦_实小一(6)班_班级联欢会_毛玻璃版.pptx")
+
+        let trackedRef = "@file:.hermes/attachments/web-deadbeefcafebabe-attachment.mp3"
+        let trackedServerPath = "/root/.hermes/attachments/web-deadbeefcafebabe-attachment.mp3"
+        defer { MarkdownParser.removeRecordedUploadedFilename(serverPathOrRef: trackedRef) }
+        MarkdownParser.recordUploadedFilename(serverPathOrRef: trackedRef, originalFilename: "双11.mp3")
+
+        XCTAssertEqual(MarkdownParser.displayFilenameForFileRef(trackedRef), "双11.mp3")
+        XCTAssertEqual(MarkdownParser.displayFilenameForFileRef(trackedServerPath), "双11.mp3")
+    }
 }
 
 // MARK: - Test Doubles for HTTP Origin Auditing & Controlled Backend Timing

@@ -649,8 +649,15 @@ public struct ChatMessage: Identifiable, Equatable, Codable {
         !reasoning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !toolCalls.isEmpty
     }
 
+    public func formattedTime(relativeTo now: Date) -> String {
+        if now.timeIntervalSince(timestamp) >= 86_400 {
+            return SharedDateFormatters.monthDayChineseTime(timestamp)
+        }
+        return SharedDateFormatters.hhmm(timestamp)
+    }
+
     public var formattedTime: String {
-        SharedDateFormatters.hhmm(timestamp)
+        formattedTime(relativeTo: Date())
     }
 }
 

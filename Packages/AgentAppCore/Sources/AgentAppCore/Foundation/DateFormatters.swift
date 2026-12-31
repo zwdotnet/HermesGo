@@ -25,6 +25,13 @@ public enum SharedDateFormatters {
         return f
     }()
 
+    private static let monthDayChineseTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "MM月dd日 HH:mm"
+        return f
+    }()
+
     private static let dayKeyFormatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
@@ -60,6 +67,12 @@ public enum SharedDateFormatters {
         lock.lock()
         defer { lock.unlock() }
         return monthDayTimeFormatter.string(from: date)
+    }
+
+    public static func monthDayChineseTime(_ date: Date) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return monthDayChineseTimeFormatter.string(from: date)
     }
 
     public static func dayKey(_ date: Date) -> String {

@@ -489,6 +489,8 @@ final class PromptExecutionPipeline {
                         filename: file.filename,
                         profileName: targetProfileName
                     )
+                    MarkdownParser.recordUploadedFilename(serverPathOrRef: attached.refText, originalFilename: file.filename)
+                    MarkdownParser.recordUploadedFilename(serverPathOrRef: attached.path, originalFilename: file.filename)
                     resolvedFileRefs.append(attached.refText)
                 } catch {
                     markUserMessageFailed(
@@ -1125,6 +1127,7 @@ final class PromptExecutionPipeline {
 
         do {
             let uploaded = try await targetBackend.uploadFile(data: data, filename: filename, mimeType: mimeType)
+            MarkdownParser.recordUploadedFilename(serverPathOrRef: uploaded.path, originalFilename: filename)
             guard !Task.isCancelled,
                   uploadGeneration == myUploadGen,
                   store.connection.activeServerKey == targetServerKey else {

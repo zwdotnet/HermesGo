@@ -1,6 +1,7 @@
 import AgentAppCore
 import Foundation
 import Security
+import UIKit
 import XCTest
 
 final class AgentAppCoreTests: XCTestCase {
@@ -430,6 +431,83 @@ final class AgentAppCoreTests: XCTestCase {
 
         let preserved = db.loadMessagesSync(ChatMessage.self, serverId: "srv", sessionId: "s-1")
         XCTAssertEqual(preserved.map(\.id), ["m-1", "m-2"], "Failed batch replacement must roll back and preserve previous snapshot")
+    }
+
+    func testChatMessageFormattedTimeAddsMonthDayPast24Hours() {
+        let now = Date(timeIntervalSince1970: 1_767_225_600) // fixed reference point
+        let recent = ChatMessage(id: "t-1", role: .assistant, text: "刚发的", timestamp: now.addingTimeInterval(-3_600))
+        let justUnder24h = ChatMessage(id: "t-2", role: .assistant, text: "差一秒24小时", timestamp: now.addingTimeInterval(-86_399))
+        let exactly24h = ChatMessage(id: "t-3", role: .assistant, text: "正好24小时", timestamp: now.addingTimeInterval(-86_400))
+        let twoDaysAgo = ChatMessage(id: "t-4", role: .assistant, text: "两天前", timestamp: now.addingTimeInterval(-172_800))
+
+        let recentStr = recent.formattedTime(relativeTo: now)
+        XCTAssertEqual(recentStr, SharedDateFormatters.hhmm(recent.timestamp))
+        XCTAssertFalse(recentStr.contains("月"))
+        XCTAssertFalse(recentStr.contains("日"))
+
+        let underStr = justUnder24h.formattedTime(relativeTo: now)
+        XCTAssertEqual(underStr, SharedDateFormatters.hhmm(justUnder24h.timestamp))
+        XCTAssertFalse(underStr.contains("月"))
+
+        let exactStr = exactly24h.formattedTime(relativeTo: now)
+        XCTAssertEqual(exactStr, SharedDateFormatters.monthDayChineseTime(exactly24h.timestamp))
+        XCTAssertTrue(exactStr.contains("月") && exactStr.contains("日 "))
+
+        let oldStr = twoDaysAgo.formattedTime(relativeTo: now)
+        XCTAssertEqual(oldStr, SharedDateFormatters.monthDayChineseTime(twoDaysAgo.timestamp))
+        XCTAssertEqual(oldStr.count, 12) // "MM月dd日 HH:mm"
+    }
+
+    @MainActor
+    func testSelectableRichTextSizerMeasuresWrappedInlineCodeDeterministically() {
+        let para = NSMutableParagraphStyle()
+        para.lineSpacing = 6.5
+        para.headIndent = 24
+        para.tabStops = [NSTextTab(textAlignment: .left, location: 24)]
+
+        let bodyFont = UIFont.systemFont(ofSize: 16)
+        let codeFont = UIFont.monospacedSystemFont(ofSize: 14, weight: .regular)
+        let attr = NSMutableAttributedString(string: "3.\t客户端调用走 ", attributes: [
+            .font: bodyFont,
+            .foregroundColor: UIColor.label,
+            .paragraphStyle: para
+        ])
+        attr.append(NSAttributedString(string: "\u{202F}POST /v1/images/generations\u{202F}", attributes: [
+            .font: codeFont,
+            .foregroundColor: UIColor.label,
+            .paragraphStyle: para,
+            SelectableRichTextView.inlineCodeBackgroundAttributeKey: UIColor.secondarySystemBackground
+        ]))
+        attr.append(NSAttributedString(string: " 与 ", attributes: [
+            .font: bodyFont,
+            .foregroundColor: UIColor.label,
+            .paragraphStyle: para
+        ]))
+        attr.append(NSAttributedString(string: "\u{202F}-flare/-sunburst\u{202F}", attributes: [
+            .font: codeFont,
+            .foregroundColor: UIColor.label,
+            .paragraphStyle: para,
+            SelectableRichTextView.inlineCodeBackgroundAttributeKey: UIColor.secondarySystemBackground
+        ]))
+
+        // Must never rely on UIKit raw `.backgroundColor` which bleeds across wrapped lines & list headIndent
+        var foundRawBg = false
+        var foundCustomPillBg = false
+        attr.enumerateAttributes(in: NSRange(location: 0, length: attr.length), options: []) { attrs, _, _ in
+            if attrs[.backgroundColor] != nil { foundRawBg = true }
+            if attrs[SelectableRichTextView.inlineCodeBackgroundAttributeKey] != nil { foundCustomPillBg = true }
+        }
+        XCTAssertFalse(foundRawBg)
+        XCTAssertTrue(foundCustomPillBg)
+
+        SelectableRichTextSizer.clearCache()
+        let narrow = SelectableRichTextSizer.measure(attributedText: attr, cacheKey: "pill-wrap-test", maxWidth: 220)
+        let narrowCached = SelectableRichTextSizer.measure(attributedText: attr, cacheKey: "pill-wrap-test", maxWidth: 220)
+        let wide = SelectableRichTextSizer.measure(attributedText: attr, cacheKey: "pill-wrap-test", maxWidth: 900)
+
+        XCTAssertEqual(narrow, narrowCached)
+        XCTAssertGreaterThan(narrow.height, wide.height)
+        XCTAssertLessThanOrEqual(narrow.width, 220)
     }
 }
 

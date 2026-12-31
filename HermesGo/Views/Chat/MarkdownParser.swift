@@ -60,6 +60,82 @@ enum MarkdownParser {
     private static let imageFileExtensions: Set<String> = [
         "png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "heif", "tif", "tiff"
     ]
+    private static let stagedPrefixRegex = try? NSRegularExpression(pattern: #"^web-[0-9a-fA-F]{16}-"#)
+    private static let filenameMapLock = NSLock()
+    private static let filenameMapDefaultsKey = "hermesgo.uploadedFilenameMap.v1"
+    private static var uploadedFilenameMap: [String: String] = {
+        (UserDefaults.standard.dictionary(forKey: "hermesgo.uploadedFilenameMap.v1") as? [String: String]) ?? [:]
+    }()
+
+    /// Remembers the user's original display filename (e.g. `双11.mp3`, `报告.docx`) keyed by the server's
+    /// unique staged basename (e.g. `web-3f47ed8014307ba4-attachment.docx`) so bubbles show the true filename
+    /// even when upstream sanitizes non-ASCII filenames on disk.
+    static func recordUploadedFilename(serverPathOrRef: String, originalFilename: String) {
+        let cleanOriginal = originalFilename.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanOriginal.isEmpty else { return }
+        let key = rawBasename(fromFileRef: serverPathOrRef)
+        guard !key.isEmpty else { return }
+        filenameMapLock.lock()
+        if uploadedFilenameMap.count >= 256 {
+            let keepKeys = Array(uploadedFilenameMap.keys.suffix(128))
+            var trimmed: [String: String] = [:]
+            for k in keepKeys { trimmed[k] = uploadedFilenameMap[k] }
+            uploadedFilenameMap = trimmed
+        }
+        uploadedFilenameMap[key] = cleanOriginal
+        let snapshot = uploadedFilenameMap
+        filenameMapLock.unlock()
+        UserDefaults.standard.set(snapshot, forKey: filenameMapDefaultsKey)
+    }
+
+    static func removeRecordedUploadedFilename(serverPathOrRef: String) {
+        let key = rawBasename(fromFileRef: serverPathOrRef)
+        guard !key.isEmpty else { return }
+        filenameMapLock.lock()
+        uploadedFilenameMap.removeValue(forKey: key)
+        let snapshot = uploadedFilenameMap
+        filenameMapLock.unlock()
+        UserDefaults.standard.set(snapshot, forKey: filenameMapDefaultsKey)
+    }
+
+    private static func rawBasename(fromFileRef rawRef: String) -> String {
+        var s = rawRef.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = s.lowercased()
+        if lower.hasPrefix("@file:") {
+            s = String(s.dropFirst(6))
+        } else if lower.hasPrefix("media:") {
+            s = String(s.dropFirst(6))
+        } else if lower.hasPrefix("@image:") {
+            s = String(s.dropFirst(7))
+        }
+        s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.count >= 2 && ((s.hasPrefix("\"") && s.hasSuffix("\"")) || (s.hasPrefix("'") && s.hasSuffix("'"))) {
+            s = String(s.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return (s as NSString).lastPathComponent
+    }
+
+    /// Extracts clean `文件名.扩展名` from `@file:...` / `MEDIA:...` references:
+    /// prefers the recorded original filename when present, otherwise strips directory components
+    /// and Hermes's `web-<16hex>-` staging prefix.
+    static func displayFilenameForFileRef(_ rawRef: String) -> String {
+        let base = rawBasename(fromFileRef: rawRef)
+        guard !base.isEmpty else { return rawRef }
+        filenameMapLock.lock()
+        let recorded = uploadedFilenameMap[base]
+        filenameMapLock.unlock()
+        if let recorded = recorded, !recorded.isEmpty {
+            return recorded
+        }
+        if let regex = stagedPrefixRegex {
+            let range = NSRange(location: 0, length: (base as NSString).length)
+            let stripped = regex.stringByReplacingMatches(in: base, range: range, withTemplate: "")
+            if !stripped.isEmpty {
+                return stripped
+            }
+        }
+        return base
+    }
 
     // MARK: - Inline Normalization & Parsing
 

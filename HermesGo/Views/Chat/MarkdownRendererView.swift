@@ -526,8 +526,8 @@ struct MarkdownRendererView: View, Equatable {
 
         let out = NSMutableAttributedString()
         for run in parsed.runs {
-            let segment = String(parsed[run.range].characters)
-            guard !segment.isEmpty else { continue }
+            let rawSegment = String(parsed[run.range].characters)
+            guard !rawSegment.isEmpty else { continue }
             var attrs: [NSAttributedString.Key: Any] = [
                 .font: baseFont,
                 .foregroundColor: textColor,
@@ -536,7 +536,7 @@ struct MarkdownRendererView: View, Equatable {
             if let intent = run.inlinePresentationIntent {
                 if intent.contains(.code) {
                     attrs[.font] = codeFont
-                    attrs[.backgroundColor] = codeBg
+                    attrs[SelectableRichTextView.inlineCodeBackgroundAttributeKey] = codeBg
                 } else {
                     let isBold = intent.contains(.stronglyEmphasized)
                     let isItalic = intent.contains(.emphasized)
@@ -552,12 +552,21 @@ struct MarkdownRendererView: View, Equatable {
                     attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
                 }
             }
+            let displaySegment: String
             if let url = run.link {
                 attrs[.foregroundColor] = linkColor
                 attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
                 attrs[SelectableRichTextView.customLinkAttributeKey] = url
+                let lowerSeg = rawSegment.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if lowerSeg.hasPrefix("@file:") || lowerSeg.hasPrefix("media:/") {
+                    displaySegment = MarkdownParser.displayFilenameForFileRef(rawSegment)
+                } else {
+                    displaySegment = rawSegment
+                }
+            } else {
+                displaySegment = rawSegment
             }
-            out.append(NSAttributedString(string: segment, attributes: attrs))
+            out.append(NSAttributedString(string: displaySegment, attributes: attrs))
         }
         return out
     }
@@ -588,12 +597,21 @@ struct MarkdownRendererView: View, Equatable {
                     .foregroundColor: textColor,
                     .paragraphStyle: para
                 ]
+                let displaySeg: String
                 if let url = run.link {
                     attrs[.foregroundColor] = linkColor
                     attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
                     attrs[SelectableRichTextView.customLinkAttributeKey] = url
+                    let lowerSeg = seg.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if lowerSeg.hasPrefix("@file:") || lowerSeg.hasPrefix("media:/") {
+                        displaySeg = MarkdownParser.displayFilenameForFileRef(seg)
+                    } else {
+                        displaySeg = seg
+                    }
+                } else {
+                    displaySeg = seg
                 }
-                out.append(NSAttributedString(string: seg, attributes: attrs))
+                out.append(NSAttributedString(string: displaySeg, attributes: attrs))
             }
         } else {
             out.append(NSAttributedString(string: raw, attributes: [
@@ -611,6 +629,7 @@ struct MarkdownRendererView: View, Equatable {
         h.combine(theme.typography.oledDarkWeightStepDown)
         h.combine(linkContext.baseURL?.absoluteString)
         h.combine(raw)
+        h.combine(out.string)
         return (NSAttributedString(attributedString: out), "ub|\(h.finalize())|\(out.length)")
     }
 
@@ -879,7 +898,10 @@ struct MarkdownRendererView: View, Equatable {
 
     private func fileAttachmentCardView(rawRef: String, filePath: String) -> some View {
         let nsPath = filePath as NSString
-        let filename = nsPath.lastPathComponent.isEmpty ? filePath : nsPath.lastPathComponent
+        let resolvedName = MarkdownParser.displayFilenameForFileRef(rawRef)
+        let filename = resolvedName.isEmpty
+            ? (nsPath.lastPathComponent.isEmpty ? filePath : nsPath.lastPathComponent)
+            : resolvedName
         let dirPath = nsPath.deletingLastPathComponent
         let ext = nsPath.pathExtension.lowercased()
         let (iconName, badgeColor) = Self.fileIconAndColor(forExtension: ext, accent: theme.accent)

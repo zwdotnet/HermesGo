@@ -355,6 +355,8 @@ struct ComposerSectionContainer: View {
             case "doc", "docx", "pages": return "doc.text.fill"
             case "xls", "xlsx", "csv", "numbers": return "tablecells.fill"
             case "zip", "tar", "gz", "7z", "rar": return "doc.zipper"
+            case "mp3", "wav", "m4a", "aac", "ogg", "flac": return "waveform"
+            case "mp4", "mov", "mkv", "webm", "avi": return "film.fill"
             default: return "doc.fill"
             }
         }()

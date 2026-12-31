@@ -896,6 +896,7 @@ private struct ChatMessageListSection: View {
                         bh.combine(message.tokenCount)
                     }
                     bh.combine(message.isStreaming)
+                    bh.combine(message.formattedTime)
                     bh.combine(isBookmarked)
                     bh.combine(isCopied)
                     bh.combine(isBranching)
@@ -1299,6 +1300,8 @@ private struct ChatMessageListSection: View {
                     Text(message.formattedTime)
                         .font(.system(size: 11.5, design: .monospaced))
                         .foregroundColor(theme.textTertiary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .padding(.top, 2)
             }
