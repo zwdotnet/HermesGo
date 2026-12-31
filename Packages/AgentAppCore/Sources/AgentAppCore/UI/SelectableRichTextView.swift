@@ -82,11 +82,11 @@ public enum SelectableRichTextSizer {
     fileprivate static func makeTextKit1TextView() -> RichInlineSelectableTextView {
         let storage = NSTextStorage()
         let layoutManager = InlineCodePillLayoutManager()
-        let container = NSTextContainer(size: CGSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
+        let container = NSTextContainer(size: CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude))
         container.lineFragmentPadding = 0
         layoutManager.addTextContainer(container)
         storage.addLayoutManager(layoutManager)
-        return RichInlineSelectableTextView(frame: .zero, textContainer: container)
+        return RichInlineSelectableTextView(frame: CGRect(x: 0, y: 0, width: 320, height: 44), textContainer: container)
     }
 
     public static func measure(
@@ -103,8 +103,9 @@ public enum SelectableRichTextSizer {
             return cached.cgSizeValue
         }
 
-        measuringTextView.attributedText = attributedText
         let safeMaxW: CGFloat = maxWidth.isFinite ? min(65_536, maxWidth) : 65_536
+        measuringTextView.textContainer.size = CGSize(width: safeMaxW, height: CGFloat.greatestFiniteMagnitude)
+        measuringTextView.attributedText = attributedText
         let fit = measuringTextView.sizeThatFits(CGSize(width: safeMaxW, height: 1_000_000))
         let result = CGSize(
             width: max(1, ceil(min(safeMaxW, fit.width))),
