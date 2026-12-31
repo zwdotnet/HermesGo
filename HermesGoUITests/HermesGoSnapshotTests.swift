@@ -108,8 +108,11 @@ final class HermesGoSnapshotTests: XCTestCase {
         let queuedGone = expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: cancelQueuedBtn)
         wait(for: [queuedGone], timeout: 4)
 
-        // 7. Light Sidebar: verify spinner, green dot, full-width folder header tap + Bookmarks sheet
+        // 7. Light Sidebar: verify spinner, green dot, full-width folder header tap, subagent filtering + Bookmarks sheet
         app.buttons["nav_drawer_button"].tap()
+        XCTAssertTrue(app.buttons["session_row_demo-1"].waitForExistence(timeout: 4))
+        XCTAssertFalse(app.buttons["session_row_demo-subagent-1"].exists, "Subagent session (source=subagent) must never appear in sidebar")
+        XCTAssertFalse(app.buttons["session_row_demo-subagent-2"].exists, "Subagent session (created_source=subagent) must never appear in sidebar")
         capture("06_sidebar_status")
 
         let bookmarksBtn = app.buttons["sidebar_bookmarks_button"]
@@ -287,6 +290,8 @@ final class HermesGoSnapshotTests: XCTestCase {
         XCTAssertTrue(settingsBtn.waitForExistence(timeout: 8), "Permanent sidebar must render alongside chat in iPad landscape")
         XCTAssertTrue(settingsBtn.isHittable)
         XCTAssertTrue(modelBtn.isHittable)
+        XCTAssertFalse(app.buttons["session_row_demo-subagent-1"].exists, "Subagent sessions must never appear in iPad permanent sidebar")
+        XCTAssertFalse(app.buttons["session_row_demo-subagent-2"].exists, "Subagent sessions must never appear in iPad permanent sidebar")
         capture("13_ipad_landscape_split")
         app.terminate()
     }

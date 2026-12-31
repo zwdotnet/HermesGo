@@ -360,13 +360,18 @@ final class HermesHTTPClient {
     // MARK: - Sessions
 
     func fetchSessions(archived: String = "exclude", limit: Int = 100, offset: Int = 0) async throws -> [SessionSummary] {
+        // Passing `exclude_sources=tool` (deliberately omitting `subagent` from the query param) aligns
+        // with upstream `hermes_cli/session_listing.py::subagent_listing_scope`, forcing `include_subagents=False`
+        // in SQL even when the server has `sessions.show_subagents: true`, while client-side `isSubagentSession`
+        // also filters any residual `source=subagent` / `created_source=subagent` / `hidden` rows.
         let req = try makeRequest(
             path: "/api/sessions",
             queryItems: [
                 URLQueryItem(name: "limit", value: "\(limit)"),
                 URLQueryItem(name: "offset", value: "\(offset)"),
                 URLQueryItem(name: "archived", value: archived),
-                URLQueryItem(name: "order", value: "recent")
+                URLQueryItem(name: "order", value: "recent"),
+                URLQueryItem(name: "exclude_sources", value: "tool")
             ]
         )
         let (data, _) = try await perform(req)
@@ -768,14 +773,9 @@ final class HermesHTTPClient {
                 rowId = "row-\(idx)-\(UUID().uuidString.prefix(6))"
             }
 
-            let parsedTimestamp: Date?
-            if let ts = row["timestamp"] as? Double {
-                parsedTimestamp = Date(timeIntervalSince1970: ts)
-            } else if let tsStr = row["timestamp"] as? String, let ts = Double(tsStr) {
-                parsedTimestamp = Date(timeIntervalSince1970: ts)
-            } else {
-                parsedTimestamp = nil
-            }
+            let parsedTimestamp = Self.parseTranscriptTimestamp(
+                row["timestamp"] ?? row["created_at"] ?? row["createdAt"]
+            )
             let timestamp = parsedTimestamp ?? Date()
 
             // Guard against JSON `null` (`NSNull`) in `display_content` — in Swift `NSNull() ?? x` keeps `NSNull()` and would silently drop content.
@@ -818,7 +818,8 @@ final class HermesHTTPClient {
             }
 
             if roleStr == "user" {
-                if contentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && extractedImages.isEmpty {
+                let cleanedUserText = MarkdownParser.stripAttachedContextFooter(contentText)
+                if cleanedUserText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && extractedImages.isEmpty {
                     continue
                 }
                 let rawSubId = (row["submission_id"] as? String)
@@ -828,7 +829,7 @@ final class HermesHTTPClient {
                 result.append(ChatMessage(
                     id: rowId,
                     role: .user,
-                    text: contentText,
+                    text: cleanedUserText,
                     timestamp: timestamp,
                     images: extractedImages,
                     submissionId: (cleanSubId?.isEmpty == false) ? cleanSubId : nil,
@@ -935,6 +936,25 @@ final class HermesHTTPClient {
         }
 
         return result
+    }
+
+    private static func parseTranscriptTimestamp(_ raw: Any?) -> Date? {
+        guard let raw = raw, !(raw is NSNull) else { return nil }
+        if let ts = raw as? Double, ts.isFinite, ts > 0 {
+            let seconds = ts > 10_000_000_000 ? (ts / 1000.0) : ts
+            return Date(timeIntervalSince1970: seconds)
+        }
+        if let tsStr = raw as? String {
+            let trimmed = tsStr.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let num = Double(trimmed), num.isFinite, num > 0 {
+                let seconds = num > 10_000_000_000 ? (num / 1000.0) : num
+                return Date(timeIntervalSince1970: seconds)
+            }
+            if let iso = SharedDateFormatters.parseISO8601(trimmed) {
+                return iso
+            }
+        }
+        return nil
     }
 
     private static let atImageRegex = try? NSRegularExpression(pattern: #"@image:([^\s\n]+)"#)

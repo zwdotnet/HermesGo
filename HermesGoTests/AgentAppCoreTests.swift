@@ -509,6 +509,63 @@ final class AgentAppCoreTests: XCTestCase {
         XCTAssertGreaterThan(narrow.height, wide.height)
         XCTAssertLessThanOrEqual(narrow.width, 220)
     }
+
+    func testSessionSummaryIsSubagentSessionDetectionPreservesUserBranches() throws {
+        // 1. Subagent & tool-worker & hidden rows MUST be identified as subagent sessions
+        let directSubagent = SessionSummary(id: "s-1", title: "child", source: "subagent", parentSessionId: "root-1")
+        XCTAssertTrue(directSubagent.isSubagentSession)
+
+        // Upstream peer-stamped subagent: `source` relabeled to "desktop", `created_source` stays "subagent"
+        let relabeledJSON = """
+        {
+            "id": "s-2",
+            "title": "Delegate child",
+            "source": "desktop",
+            "created_source": "subagent",
+            "parent_session_id": "root-1",
+            "hidden": 0
+        }
+        """
+        let relabeled = try JSONDecoder().decode(SessionSummary.self, from: Data(relabeledJSON.utf8))
+        XCTAssertTrue(relabeled.isSubagentSession)
+
+        let toolRow = SessionSummary(id: "s-3", title: "tool worker", source: "tool", parentSessionId: "root-1")
+        XCTAssertTrue(toolRow.isSubagentSession)
+
+        let hiddenIntJSON = """
+        {
+            "id": "s-4",
+            "title": "hidden row",
+            "source": "web",
+            "hidden": 1
+        }
+        """
+        let hiddenRow = try JSONDecoder().decode(SessionSummary.self, from: Data(hiddenIntJSON.utf8))
+        XCTAssertTrue(hiddenRow.isSubagentSession)
+
+        let prefixedId = SessionSummary(id: "subagent_abc123", title: "sub", source: "gui")
+        XCTAssertTrue(prefixedId.isSubagentSession)
+
+        let delegateLineage = SessionSummary(id: "s-5", title: "delegated", source: "web", lineageKind: "delegate")
+        XCTAssertTrue(delegateLineage.isSubagentSession)
+
+        // 2. Normal user chats and user-created branches MUST NOT be hidden
+        let normalChat = SessionSummary(id: "s-ok-1", title: "日常对话", source: "web")
+        XCTAssertFalse(normalChat.isSubagentSession)
+
+        let userBranch = SessionSummary(
+            id: "s-branch-1",
+            title: "日常对话 (分支)",
+            source: "desktop",
+            createdSource: "desktop",
+            parentSessionId: "s-ok-1",
+            lineageKind: "branch"
+        )
+        XCTAssertFalse(userBranch.isSubagentSession)
+
+        let legacyNoSource = SessionSummary(id: "s-legacy", title: "老会话", parentSessionId: "s-ok-1")
+        XCTAssertFalse(legacyNoSource.isSubagentSession)
+    }
 }
 
 private final class DummyBackend: AgentBackend {

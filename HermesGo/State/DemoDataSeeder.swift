@@ -120,7 +120,10 @@ enum DemoDataSeeder {
             SessionSummary(id: "demo-5", title: "优化 SSD 缓存与定时清理任务", preview: "完成", startedAt: now - 54000, lastActive: now - 54000, messageCount: 5, cwd: "/srv/workspace/ops"),
             SessionSummary(id: "demo-6", title: "第六条会话（默认折叠）", preview: "折叠测试", startedAt: now - 86400, lastActive: now - 86400, messageCount: 3, cwd: "/srv/workspace/ops"),
             SessionSummary(id: "demo-7", title: "第七条会话（默认折叠）", preview: "折叠测试", startedAt: now - 172800, lastActive: now - 172800, messageCount: 2, cwd: "/srv/workspace/ops"),
-            SessionSummary(id: "demo-8", title: "功能 | HermesGo iOS 15.4 适配", preview: "v0.3.0", startedAt: now - 40000, lastActive: now - 40000, messageCount: 10, cwd: "/srv/workspace/HermesGo")
+            SessionSummary(id: "demo-8", title: "功能 | HermesGo iOS 15.4 适配", preview: "v0.3.0", startedAt: now - 40000, lastActive: now - 40000, messageCount: 10, cwd: "/srv/workspace/HermesGo"),
+            // Subagent child rows seeded solely to verify sidebar drawer filtering in XCUITest & screenshots
+            SessionSummary(id: "demo-subagent-1", title: "Subagent | 后台分析子任务", preview: "delegated run", source: "subagent", model: "DeepSeek-V4.1-Flash", startedAt: now - 30, lastActive: now - 10, messageCount: 4, cwd: "/srv/workspace/ops", parentSessionId: "demo-1"),
+            SessionSummary(id: "demo-subagent-2", title: "Subagent | 继承来源子代理", preview: "delegated child", source: "desktop", createdSource: "subagent", model: "DeepSeek-V4.1-Flash", startedAt: now - 25, lastActive: now - 5, messageCount: 3, cwd: "/srv/workspace/ops", parentSessionId: "demo-1")
         ]
         store.sessionList.expandedWorkspaces = ["ops"]
         store.sessionList.pinnedSessionIds = ["demo-1"]

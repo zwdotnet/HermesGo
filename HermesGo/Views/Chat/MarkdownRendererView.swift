@@ -573,10 +573,11 @@ struct MarkdownRendererView: View, Equatable {
 
     /// Selectable `NSAttributedString` builder for user bubbles with bare intranet/HTTPS/`MEDIA:` linkification.
     static func buildPlainLinkedNSAttributed(
-        _ raw: String,
+        _ rawInput: String,
         theme: AppTheme,
         linkContext: LinkContext
     ) -> (attributed: NSAttributedString, cacheKey: String) {
+        let raw = MarkdownParser.stripAttachedContextFooter(rawInput)
         let baseFont = theme.uiFont(16, weight: .regular)
         let para = NSMutableParagraphStyle()
         para.lineSpacing = theme.lineSpacing(5)

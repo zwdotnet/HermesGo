@@ -1280,6 +1280,99 @@ final class HermesGoBusinessTests: XCTestCase {
 
         XCTAssertEqual(MarkdownParser.displayFilenameForFileRef(trackedRef), "双11.mp3")
         XCTAssertEqual(MarkdownParser.displayFilenameForFileRef(trackedServerPath), "双11.mp3")
+
+        // Attached Context footer appended by Hermes Gateway on persisted file turns MUST be stripped cleanly
+        let rawWithFooter = """
+        @file:.hermes/attachments/web-8c45736e32fc4a6e-11.mp3
+        这是什么
+
+        --- Attached Context ---
+
+        📎 @file:.hermes/attachments/web-8c45736e32fc4a6e-11.mp3 (audio/mpeg, 293.1 KB) — binary file, not inlined as text. It is available on disk at `/home/zhangwei/.hermes/attachments/web-8c45736e32fc4a6e-11.mp3`.
+        """
+        let stripped = MarkdownParser.stripAttachedContextFooter(rawWithFooter)
+        XCTAssertEqual(stripped, "@file:.hermes/attachments/web-8c45736e32fc4a6e-11.mp3\n这是什么")
+        XCTAssertFalse(stripped.contains("Attached Context"))
+        XCTAssertFalse(stripped.contains("binary file, not inlined as text"))
+
+        // Transcript parser also strips Attached Context on user rows
+        let ctx = LinkContext(baseURL: URL(string: "http://192.168.1.62:9120"), profileName: "default", sessionId: "s-att")
+        let rows: [[String: Any]] = [[
+            "id": 42,
+            "role": "user",
+            "content": rawWithFooter,
+            "timestamp": 1_767_000_000.0
+        ]]
+        let parsed = HermesHTTPClient.parseTranscriptRows(rows, linkContext: ctx)
+        XCTAssertEqual(parsed.count, 1)
+        XCTAssertEqual(parsed[0].text, "@file:.hermes/attachments/web-8c45736e32fc4a6e-11.mp3\n这是什么")
+    }
+
+    @MainActor
+    func testSubagentSessionsExcludedFromSidebarAndFetchQuerySendsToolExclusion() async throws {
+        // 1. Verify HTTP GET /api/sessions passes `exclude_sources=tool` (without `subagent`) so upstream
+        //    `subagent_listing_scope` forces `include_subagents=False` even if `sessions.show_subagents=true`.
+        OriginAuditURLProtocol.reset()
+        defer { OriginAuditURLProtocol.reset() }
+        let http = HermesHTTPClient(
+            config: .init(baseURL: URL(string: "http://192.168.1.62:9120"), authMode: .none, bearerToken: "", profileName: "default"),
+            protocolClasses: [OriginAuditURLProtocol.self]
+        )
+        defer { http.invalidate() }
+        OriginAuditURLProtocol.handler = { req in
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(#"{"sessions":[],"total":0}"#.utf8))
+        }
+        _ = try await http.fetchSessions(archived: "exclude", limit: 100, offset: 0)
+        let reqURL = try XCTUnwrap(OriginAuditURLProtocol.recorded.last?.url)
+        let comps = try XCTUnwrap(URLComponents(url: reqURL, resolvingAgainstBaseURL: false))
+        let excludeParam = comps.queryItems?.first(where: { $0.name == "exclude_sources" })?.value
+        XCTAssertEqual(excludeParam, "tool")
+
+        // 2. Verify SessionSyncCoordinator + SessionListStore exclude subagents from active/archived/search
+        //    while keeping user branches and preserving raw pagination offset.
+        let mockBackend = ControlledMockBackend()
+        mockBackend.allActiveSessions = [
+            SessionSummary(id: "chat-1", title: "正常对话", source: "desktop", lastActive: 2000, cwd: "/srv/app"),
+            SessionSummary(id: "branch-1", title: "正常对话 (分支)", source: "desktop", lastActive: 1900, cwd: "/srv/app", parentSessionId: "chat-1"),
+            SessionSummary(id: "sub-1", title: "子代理任务", source: "subagent", lastActive: 2100, cwd: "/srv/app", parentSessionId: "chat-1"),
+            SessionSummary(id: "sub-2", title: "重标来源子代理", source: "desktop", createdSource: "subagent", lastActive: 2050, cwd: "/srv/sub-only", parentSessionId: "chat-1"),
+            SessionSummary(id: "tool-1", title: "工具子会话", source: "tool", lastActive: 2020, cwd: "/srv/app")
+        ]
+        mockBackend.allArchivedSessions = [
+            SessionSummary(id: "arch-1", title: "归档对话", source: "web", lastActive: 1500, cwd: "/srv/app", archived: true),
+            SessionSummary(id: "arch-sub-1", title: "归档子代理", source: "subagent", lastActive: 1600, cwd: "/srv/app", archived: true)
+        ]
+
+        let registry = AgentBackendRegistry()
+        registry.register(.hermes, isDefault: true) { mockBackend }
+        let store = AppStore(demoMode: false, backendRegistry: registry, initialBackend: mockBackend)
+        let server = ServerProfile(name: "NAS", baseURLString: "http://192.168.1.62:9120", authMode: .none)
+        defer {
+            store.deleteServer(server)
+            LocalCacheDatabase.shared.deleteServer(serverId: server.id.uuidString)
+            LocalCacheDatabase.shared.flushSync()
+        }
+
+        store.connection.upsertServer(server, secret: "")
+        await store.connect(to: server, userInitiated: true)
+        await store.refreshSessions(includeArchived: true)
+
+        let activeIds = Set(store.sessionList.groupedWorkspaces.flatMap { $0.items.map(\.id) })
+        XCTAssertEqual(activeIds, Set(["chat-1", "branch-1"]))
+        XCTAssertFalse(store.sessionList.workspaces.contains(where: { $0.path == "/srv/sub-only" }))
+
+        store.setSidebarTab(.archived)
+        let archivedIds = Set(store.sessionList.groupedWorkspaces.flatMap { $0.items.map(\.id) })
+        XCTAssertEqual(archivedIds, Set(["arch-1"]))
+
+        // Even if a stale cached subagent row is injected directly, sidebar grouping MUST still hide it
+        store.setSidebarTab(.active)
+        store.sessionList.sessions.append(
+            SessionSummary(id: "stale-sub", title: "缓存子代理", source: "subagent", lastActive: 3000, cwd: "/srv/app")
+        )
+        let afterStaleIds = Set(store.sessionList.groupedWorkspaces.flatMap { $0.items.map(\.id) })
+        XCTAssertFalse(afterStaleIds.contains("stale-sub"))
     }
 }
 

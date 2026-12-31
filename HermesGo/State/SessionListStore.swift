@@ -168,7 +168,7 @@ final class SessionListStore: ObservableObject {
     }
 
     func rebuildDerivedGroups() {
-        let pool = (activeTab == .active) ? sessions : archivedSessions
+        let pool = ((activeTab == .active) ? sessions : archivedSessions).filter { !$0.isSubagentSession }
         let q = sessionSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let filtered: [SessionSummary]
         if q.isEmpty {
@@ -240,7 +240,7 @@ final class SessionListStore: ObservableObject {
                 combined.append(item)
             }
         }
-        for s in sessions {
+        for s in sessions where !s.isSubagentSession {
             guard let cwd = s.cwd, !cwd.isEmpty, !seen.contains(cwd) else { continue }
             seen.insert(cwd)
             combined.append(WorkspaceOption(path: cwd, name: s.workspaceName, isDefault: cwd == defaultWorkspaceCwd))
@@ -370,8 +370,12 @@ final class SessionListStore: ObservableObject {
 
     func hydrateFromCache(serverId: String) {
         guard !isDemoMode else { return }
-        let cachedActive = LocalCacheDatabase.shared.loadSessionsSync(SessionSummary.self, serverId: serverId, archived: false)
-        let cachedArchived = LocalCacheDatabase.shared.loadSessionsSync(SessionSummary.self, serverId: serverId, archived: true)
+        let cachedActive = LocalCacheDatabase.shared
+            .loadSessionsSync(SessionSummary.self, serverId: serverId, archived: false)
+            .filter { !$0.isSubagentSession }
+        let cachedArchived = LocalCacheDatabase.shared
+            .loadSessionsSync(SessionSummary.self, serverId: serverId, archived: true)
+            .filter { !$0.isSubagentSession }
         if !cachedActive.isEmpty {
             sessions = cachedActive
             mergeWorkspaces(fetched: workspaces)

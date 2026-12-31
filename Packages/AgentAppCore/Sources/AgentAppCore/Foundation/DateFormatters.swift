@@ -27,8 +27,8 @@ public enum SharedDateFormatters {
 
     private static let monthDayChineseTimeFormatter: DateFormatter = {
         let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "MM月dd日 HH:mm"
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "MM'月'dd'日' HH:mm"
         return f
     }()
 

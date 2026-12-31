@@ -207,14 +207,15 @@ final class SessionSyncCoordinator {
             if includeArchived {
                 async let active = targetBackend.fetchSessions(archived: "exclude", limit: activeLimit, offset: 0)
                 async let archivedTask = targetBackend.fetchSessions(archived: "only", limit: archivedLimit, offset: 0)
-                var fetchedActive = try await active
-                var activeOffset = fetchedActive.count
-                var activeHasMore = fetchedActive.count >= activeLimit
+                let firstActiveRaw = try await active
+                var activeOffset = firstActiveRaw.count
+                var activeHasMore = firstActiveRaw.count >= activeLimit
+                var fetchedActive = firstActiveRaw.filter { !$0.isSubagentSession }
                 if activeHasMore,
                    let secondPage = try? await targetBackend.fetchSessions(archived: "exclude", limit: activeLimit, offset: activeOffset) {
                     activeOffset += secondPage.count
                     activeHasMore = secondPage.count >= activeLimit
-                    fetchedActive = Self.dedupSessions(fetchedActive + secondPage)
+                    fetchedActive = Self.dedupSessions(fetchedActive + secondPage.filter { !$0.isSubagentSession })
                 }
 
                 var fetchedArchived: [SessionSummary]? = nil
@@ -222,14 +223,15 @@ final class SessionSyncCoordinator {
                 var archHasMore = false
                 var archError: String? = nil
                 do {
-                    var firstArch = try await archivedTask
-                    archOffset = firstArch.count
-                    archHasMore = firstArch.count >= archivedLimit
+                    let firstArchRaw = try await archivedTask
+                    archOffset = firstArchRaw.count
+                    archHasMore = firstArchRaw.count >= archivedLimit
+                    var firstArch = firstArchRaw.filter { !$0.isSubagentSession }
                     if archHasMore,
                        let secondArch = try? await targetBackend.fetchSessions(archived: "only", limit: archivedLimit, offset: archOffset) {
                         archOffset += secondArch.count
                         archHasMore = secondArch.count >= archivedLimit
-                        firstArch = Self.dedupSessions(firstArch + secondArch)
+                        firstArch = Self.dedupSessions(firstArch + secondArch.filter { !$0.isSubagentSession })
                     }
                     fetchedArchived = firstArch
                 } catch {
@@ -259,14 +261,15 @@ final class SessionSyncCoordinator {
                     includeArchived: fetchedArchived != nil
                 )
             } else {
-                var fetchedActive = try await targetBackend.fetchSessions(archived: "exclude", limit: activeLimit, offset: 0)
-                var activeOffset = fetchedActive.count
-                var activeHasMore = fetchedActive.count >= activeLimit
+                let firstActiveRaw = try await targetBackend.fetchSessions(archived: "exclude", limit: activeLimit, offset: 0)
+                var activeOffset = firstActiveRaw.count
+                var activeHasMore = firstActiveRaw.count >= activeLimit
+                var fetchedActive = firstActiveRaw.filter { !$0.isSubagentSession }
                 if activeHasMore,
                    let secondPage = try? await targetBackend.fetchSessions(archived: "exclude", limit: activeLimit, offset: activeOffset) {
                     activeOffset += secondPage.count
                     activeHasMore = secondPage.count >= activeLimit
-                    fetchedActive = Self.dedupSessions(fetchedActive + secondPage)
+                    fetchedActive = Self.dedupSessions(fetchedActive + secondPage.filter { !$0.isSubagentSession })
                 }
                 guard store.connection.activeServerKey == targetServerKey else { return }
                 store.sessionList.sessions = fetchedActive
@@ -310,16 +313,17 @@ final class SessionSyncCoordinator {
                 offset: offset
             )
             guard store.connection.activeServerKey == targetServerKey else { return }
+            let visibleBatch = nextBatch.filter { !$0.isSubagentSession }
             if isArchived {
                 nextArchivedSessionsOffset += nextBatch.count
                 store.sessionList.hasMoreArchivedSessions = nextBatch.count >= limit
                 store.sessionList.archivedLoadError = nil
-                store.sessionList.archivedSessions = Self.dedupSessions(store.sessionList.archivedSessions + nextBatch)
+                store.sessionList.archivedSessions = Self.dedupSessions(store.sessionList.archivedSessions + visibleBatch)
                 store.sessionList.persistSessionsToCache(serverId: targetServerKey, includeArchived: true)
             } else {
                 nextActiveSessionsOffset += nextBatch.count
                 store.sessionList.hasMoreActiveSessions = nextBatch.count >= limit
-                store.sessionList.sessions = Self.dedupSessions(store.sessionList.sessions + nextBatch)
+                store.sessionList.sessions = Self.dedupSessions(store.sessionList.sessions + visibleBatch)
                 store.sessionList.mergeWorkspaces(fetched: store.sessionList.workspaces)
                 store.sessionList.persistSessionsToCache(serverId: targetServerKey, includeArchived: false)
             }

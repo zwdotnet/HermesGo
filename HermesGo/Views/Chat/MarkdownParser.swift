@@ -61,6 +61,14 @@ enum MarkdownParser {
         "png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "heif", "tif", "tiff"
     ]
     private static let stagedPrefixRegex = try? NSRegularExpression(pattern: #"^web-[0-9a-fA-F]{16}-"#)
+    /// Matches Hermes Gateway's model-facing `--- Attached Context ---` / `--- Context Warnings ---`
+    /// footer appended to persisted user messages with `@file:` / `@folder:` references.
+    private static let attachedContextFooterRegex = try? NSRegularExpression(
+        pattern: #"(?:^|\n)--- (?:Attached Context ---[ \t]*\r?\n\s*(?:📄|🧾|📎|📁|🌐|📌) |Context Warnings ---[ \t]*\r?\n- )"#
+    )
+    private static let contextRefExtractRegex = try? NSRegularExpression(
+        pattern: #"@(?:file|folder|url|image|tool|terminal):(?:"[^"\n]+"|'[^'\n]+'|`[^`\n]+`|\S+)"#
+    )
     private static let filenameMapLock = NSLock()
     private static let filenameMapDefaultsKey = "hermesgo.uploadedFilenameMap.v1"
     private static var uploadedFilenameMap: [String: String] = {
@@ -135,6 +143,53 @@ enum MarkdownParser {
             }
         }
         return base
+    }
+
+    /// Strips Hermes Gateway's model-facing `--- Attached Context ---` / `--- Context Warnings ---`
+    /// footer appended to persisted user turns with `@file:` attachments (mirroring official Desktop
+    /// `hydration.ts`), while preserving any `@file:` ref omitted from older backends' prose.
+    static func stripAttachedContextFooter(_ text: String) -> String {
+        guard text.contains("--- Attached Context ---") || text.contains("--- Context Warnings ---"),
+              let regex = attachedContextFooterRegex else {
+            return text
+        }
+        let ns = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return text }
+
+        // Pick first match outside triple-backtick code fences (falling back to first match).
+        var chosenLoc: Int? = nil
+        for m in matches {
+            let prefix = ns.substring(to: m.range.location)
+            let fenceCount = prefix.components(separatedBy: "```").count - 1
+            if fenceCount % 2 == 0 {
+                chosenLoc = m.range.location
+                break
+            }
+        }
+        let cutLoc = chosenLoc ?? matches[0].range.location
+        let visibleText = ns.substring(to: cutLoc).trimmingCharacters(in: .whitespacesAndNewlines)
+        let footer = ns.substring(from: cutLoc)
+
+        var missingRefs: [String] = []
+        if let refRegex = contextRefExtractRegex {
+            let footerNS = footer as NSString
+            var seen = Set<String>()
+            for m in refRegex.matches(in: footer, range: NSRange(location: 0, length: footerNS.length)) {
+                let ref = footerNS.substring(with: m.range)
+                guard ref.lowercased().hasPrefix("@file:"), seen.insert(ref).inserted else { continue }
+                if !visibleText.contains(ref) {
+                    missingRefs.append(ref)
+                }
+            }
+        }
+        if missingRefs.isEmpty {
+            return visibleText
+        }
+        if visibleText.isEmpty {
+            return missingRefs.joined(separator: "\n")
+        }
+        return "\(missingRefs.joined(separator: "\n"))\n\(visibleText)"
     }
 
     // MARK: - Inline Normalization & Parsing

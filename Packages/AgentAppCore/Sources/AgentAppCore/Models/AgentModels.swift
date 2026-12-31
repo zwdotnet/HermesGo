@@ -57,6 +57,7 @@ public struct SessionSummary: Identifiable, Codable, Equatable {
     public var title: String?
     public var preview: String?
     public var source: String?
+    public var createdSource: String? = nil
     public var model: String?
     public var startedAt: Double?
     public var lastActive: Double?
@@ -70,11 +71,16 @@ public struct SessionSummary: Identifiable, Codable, Equatable {
     public var pinned: Bool?
     public var unread: Bool?
     public var archived: Bool?
+    public var hidden: Bool? = nil
     public var running: Bool? = nil
     public var parentSessionId: String? = nil
+    public var isSubagentFlag: Bool? = nil
+    public var subagentId: String? = nil
+    public var lineageKind: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case id, title, preview, source, model, cwd, pinned, unread, archived, running
+        case id, title, preview, source, model, cwd, pinned, unread, archived, hidden, running
+        case createdSource = "created_source"
         case startedAt = "started_at"
         case lastActive = "last_active"
         case messageCount = "message_count"
@@ -84,6 +90,9 @@ public struct SessionSummary: Identifiable, Codable, Equatable {
         case isActive = "is_active"
         case gitBranch = "git_branch"
         case parentSessionId = "parent_session_id"
+        case isSubagentFlag = "is_subagent"
+        case subagentId = "subagent_id"
+        case lineageKind = "lineage_kind"
     }
 
     public init(
@@ -91,6 +100,7 @@ public struct SessionSummary: Identifiable, Codable, Equatable {
         title: String? = nil,
         preview: String? = nil,
         source: String? = nil,
+        createdSource: String? = nil,
         model: String? = nil,
         startedAt: Double? = nil,
         lastActive: Double? = nil,
@@ -104,13 +114,18 @@ public struct SessionSummary: Identifiable, Codable, Equatable {
         pinned: Bool? = nil,
         unread: Bool? = nil,
         archived: Bool? = nil,
+        hidden: Bool? = nil,
         running: Bool? = nil,
-        parentSessionId: String? = nil
+        parentSessionId: String? = nil,
+        isSubagentFlag: Bool? = nil,
+        subagentId: String? = nil,
+        lineageKind: String? = nil
     ) {
         self.id = id
         self.title = title
         self.preview = preview
         self.source = source
+        self.createdSource = createdSource
         self.model = model
         self.startedAt = startedAt
         self.lastActive = lastActive
@@ -124,8 +139,79 @@ public struct SessionSummary: Identifiable, Codable, Equatable {
         self.pinned = pinned
         self.unread = unread
         self.archived = archived
+        self.hidden = hidden
         self.running = running
         self.parentSessionId = parentSessionId
+        self.isSubagentFlag = isSubagentFlag
+        self.subagentId = subagentId
+        self.lineageKind = lineageKind
+    }
+
+    private static func decodeFlexibleBool(_ c: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys) -> Bool? {
+        if let b = try? c.decodeIfPresent(Bool.self, forKey: key) {
+            return b
+        }
+        if let n = try? c.decodeIfPresent(Int.self, forKey: key) {
+            return n != 0
+        }
+        return nil
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.title = try c.decodeIfPresent(String.self, forKey: .title)
+        self.preview = try c.decodeIfPresent(String.self, forKey: .preview)
+        self.source = try c.decodeIfPresent(String.self, forKey: .source)
+        self.createdSource = try c.decodeIfPresent(String.self, forKey: .createdSource)
+        self.model = try c.decodeIfPresent(String.self, forKey: .model)
+        self.startedAt = try c.decodeIfPresent(Double.self, forKey: .startedAt)
+        self.lastActive = try c.decodeIfPresent(Double.self, forKey: .lastActive)
+        self.messageCount = try c.decodeIfPresent(Int.self, forKey: .messageCount)
+        self.toolCallCount = try c.decodeIfPresent(Int.self, forKey: .toolCallCount)
+        self.inputTokens = try c.decodeIfPresent(Int.self, forKey: .inputTokens)
+        self.outputTokens = try c.decodeIfPresent(Int.self, forKey: .outputTokens)
+        self.isActive = Self.decodeFlexibleBool(c, forKey: .isActive)
+        self.cwd = try c.decodeIfPresent(String.self, forKey: .cwd)
+        self.gitBranch = try c.decodeIfPresent(String.self, forKey: .gitBranch)
+        self.pinned = Self.decodeFlexibleBool(c, forKey: .pinned)
+        self.unread = Self.decodeFlexibleBool(c, forKey: .unread)
+        self.archived = Self.decodeFlexibleBool(c, forKey: .archived)
+        self.hidden = Self.decodeFlexibleBool(c, forKey: .hidden)
+        self.running = Self.decodeFlexibleBool(c, forKey: .running)
+        self.parentSessionId = try c.decodeIfPresent(String.self, forKey: .parentSessionId)
+        self.isSubagentFlag = Self.decodeFlexibleBool(c, forKey: .isSubagentFlag)
+        self.subagentId = try c.decodeIfPresent(String.self, forKey: .subagentId)
+        self.lineageKind = try c.decodeIfPresent(String.self, forKey: .lineageKind)
+    }
+
+    /// True when this row represents an internal delegated subagent / tool-worker / hidden run that
+    /// should never clutter the user's primary sidebar drawer. User-created conversation branches
+    /// (`parentSessionId != nil` with normal chat sources) return `false` and stay visible.
+    public var isSubagentSession: Bool {
+        if isSubagentFlag == true || hidden == true {
+            return true
+        }
+        if let sid = subagentId?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
+            return true
+        }
+        if let kind = lineageKind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           kind == "delegate" || kind == "subagent" {
+            return true
+        }
+        for rawSource in [source, createdSource] {
+            guard let s = rawSource?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !s.isEmpty else { continue }
+            if s == "subagent" || s == "tool" || s == "delegate"
+                || s.hasPrefix("subagent:") || s.hasPrefix("subagent_") || s.hasPrefix("subagent-") {
+                return true
+            }
+        }
+        let lowerId = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lowerId.hasPrefix("subagent_") || lowerId.hasPrefix("subagent-") || lowerId.hasPrefix("subagent:") {
+            return true
+        }
+        return false
     }
 
     public var displayTitle: String {
