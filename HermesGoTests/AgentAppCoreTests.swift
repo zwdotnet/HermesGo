@@ -500,12 +500,25 @@ final class AgentAppCoreTests: XCTestCase {
         XCTAssertFalse(foundRawBg)
         XCTAssertTrue(foundCustomPillBg)
 
-        SelectableRichTextSizer.clearCache()
-        let narrow = SelectableRichTextSizer.measure(attributedText: attr, cacheKey: "pill-wrap-test", maxWidth: 220)
-        let narrowCached = SelectableRichTextSizer.measure(attributedText: attr, cacheKey: "pill-wrap-test", maxWidth: 220)
-        let wide = SelectableRichTextSizer.measure(attributedText: attr, cacheKey: "pill-wrap-test", maxWidth: 900)
+        // Verify pure TextKit 1 layout metrics without instantiating UIView/UITextView inside hostless `xctest`
+        // (full `SelectableRichTextSizer` + `InlineCodePillLayoutManager` rendering is verified on-host in `HermesGoUITests`).
+        func measureTextKit1(_ text: NSAttributedString, maxWidth: CGFloat) -> CGSize {
+            let storage = NSTextStorage(attributedString: text)
+            let lm = NSLayoutManager()
+            let tc = NSTextContainer(size: CGSize(width: maxWidth, height: CGFloat.greatestFiniteMagnitude))
+            tc.lineFragmentPadding = 0
+            lm.addTextContainer(tc)
+            storage.addLayoutManager(lm)
+            lm.ensureLayout(for: tc)
+            let used = lm.usedRect(for: tc)
+            return CGSize(width: ceil(used.width), height: ceil(used.height))
+        }
 
-        XCTAssertEqual(narrow, narrowCached)
+        let narrow = measureTextKit1(attr, maxWidth: 220)
+        let narrowRepeat = measureTextKit1(attr, maxWidth: 220)
+        let wide = measureTextKit1(attr, maxWidth: 900)
+
+        XCTAssertEqual(narrow, narrowRepeat)
         XCTAssertGreaterThan(narrow.height, wide.height)
         XCTAssertLessThanOrEqual(narrow.width, 220)
     }
