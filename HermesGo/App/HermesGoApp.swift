@@ -14,6 +14,9 @@ struct HermesGoApp: App {
         LinkResolver.fileDownloadURLBuilder = { fsPath, context in
             HermesBackend.buildHermesDownloadURL(fsPath: fsPath, context: context)
         }
+        SessionSummary.displayTitleFormatter = { raw in
+            MarkdownParser.humanizeFileRefsInSummary(raw)
+        }
 
         let registry = AgentBackendRegistry()
         registry.register(.hermes, isDefault: true) {

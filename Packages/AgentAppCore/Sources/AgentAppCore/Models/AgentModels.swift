@@ -214,11 +214,24 @@ public struct SessionSummary: Identifiable, Codable, Equatable {
         return false
     }
 
+    /// Optional host-injected normalizer for session titles & previews (e.g. turning raw `@file:` /
+    /// `MEDIA:/` refs or attached-context scaffolding into clean display filenames).
+    public static var displayTitleFormatter: ((String) -> String)? = nil
+
     public var displayTitle: String {
+        let format: (String) -> String = { raw in
+            (Self.displayTitleFormatter?(raw) ?? raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         let trimmed = (title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty { return trimmed }
+        if !trimmed.isEmpty {
+            let formatted = format(trimmed)
+            if !formatted.isEmpty { return formatted }
+        }
         let prev = (preview ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if !prev.isEmpty { return String(prev.prefix(48)) }
+        if !prev.isEmpty {
+            let formatted = format(prev)
+            if !formatted.isEmpty { return String(formatted.prefix(48)) }
+        }
         return "新对话"
     }
 

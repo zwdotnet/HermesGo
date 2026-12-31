@@ -1306,6 +1306,33 @@ final class HermesGoBusinessTests: XCTestCase {
         let parsed = HermesHTTPClient.parseTranscriptRows(rows, linkContext: ctx)
         XCTAssertEqual(parsed.count, 1)
         XCTAssertEqual(parsed[0].text, "@file:.hermes/attachments/web-8c45736e32fc4a6e-11.mp3\n这是什么")
+
+        // File-only turn (blank line before `--- Attached Context ---`) + session title humanization
+        let fileOnlyWithFooter = """
+        @file:.hermes/attachments/web-6ae9c4e184573e3e-11.mp3
+
+        --- Attached Context ---
+
+        📎 @file:.hermes/attachments/web-6ae9c4e184573e3e-11.mp3 (audio/mpeg, 293.1 KB) — binary file, not inlined as text.
+        """
+        XCTAssertEqual(
+            MarkdownParser.stripAttachedContextFooter(fileOnlyWithFooter),
+            "@file:.hermes/attachments/web-6ae9c4e184573e3e-11.mp3"
+        )
+        defer { MarkdownParser.removeRecordedUploadedFilename(serverPathOrRef: "@file:.hermes/attachments/web-6ae9c4e184573e3e-11.mp3") }
+        MarkdownParser.recordUploadedFilename(
+            serverPathOrRef: "@file:.hermes/attachments/web-6ae9c4e184573e3e-11.mp3",
+            originalFilename: "双11.mp3"
+        )
+        let prevFormatter = SessionSummary.displayTitleFormatter
+        SessionSummary.displayTitleFormatter = { MarkdownParser.humanizeFileRefsInSummary($0) }
+        defer { SessionSummary.displayTitleFormatter = prevFormatter }
+        let fileTitleSession = SessionSummary(
+            id: "s-file-title",
+            title: nil,
+            preview: "@file:.hermes/attachments/web-6ae9c4e184573e3e-11.mp3"
+        )
+        XCTAssertEqual(fileTitleSession.displayTitle, "双11.mp3")
     }
 
     @MainActor

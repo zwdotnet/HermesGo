@@ -64,7 +64,10 @@ enum MarkdownParser {
     /// Matches Hermes Gateway's model-facing `--- Attached Context ---` / `--- Context Warnings ---`
     /// footer appended to persisted user messages with `@file:` / `@folder:` references.
     private static let attachedContextFooterRegex = try? NSRegularExpression(
-        pattern: #"(?:^|\n)--- (?:Attached Context ---[ \t]*\r?\n\s*(?:📄|🧾|📎|📁|🌐|📌) |Context Warnings ---[ \t]*\r?\n- )"#
+        pattern: #"(?:^|\n)--- (?:Attached Context ---[ \t]*\r?\n\s*(?:(?:📄|🧾|📎|📁|🌐|📌|🖼\uFE0F?|🎵|🎬|🔊)\s+|@(?:file|folder|url|image|tool|terminal):)|Context Warnings ---[ \t]*\r?\n\s*- )"#
+    )
+    private static let summaryFileRefRegex = try? NSRegularExpression(
+        pattern: #"(?:(?i:@file|@image):"[^"\n]+"|(?:(?i:MEDIA):/|(?i:@file|@image):)(?:[^\s<>'"，。！？；：、()\[\]]+|\([^\s<>'"，。！？；：、()]*\)|\[[^\s<>'"，。！？；：、\[\]]*\])+)"#
     )
     private static let contextRefExtractRegex = try? NSRegularExpression(
         pattern: #"@(?:file|folder|url|image|tool|terminal):(?:"[^"\n]+"|'[^'\n]+'|`[^`\n]+`|\S+)"#
@@ -190,6 +193,32 @@ enum MarkdownParser {
             return missingRefs.joined(separator: "\n")
         }
         return "\(missingRefs.joined(separator: "\n"))\n\(visibleText)"
+    }
+
+    /// Rewrites `@file:` / `MEDIA:/` / `@image:` paths and strips `--- Attached Context ---` in
+    /// session titles & previews so file-only conversations show `双11.mp3` instead of `@file:.hermes/...`.
+    static func humanizeFileRefsInSummary(_ raw: String) -> String {
+        let cleaned = stripAttachedContextFooter(raw)
+        guard cleaned.localizedCaseInsensitiveContains("@file:")
+            || cleaned.localizedCaseInsensitiveContains("media:/")
+            || cleaned.localizedCaseInsensitiveContains("@image:"),
+              let regex = summaryFileRefRegex else {
+            return cleaned
+        }
+        let ns = cleaned as NSString
+        let matches = regex.matches(in: cleaned, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return cleaned }
+        let mutable = NSMutableString(string: cleaned)
+        for m in matches.reversed() {
+            let token = ns.substring(with: m.range)
+            let friendly = displayFilenameForFileRef(token)
+            mutable.replaceCharacters(in: m.range, with: friendly)
+        }
+        return (mutable as String)
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
     }
 
     // MARK: - Inline Normalization & Parsing
