@@ -131,6 +131,9 @@ struct RootContainerView: View {
                     authHeaders: store.browserAuthHeaders
                 )
                 .preferredColorScheme(preferences.colorSchemePreference.colorScheme)
+            case .filePreview(let downloaded):
+                QuickLookPreviewSheet(fileURL: downloaded.url)
+                    .preferredColorScheme(preferences.colorSchemePreference.colorScheme)
             }
         }
     }

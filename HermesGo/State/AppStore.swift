@@ -185,15 +185,68 @@ final class AppStore: ObservableObject {
     }
 
     func openLinkString(_ raw: String) {
+        let lowerRaw = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard let resolved = LinkResolver.resolve(raw, context: currentLinkContext) else {
             showToast("无法识别链接地址")
             return
         }
-        if LinkResolver.isWebURL(resolved) {
-            navigation.activeOverlay = .none
-            navigation.activeBrowserRequest = BrowserLaunchRequest(url: resolved)
-        } else {
+        guard LinkResolver.isWebURL(resolved) else {
             UIApplication.shared.open(resolved)
+            return
+        }
+
+        let isDirectFileDownload: Bool = {
+            if lowerRaw.hasPrefix("media:") || lowerRaw.hasPrefix("@file:") || lowerRaw.hasPrefix("file://") {
+                return true
+            }
+            if LinkResolver.isSameOrigin(resolved, as: connection.activeServer?.normalizedBaseURL) {
+                let p = resolved.path.lowercased()
+                if p.hasSuffix("/api/fs/download") || p.hasSuffix("/api/files/download") {
+                    return true
+                }
+            }
+            return false
+        }()
+
+        navigation.activeOverlay = .none
+        if isDirectFileDownload {
+            downloadAndPreviewFile(from: resolved)
+        } else {
+            navigation.activeBrowserRequest = BrowserLaunchRequest(url: resolved)
+        }
+    }
+
+    private func downloadAndPreviewFile(from url: URL) {
+        let displayName: String = {
+            if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+               let p = comps.queryItems?.first(where: { $0.name == "path" })?.value,
+               !p.isEmpty {
+                return URL(fileURLWithPath: p).lastPathComponent
+            }
+            let last = url.lastPathComponent
+            return last.isEmpty ? "文件" : last
+        }()
+        showToast("正在下载 \(displayName)…", duration: 15)
+
+        let baseURL = connection.activeServer?.normalizedBaseURL
+        let cookies = browserAuthCookies
+        let headers = browserAuthHeaders
+
+        Task { [weak self] in
+            guard let self = self else { return }
+            do {
+                let payload = try await InAppBrowserController.downloadFileDirectly(
+                    from: url,
+                    authServerBaseURL: baseURL,
+                    authCookies: cookies,
+                    authHeaders: headers
+                )
+                Haptic.success()
+                self.navigation.toastMessage = nil
+                self.navigation.activeDownloadedFile = payload
+            } catch {
+                self.showToast("下载失败：\(error.localizedDescription)", duration: 3.5)
+            }
         }
     }
 
@@ -357,6 +410,14 @@ final class AppStore: ObservableObject {
 
     func retryUploadStagedImage(_ item: StagedImageAttachment) async {
         await promptPipeline.retryUploadStagedImage(item)
+    }
+
+    func uploadFiles(from urls: [URL], compressImages: Bool = true) async {
+        await promptPipeline.uploadFiles(from: urls, compressImages: compressImages)
+    }
+
+    func retryUploadStagedFile(_ item: StagedFileAttachment) async {
+        await promptPipeline.retryUploadStagedFile(item)
     }
 
     // MARK: - Agent Controls, Approvals, Notifications & Cron Facade

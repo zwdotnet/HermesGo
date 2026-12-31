@@ -23,6 +23,7 @@ enum RootSheetDestination: Identifiable, Equatable {
     case networkReport
     case bookmarks
     case browser(BrowserLaunchRequest)
+    case filePreview(DownloadedFilePayload)
 
     var id: String {
         switch self {
@@ -38,6 +39,8 @@ enum RootSheetDestination: Identifiable, Equatable {
             return "bookmarks"
         case .browser(let req):
             return "browser-\(req.id.uuidString)"
+        case .filePreview(let file):
+            return "filePreview-\(file.id.uuidString)"
         }
     }
 }
@@ -188,6 +191,20 @@ final class AppNavigationStore: ObservableObject {
                 presentSheet(.browser(req))
             } else {
                 dismissSheetIfMatching { if case .browser = $0 { return true } else { return false } }
+            }
+        }
+    }
+
+    var activeDownloadedFile: DownloadedFilePayload? {
+        get {
+            if case .filePreview(let file) = activeSheet { return file }
+            return nil
+        }
+        set {
+            if let file = newValue {
+                presentSheet(.filePreview(file))
+            } else {
+                dismissSheetIfMatching { if case .filePreview = $0 { return true } else { return false } }
             }
         }
     }

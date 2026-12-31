@@ -7,11 +7,19 @@ struct SharePayload: Identifiable {
     let text: String
 }
 
+struct FreeTextSelectionPayload: Identifiable {
+    let id = UUID()
+    let text: String
+    let title: String
+}
+
 /// Unified chat-level modal sheet state machine preventing iOS 15 multi-`.sheet` presentation collisions.
 private enum ChatModalSheet: Identifiable {
     case camera
     case photoLibrary
+    case documentPicker
     case share(SharePayload)
+    case freeSelect(FreeTextSelectionPayload)
     case processDetail(ProcessEntry)
     case fullscreenTable(FullscreenTablePayload)
     case editQueued(ChatMessage)
@@ -20,7 +28,9 @@ private enum ChatModalSheet: Identifiable {
         switch self {
         case .camera: return "camera"
         case .photoLibrary: return "photoLibrary"
+        case .documentPicker: return "documentPicker"
         case .share(let payload): return "share-\(payload.id.uuidString)"
+        case .freeSelect(let payload): return "freeSelect-\(payload.id.uuidString)"
         case .processDetail(let entry): return "proc-\(entry.id)"
         case .fullscreenTable(let table): return "table-\(table.id.uuidString)"
         case .editQueued(let msg): return "editQueued-\(msg.id)"
@@ -164,7 +174,7 @@ struct ChatScreenView: View {
             ChatMainContentContainer(
                 theme: theme,
                 scrollHandle: scrollHandle,
-                onShare: { activeChatSheet = .share($0) },
+                onFreeSelect: { activeChatSheet = .freeSelect($0) },
                 onPreviewImage: { previewImage = $0 },
                 onInspectProcessEntry: { activeChatSheet = .processDetail($0) },
                 onOpenFullscreenTable: { activeChatSheet = .fullscreenTable($0) },
@@ -215,6 +225,10 @@ struct ChatScreenView: View {
                             navigation.activeOverlay = .none
                             activeChatSheet = .photoLibrary
                         },
+                        onDocumentPicker: {
+                            navigation.activeOverlay = .none
+                            activeChatSheet = .documentPicker
+                        },
                         onExportChat: {
                             navigation.activeOverlay = .none
                             exportCurrentTranscript()
@@ -234,8 +248,15 @@ struct ChatScreenView: View {
                 MultiPhotoPicker(maxSelection: 4) { images in
                     Task { await store.uploadImages(images, compress: compressUpload) }
                 }
+            case .documentPicker:
+                DocumentFilePicker(allowsMultipleSelection: true) { urls in
+                    Task { await store.uploadFiles(from: urls, compressImages: compressUpload) }
+                }
             case .share(let payload):
                 ShareSheet(items: [payload.text])
+            case .freeSelect(let payload):
+                SelectableTextSheet(payload: payload, theme: theme)
+                    .preferredColorScheme(preferences.colorSchemePreference.colorScheme)
             case .processDetail(let entry):
                 ProcessStepDetailSheet(entry: entry, theme: theme)
                     .preferredColorScheme(preferences.colorSchemePreference.colorScheme)
@@ -394,7 +415,7 @@ private struct ChatMainContentContainer: View {
     @EnvironmentObject var timeline: ChatTimelineStore
     let theme: AppTheme
     let scrollHandle: ChatScrollHandle
-    let onShare: (SharePayload) -> Void
+    let onFreeSelect: (FreeTextSelectionPayload) -> Void
     let onPreviewImage: (PreviewImagePayload) -> Void
     let onInspectProcessEntry: (ProcessEntry) -> Void
     let onOpenFullscreenTable: (FullscreenTablePayload) -> Void
@@ -415,7 +436,7 @@ private struct ChatMainContentContainer: View {
                     theme: theme,
                     scrollHandle: scrollHandle,
                     isPinnedToBottom: $isPinnedToBottom,
-                    onShare: onShare,
+                    onFreeSelect: onFreeSelect,
                     onPreviewImage: onPreviewImage,
                     onInspectProcessEntry: onInspectProcessEntry,
                     onOpenFullscreenTable: onOpenFullscreenTable,
@@ -592,7 +613,7 @@ private struct ChatMessageListSection: View {
     let theme: AppTheme
     let scrollHandle: ChatScrollHandle
     @Binding var isPinnedToBottom: Bool
-    let onShare: (SharePayload) -> Void
+    let onFreeSelect: (FreeTextSelectionPayload) -> Void
     let onPreviewImage: (PreviewImagePayload) -> Void
     let onInspectProcessEntry: (ProcessEntry) -> Void
     let onOpenFullscreenTable: (FullscreenTablePayload) -> Void
@@ -1198,7 +1219,7 @@ private struct ChatMessageListSection: View {
                 )
             }
 
-            // Assistant footer bar: Copy, Branch from node, Bookmark, Share, token usage, timestamp
+            // Assistant footer bar: Copy, Branch from node, Bookmark, Free Text Select, token usage, timestamp
             if !message.isStreaming && !message.text.isEmpty {
                 HStack(spacing: 15) {
                     Spacer()
@@ -1255,13 +1276,15 @@ private struct ChatMessageListSection: View {
 
                     Button {
                         Haptic.light()
-                        onShare(SharePayload(text: message.text))
+                        onFreeSelect(FreeTextSelectionPayload(text: message.text, title: "自由选择文字"))
                     } label: {
-                        Image(systemName: "square.and.arrow.up")
+                        Image(systemName: "text.cursor")
                             .font(.system(size: 13.5))
                             .foregroundColor(theme.textTertiary)
                     }
                     .buttonStyle(PressScaleButtonStyle())
+                    .accessibilityIdentifier("message_select_text_\(message.id)")
+                    .accessibilityLabel("自由选择文字")
 
                     if let tok = message.tokenCount, tok > 0 {
                         HStack(spacing: 4) {
@@ -1452,5 +1475,88 @@ private struct ChatMessageListSection: View {
             }
         }
         .padding(.trailing, 4)
+    }
+}
+
+// MARK: - Full-Message Cross-Block Free Selection Sheet ("字" Icon)
+
+private struct SelectableTextSheet: View {
+    let payload: FreeTextSelectionPayload
+    let theme: AppTheme
+    @Environment(\.presentationMode) private var presentationMode
+    @State private var copiedAll: Bool = false
+
+    var body: some View {
+        NavigationView {
+            ZStack {
+                theme.background.ignoresSafeArea()
+                FullScreenSelectableTextView(
+                    text: payload.text,
+                    font: theme.uiFont(16),
+                    textColor: UIColor(theme.textPrimary),
+                    lineSpacing: theme.lineSpacing(6.5),
+                    tintColor: UIColor(theme.accent)
+                )
+            }
+            .navigationTitle(payload.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button(copiedAll ? "已复制" : "复制全部") {
+                        Haptic.light()
+                        UIPasteboard.general.string = payload.text
+                        copiedAll = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedAll = false }
+                    }
+                    .foregroundColor(copiedAll ? theme.onlineGreen : theme.accent)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") {
+                        presentationMode.wrappedValue.dismiss()
+                    }
+                }
+            }
+        }
+        .navigationViewStyle(.stack)
+    }
+}
+
+private struct FullScreenSelectableTextView: UIViewRepresentable {
+    let text: String
+    let font: UIFont
+    let textColor: UIColor
+    let lineSpacing: CGFloat
+    let tintColor: UIColor
+
+    func makeUIView(context: Context) -> UITextView {
+        let tv = UITextView()
+        tv.backgroundColor = .clear
+        tv.isEditable = false
+        tv.isSelectable = true
+        tv.isScrollEnabled = true
+        tv.alwaysBounceVertical = true
+        tv.tintColor = tintColor
+        tv.textContainerInset = UIEdgeInsets(top: 16, left: 18, bottom: 28, right: 18)
+        tv.attributedText = makeAttributed()
+        return tv
+    }
+
+    func updateUIView(_ uiView: UITextView, context: Context) {
+        uiView.tintColor = tintColor
+        let next = makeAttributed()
+        if !uiView.attributedText.isEqual(to: next) {
+            uiView.attributedText = next
+        }
+    }
+
+    private func makeAttributed() -> NSAttributedString {
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = lineSpacing
+        style.lineBreakMode = .byWordWrapping
+        return NSAttributedString(string: text, attributes: [
+            .font: font,
+            .foregroundColor: textColor,
+            .paragraphStyle: style
+        ])
     }
 }

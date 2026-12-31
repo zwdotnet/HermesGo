@@ -915,6 +915,9 @@ final class StreamEventEngine {
         }
 
         var queuedMessageIndices = Set<Int>()
+        var claimedLocalIndices = Set<Int>()
+        let nowTs = Date().timeIntervalSince1970
+
         for (itemOffset, item) in items.enumerated() {
             let rawAdmissionId = nonEmptyCorrelationString(item["admission_id"])
             let rawInputId = nonEmptyCorrelationString(item["input_id"])
@@ -943,18 +946,49 @@ final class StreamEventEngine {
             let status = (nonEmptyCorrelationString(item["status"]) ?? "").lowercased()
             let isSteering = (item["steering"] as? Bool) ?? false
             let text = (item["text"] as? String) ?? (item["content"] as? String) ?? ""
+            let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
             let isHiddenOrAutomation = ((item["display_kind"] as? String)?.lowercased() == "hidden")
                 || ((item["automation"] as? Bool) == true)
 
-            let matchIdx = store.timeline.messages.firstIndex(where: { msg in
+            let directMatchIdx = store.timeline.messages.indices.first(where: { idx in
+                guard !claimedLocalIndices.contains(idx) else { return false }
+                let msg = store.timeline.messages[idx]
                 guard msg.role == .user else { return false }
-                if let a = rawAdmissionId, msg.admissionId == a { return true }
-                if let i = rawInputId, msg.admissionId == i { return true }
-                if let q = rawQueueId, msg.admissionId == q { return true }
-                if let s = rawSubmissionId, msg.submissionId == s { return true }
-                if let i = rawInputId, msg.submissionId == i { return true }
+                if let a = rawAdmissionId, let ma = msg.admissionId, ma.caseInsensitiveCompare(a) == .orderedSame { return true }
+                if let i = rawInputId, let ma = msg.admissionId, ma.caseInsensitiveCompare(i) == .orderedSame { return true }
+                if let q = rawQueueId, let ma = msg.admissionId, ma.caseInsensitiveCompare(q) == .orderedSame { return true }
+                if let s = rawSubmissionId, let ms = msg.submissionId, ms.caseInsensitiveCompare(s) == .orderedSame { return true }
+                if let i = rawInputId, let ms = msg.submissionId, ms.caseInsensitiveCompare(i) == .orderedSame { return true }
                 return false
             })
+
+            // Fallback match against an unclaimed local in-flight / just-sent user bubble with identical text
+            // when a pending snapshot omits `input_id`/`submission_id` or arrives before `prompt.submit` returns `admission_id`.
+            let matchIdx: Int? = directMatchIdx ?? {
+                guard !trimmedText.isEmpty else { return nil }
+                if let inFlight = store.timeline.messages.indices.first(where: { idx in
+                    guard !claimedLocalIndices.contains(idx) else { return false }
+                    let msg = store.timeline.messages[idx]
+                    guard msg.role == .user,
+                          msg.admissionId == nil,
+                          (msg.sendStatus == .sending || msg.sendStatus == .queued) else { return false }
+                    return msg.text.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedText
+                }) {
+                    return inFlight
+                }
+                return store.timeline.messages.indices.last(where: { idx in
+                    guard !claimedLocalIndices.contains(idx) else { return false }
+                    let msg = store.timeline.messages[idx]
+                    guard msg.role == .user,
+                          msg.admissionId == nil,
+                          msg.sendStatus == nil,
+                          abs(nowTs - msg.timestamp.timeIntervalSince1970) <= 60 else { return false }
+                    return msg.text.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedText
+                })
+            }()
+            if let idx = matchIdx {
+                claimedLocalIndices.insert(idx)
+            }
 
             // 1. Currently executing / steering admissions are NEVER queued.
             if status == "started" || status == "running" || status == "executing" || isSteering {

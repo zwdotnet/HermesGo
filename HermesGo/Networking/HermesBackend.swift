@@ -919,10 +919,71 @@ final class HermesBackend: AgentBackend {
             ?? "指令已执行"
     }
 
-    // MARK: - Media
+    // MARK: - Media & Files
 
     func uploadImage(data: Data, filename: String, mimeType: String) async throws -> String {
-        try await http.uploadChatImage(data: data, filename: filename, mimeType: mimeType)
+        do {
+            return try await http.uploadChatImage(data: data, filename: filename, mimeType: mimeType)
+        } catch let httpErr as HermesHTTPError {
+            throw httpErr.asBackendError
+        }
+    }
+
+    func uploadFile(data: Data, filename: String, mimeType: String) async throws -> FileUploadResult {
+        do {
+            return try await http.uploadChatFile(data: data, filename: filename, mimeType: mimeType)
+        } catch let httpErr as HermesHTTPError {
+            throw httpErr.asBackendError
+        }
+    }
+
+    func attachFileToSession(
+        runtimeSessionId: String,
+        serverPath: String?,
+        stagedUploadJSON: String?,
+        filename: String,
+        profileName: String?
+    ) async throws -> FileAttachResult {
+        var params: [String: Any] = [
+            "session_id": runtimeSessionId,
+            "name": filename
+        ]
+        if let profile = profileName, !profile.isEmpty {
+            params["profile"] = profile
+        }
+        if let jsonStr = stagedUploadJSON,
+           let jsonData = jsonStr.data(using: .utf8),
+           let descriptor = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] {
+            params["staged_upload"] = descriptor
+        } else if let path = serverPath, !path.isEmpty {
+            params["path"] = path
+        } else {
+            throw AgentBackendError.decodingError("缺少已上传文件路径")
+        }
+
+        do {
+            let res = try await ws.request(method: "file.attach", params: params, timeoutSeconds: 20)
+            let path = (res["path"] as? String) ?? serverPath ?? ""
+            let refPath = (res["ref_path"] as? String) ?? path
+            let name = (res["name"] as? String) ?? filename
+            let refText: String
+            if let explicit = res["ref_text"] as? String, !explicit.isEmpty {
+                refText = explicit
+            } else {
+                let quoted = refPath.contains(where: { $0.isWhitespace }) ? "\"\(refPath)\"" : refPath
+                refText = "@file:\(quoted)"
+            }
+            return FileAttachResult(path: path, refPath: refPath, refText: refText, name: name)
+        } catch let wsErr as HermesWSError where wsErr.rpcCode == -32601 {
+            // Fallback for older gateways without `file.attach` WS RPC: emit `@file:<path>` directly
+            guard let path = serverPath, !path.isEmpty else {
+                throw AgentBackendError.unsupported("当前服务端版本暂不支持 file.attach")
+            }
+            let quoted = path.contains(where: { $0.isWhitespace }) ? "\"\(path)\"" : path
+            return FileAttachResult(path: path, refPath: path, refText: "@file:\(quoted)", name: filename)
+        } catch let wsErr as HermesWSError {
+            throw AgentBackendError.networkError(wsErr.localizedDescription)
+        }
     }
 
     func fetchImageData(from urlString: String, sessionId: String?) async throws -> Data {

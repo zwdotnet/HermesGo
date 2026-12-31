@@ -36,11 +36,14 @@ struct ComposerSectionContainer: View {
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                if !composer.stagedImages.isEmpty {
+                if composer.hasAnyStagedAttachments {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 12) {
                             ForEach(composer.stagedImages) { item in
                                 stagedImageCard(item)
+                            }
+                            ForEach(composer.stagedFiles) { item in
+                                stagedFileCard(item)
                             }
                         }
                         .padding(.horizontal, 2)
@@ -167,7 +170,7 @@ struct ComposerSectionContainer: View {
                             Circle()
                                 .fill(showStop ? theme.dangerRed : (canSend ? theme.accent : theme.accent.opacity(0.32)))
                                 .frame(width: 36, height: 36)
-                            if composer.isUploadingAnyImage {
+                            if composer.isUploadingAnyAttachment {
                                 ProgressView()
                                     .progressViewStyle(CircularProgressViewStyle(tint: .white))
                                     .scaleEffect(0.7)
@@ -188,7 +191,7 @@ struct ComposerSectionContainer: View {
                 }
             }
             .padding(.horizontal, 14)
-            .padding(.top, composer.stagedImages.isEmpty ? 10 : 6)
+            .padding(.top, !composer.hasAnyStagedAttachments ? 10 : 6)
             .padding(.bottom, 10)
             .background(
                 RoundedRectangle(cornerRadius: 22, style: .continuous)
@@ -328,6 +331,89 @@ struct ComposerSectionContainer: View {
             Button {
                 Haptic.light()
                 composer.removeStagedImage(item)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(.white)
+                    .frame(width: 22, height: 22)
+                    .background(Circle().fill(Color.black.opacity(0.72)))
+                    .overlay(Circle().stroke(Color.white.opacity(0.2), lineWidth: 0.6))
+            }
+            .buttonStyle(.plain)
+            .offset(x: 7, y: -7)
+        }
+        .padding(.top, 8)
+        .padding(.trailing, 4)
+    }
+
+    private func stagedFileCard(_ item: StagedFileAttachment) -> some View {
+        let ext = (item.filename as NSString).pathExtension.lowercased()
+        let iconName: String = {
+            switch ext {
+            case "ppt", "pptx", "key": return "rectangle.on.rectangle.angled"
+            case "pdf": return "doc.richtext.fill"
+            case "doc", "docx", "pages": return "doc.text.fill"
+            case "xls", "xlsx", "csv", "numbers": return "tablecells.fill"
+            case "zip", "tar", "gz", "7z", "rar": return "doc.zipper"
+            default: return "doc.fill"
+            }
+        }()
+
+        return ZStack(alignment: .topTrailing) {
+            Button {
+                Haptic.light()
+                if item.errorMessage != nil && !item.isUploading {
+                    Task { await store.retryUploadStagedFile(item) }
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(item.errorMessage != nil ? theme.dangerRed.opacity(0.15) : theme.accentSoft)
+                        if item.isUploading {
+                            ProgressView()
+                                .scaleEffect(0.7)
+                        } else if item.errorMessage != nil {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(theme.dangerRed)
+                        } else {
+                            Image(systemName: iconName)
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundColor(theme.accent)
+                        }
+                    }
+                    .frame(width: 34, height: 34)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.filename)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundColor(theme.textPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text(item.isUploading ? "上传中…" : (item.errorMessage != nil ? "上传失败，点击重试" : (item.formattedSize.isEmpty ? "已就绪" : item.formattedSize)))
+                            .font(.system(size: 10.5))
+                            .foregroundColor(item.errorMessage != nil ? theme.dangerRed : theme.textTertiary)
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .frame(maxWidth: 196, minHeight: 54, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(theme.surfaceElevated)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(item.errorMessage != nil ? theme.dangerRed.opacity(0.8) : theme.border, lineWidth: item.errorMessage != nil ? 1.1 : 0.7)
+                        )
+                )
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                Haptic.light()
+                composer.removeStagedFile(item)
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 10, weight: .bold))
@@ -495,10 +581,11 @@ struct ChatOverlayHostView: View {
     @Binding var compressUpload: Bool
     let onCamera: () -> Void
     let onPhotoLibrary: () -> Void
+    let onDocumentPicker: () -> Void
     let onExportChat: () -> Void
 
     var body: some View {
-        let imgExtra: CGFloat = composer.stagedImages.isEmpty ? 0 : 78
+        let imgExtra: CGFloat = !composer.hasAnyStagedAttachments ? 0 : 78
         let hasTelemetry = sessionList.selectedSessionId != nil && store.timeline.usage.hasAnyMetric
         let aboveComposerOffset: CGFloat = (hasTelemetry ? 124 : 106) + imgExtra + max(0, inputHeight - 36)
         let aboveToolbarOffset: CGFloat = hasTelemetry ? 82 : 62
@@ -537,6 +624,7 @@ struct ChatOverlayHostView: View {
                     compressUpload: $compressUpload,
                     onCamera: onCamera,
                     onPhotoLibrary: onPhotoLibrary,
+                    onDocumentPicker: onDocumentPicker,
                     onSlashCommand: { cmd in
                         Task { await store.executeSlashCommand(cmd) }
                     },

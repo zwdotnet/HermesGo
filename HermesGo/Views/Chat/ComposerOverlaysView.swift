@@ -476,6 +476,7 @@ struct ActionsPopover: View {
     @Binding var compressUpload: Bool
     let onCamera: () -> Void
     let onPhotoLibrary: () -> Void
+    let onDocumentPicker: () -> Void
     let onSlashCommand: (String) -> Void
     let onExportChat: () -> Void
 
@@ -530,6 +531,30 @@ struct ActionsPopover: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
+
+            Button {
+                Haptic.light()
+                onDocumentPicker()
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "doc.badge.plus")
+                        .font(.system(size: 16))
+                        .foregroundColor(theme.textSecondary)
+                        .frame(width: 22)
+                    Text("添加文件")
+                        .font(.system(size: 15))
+                        .foregroundColor(theme.textPrimary)
+                    Spacer()
+                    Text("文档 / 表格 / PPT")
+                        .font(.system(size: 12))
+                        .foregroundColor(theme.textTertiary)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("actions_add_file_button")
 
             Divider().background(theme.divider).padding(.vertical, 6)
 

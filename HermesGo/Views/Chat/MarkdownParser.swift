@@ -12,6 +12,7 @@ enum MarkdownBlock: Identifiable, Equatable {
     case blockquote(id: Int, text: String)
     case codeBlock(id: Int, language: String, code: String)
     case image(id: Int, alt: String, url: String)
+    case fileAttachment(id: Int, rawRef: String, filePath: String)
     case table(id: Int, headers: [String], rows: [[String]])
     case divider(id: Int)
 
@@ -25,6 +26,7 @@ enum MarkdownBlock: Identifiable, Equatable {
              .blockquote(let id, _),
              .codeBlock(let id, _, _),
              .image(let id, _, _),
+             .fileAttachment(let id, _, _),
              .table(let id, _, _),
              .divider(let id):
             return id
@@ -48,9 +50,16 @@ struct FullscreenTablePayload: Identifiable, Equatable {
 enum MarkdownParser {
     private static let cjkBoldRegex = try? NSRegularExpression(pattern: #"\*\*([^\*\n]+?)\*\*"#)
     private static let brRegex = try? NSRegularExpression(pattern: #"(?i)<br\s*/?>"#)
-    private static let mdImageRegex = try? NSRegularExpression(pattern: #"!\[([^\]\n]*)\]\(([^)\n]+)\)"#)
-    private static let mdLinkRegex = try? NSRegularExpression(pattern: #"(?<!!)\[([^\]\n]+)\]\(([^)\n]+)\)"#)
-    private static let bareURLRegex = try? NSRegularExpression(pattern: #"(?:https?://|(?i:MEDIA):/)[^\s<>()\[\]'"，。！？；：、]+"#)
+    private static let mdImageRegex = try? NSRegularExpression(pattern: #"!\[([^\]\n]*)\]\(((?:[^()\n]|\([^()\n]*\))+)\)"#)
+    private static let mdLinkRegex = try? NSRegularExpression(pattern: #"(?<!!)\[([^\]\n]+)\]\(((?:[^()\n]|\([^()\n]*\))+)\)"#)
+    /// Matches `https://...`, `http://...`, `MEDIA:/...`, and `@file:...` (including balanced parentheses
+    /// like `(6)`, balanced brackets like `[终稿]`, and quoted `@file:"/path with spaces/a (1).pptx"`).
+    private static let bareURLRegex = try? NSRegularExpression(
+        pattern: #"(?:(?i:@file):"[^"\n]+"|(?:https?://|(?i:MEDIA):/|(?i:@file):)(?:[^\s<>'"，。！？；：、()\[\]]+|\([^\s<>'"，。！？；：、()]*\)|\[[^\s<>'"，。！？；：、\[\]]*\])+)"#
+    )
+    private static let imageFileExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "heif", "tif", "tiff"
+    ]
 
     // MARK: - Inline Normalization & Parsing
 
@@ -108,10 +117,12 @@ enum MarkdownParser {
         return mutable as String
     }
 
-    /// Auto-linkifies bare `http://`, `https://`, and `MEDIA:/...` strings outside code spans.
+    /// Auto-linkifies bare `http://`, `https://`, `MEDIA:/...`, and `@file:...` strings outside code spans.
     static func applyBareURLDetection(_ attr: inout AttributedString, linkContext: LinkContext) {
         let plain = String(attr.characters)
-        guard plain.contains("://") || plain.localizedCaseInsensitiveContains("media:/"),
+        guard plain.contains("://")
+            || plain.localizedCaseInsensitiveContains("media:/")
+            || plain.localizedCaseInsensitiveContains("@file:"),
               let regex = bareURLRegex else { return }
         let ns = plain as NSString
         let matches = regex.matches(in: plain, range: NSRange(location: 0, length: ns.length))
@@ -283,6 +294,27 @@ enum MarkdownParser {
             return ("\(prefix).", String(rest.dropFirst()))
         }
 
+        func parseStandaloneMediaOrFileRef(_ trimmed: String) -> (rawRef: String, filePath: String, isImage: Bool)? {
+            let lower = trimmed.lowercased()
+            let rawAfterPrefix: String
+            if lower.hasPrefix("media:") {
+                rawAfterPrefix = String(trimmed.dropFirst(6))
+            } else if lower.hasPrefix("@file:") {
+                rawAfterPrefix = String(trimmed.dropFirst(6))
+            } else {
+                return nil
+            }
+            var path = rawAfterPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
+            if path.count >= 2 && ((path.hasPrefix("\"") && path.hasSuffix("\"")) || (path.hasPrefix("'") && path.hasSuffix("'"))) {
+                path = String(path.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            guard !path.isEmpty, (path.hasPrefix("/") || lower.hasPrefix("@file:")) else { return nil }
+            // Standalone file paths never contain sentence-ending Chinese punctuation followed by more prose
+            guard !path.contains("\n") else { return nil }
+            let ext = (path as NSString).pathExtension.lowercased()
+            return (trimmed, path, imageFileExtensions.contains(ext))
+        }
+
         func appendParagraphSplittingImages(_ text: String) {
             guard text.contains("!["), let regex = mdImageRegex else {
                 blocks.append(.paragraph(id: makeId(), text: text))
@@ -416,6 +448,18 @@ enum MarkdownParser {
                 continue
             }
 
+            // Standalone `MEDIA:/path/to/file.pptx` or `@file:/path/to/file.pdf` line -> direct clickable file card (or image)
+            if let ref = parseStandaloneMediaOrFileRef(trimmed) {
+                if ref.isImage && trimmed.lowercased().hasPrefix("media:") {
+                    let fname = (ref.filePath as NSString).lastPathComponent
+                    blocks.append(.image(id: makeId(), alt: fname, url: ref.rawRef))
+                } else {
+                    blocks.append(.fileAttachment(id: makeId(), rawRef: ref.rawRef, filePath: ref.filePath))
+                }
+                i += 1
+                continue
+            }
+
             // Paragraph (collect consecutive plain lines, splitting out any `![alt](url)` image blocks)
             var paraLines: [String] = [line]
             i += 1
@@ -425,7 +469,8 @@ enum MarkdownParser {
                     || isTaskStart(nextTrim) != nil
                     || nextTrim.hasPrefix("- ") || nextTrim.hasPrefix("* ") || nextTrim.hasPrefix("• ")
                     || nextTrim.hasPrefix("> ") || nextTrim == "---" || nextTrim == "***" || nextTrim == "___"
-                    || isNumberedStart(nextTrim) != nil {
+                    || isNumberedStart(nextTrim) != nil
+                    || parseStandaloneMediaOrFileRef(nextTrim) != nil {
                     break
                 }
                 if nextTrim.contains("|") && i + 1 < lines.count && isTableSeparator(lines[i + 1]) {

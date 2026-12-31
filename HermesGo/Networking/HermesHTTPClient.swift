@@ -513,7 +513,9 @@ final class HermesHTTPClient {
         _ = try await perform(req)
     }
 
-    // MARK: - Image Upload
+    // MARK: - Image & File Upload
+
+    static let maxChatFileUploadBytes: Int = 16 * 1024 * 1024
 
     func uploadChatImage(data: Data, filename: String, mimeType: String) async throws -> String {
         let base64 = data.base64EncodedString()
@@ -533,6 +535,60 @@ final class HermesHTTPClient {
             throw HermesHTTPError.decodingError("上传成功但未返回文件路径")
         }
         return path
+    }
+
+    /// Uploads a non-image document/file via official Hermes Webapp `POST /api/chat/file-upload`
+    /// multipart endpoint (`$HERMES_HOME/uploads`), returning the staged path & optional `staged_upload` receipt.
+    func uploadChatFile(data: Data, filename: String, mimeType: String) async throws -> FileUploadResult {
+        if data.count > Self.maxChatFileUploadBytes {
+            throw HermesHTTPError.httpStatus(413, "文件超过 16 MB 限制")
+        }
+        let cfg = snapshotConfig()
+        var queryItems: [URLQueryItem] = []
+        if !cfg.profileName.isEmpty {
+            queryItems.append(URLQueryItem(name: "profile", value: cfg.profileName))
+        }
+        var req = try makeRequest(
+            path: "/api/chat/file-upload",
+            method: "POST",
+            queryItems: queryItems,
+            timeout: 60
+        )
+
+        let boundary = "Boundary-\(UUID().uuidString)"
+        let safeFilename = filename
+            .replacingOccurrences(of: "\"", with: "_")
+            .replacingOccurrences(of: "\r", with: "_")
+            .replacingOccurrences(of: "\n", with: "_")
+        let effectiveName = safeFilename.isEmpty ? "attachment" : safeFilename
+        let effectiveMime = mimeType.isEmpty ? "application/octet-stream" : mimeType
+
+        var body = Data()
+        body.reserveCapacity(data.count + 256)
+        body.append(Data("--\(boundary)\r\n".utf8))
+        body.append(Data("Content-Disposition: form-data; name=\"file\"; filename=\"\(effectiveName)\"\r\n".utf8))
+        body.append(Data("Content-Type: \(effectiveMime)\r\n\r\n".utf8))
+        body.append(data)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        req.setValue(String(body.count), forHTTPHeaderField: "Content-Length")
+        req.httpBody = body
+
+        let (respData, _) = try await perform(req)
+        guard let obj = try JSONSerialization.jsonObject(with: respData) as? [String: Any],
+              let path = obj["path"] as? String, !path.isEmpty else {
+            throw HermesHTTPError.decodingError("文件上传成功但未返回文件路径")
+        }
+        let size = (obj["size"] as? Int) ?? data.count
+        var descriptorJSON: String? = nil
+        if let stagedObj = obj["staged_upload"],
+           JSONSerialization.isValidJSONObject(stagedObj),
+           let stagedData = try? JSONSerialization.data(withJSONObject: stagedObj),
+           let stagedStr = String(data: stagedData, encoding: .utf8) {
+            descriptorJSON = stagedStr
+        }
+        return FileUploadResult(path: path, size: size, stagedUploadJSON: descriptorJSON)
     }
 
     /// Fetches remote image bytes: attaches session cookies and Bearer headers ONLY for strict same-origin

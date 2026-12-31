@@ -91,15 +91,37 @@ public enum LinkResolver {
         resolve(raw, context: LinkContext(baseURL: baseURL))
     }
 
+    private static func unwrapQuotedPath(_ raw: String) -> String {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.count >= 2 && ((s.hasPrefix("\"") && s.hasSuffix("\"")) || (s.hasPrefix("'") && s.hasSuffix("'"))) {
+            return String(s.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return s
+    }
+
     public static func resolve(_ raw: String, context: LinkContext) -> URL? {
         let baseURL = context.baseURL
         var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        while let last = trimmed.unicodeScalars.last, trailingTrimChars.contains(last) {
-            // Preserve balanced closing parentheses in Wikipedia/doc links like foo_(bar)
-            if last == ")" {
-                let opens = trimmed.filter { $0 == "(" }.count
-                let closes = trimmed.filter { $0 == ")" }.count
+        let balancedPairs: [(Character, Character)] = [
+            ("(", ")"),
+            ("[", "]"),
+            ("（", "）"),
+            ("【", "】")
+        ]
+        while let lastChar = trimmed.last,
+              let lastScalar = lastChar.unicodeScalars.first,
+              lastChar.unicodeScalars.count == 1,
+              trailingTrimChars.contains(lastScalar) {
+            if let pair = balancedPairs.first(where: { $0.1 == lastChar }) {
+                let opens = trimmed.filter { $0 == pair.0 }.count
+                let closes = trimmed.filter { $0 == pair.1 }.count
                 if closes <= opens { break }
+            }
+            if lastChar == "\"" || lastChar == "'" {
+                let lowerTmp = trimmed.lowercased()
+                if lowerTmp.hasPrefix("@file:\(lastChar)") || lowerTmp.hasPrefix("media:\(lastChar)") || lowerTmp.hasPrefix("@image:\(lastChar)") {
+                    break
+                }
             }
             trimmed.removeLast()
         }
@@ -108,21 +130,21 @@ public enum LinkResolver {
         let lower = trimmed.lowercased()
 
         if lower.hasPrefix("media:") {
-            let fsPath = String(trimmed.dropFirst(6))
+            let fsPath = unwrapQuotedPath(String(trimmed.dropFirst(6)))
             return fileDownloadURLBuilder(fsPath, context)
         }
 
         if lower.hasPrefix("@image:") {
-            let fsPath = String(trimmed.dropFirst(7))
+            let fsPath = unwrapQuotedPath(String(trimmed.dropFirst(7)))
             return fileDownloadURLBuilder(fsPath, context)
         }
         if lower.hasPrefix("@file:") {
-            let fsPath = String(trimmed.dropFirst(6))
+            let fsPath = unwrapQuotedPath(String(trimmed.dropFirst(6)))
             return fileDownloadURLBuilder(fsPath, context)
         }
 
         if lower.hasPrefix("file://") {
-            let fsPath = String(trimmed.dropFirst(7))
+            let fsPath = unwrapQuotedPath(String(trimmed.dropFirst(7)))
             if let dl = fileDownloadURLBuilder(fsPath, context) {
                 return dl
             }
@@ -627,19 +649,15 @@ public final class InAppBrowserController: ObservableObject {
         }
     }
 
-    /// Streams the current URL directly to disk via `URLSession.download(for:)` (zero heap spike for large archives/media)
-    /// so the user can preview via QuickLook or save to the iOS Files app with one tap.
-    /// Strictly attaches credentials only to same-origin (`scheme + host + effectivePort`) targets and strips them on cross-origin redirects.
-    public func downloadCurrentURL(
+    /// Streams any downloadable URL directly to disk via `URLSession.download(for:)` (zero heap spike),
+    /// strictly enforcing same-origin `(scheme, host, effectivePort)` auth attachment & redirect stripping.
+    public static func downloadFileDirectly(
+        from startURL: URL,
         authServerBaseURL: URL?,
         authCookies: [HTTPCookie],
         authHeaders: [String: String]
-    ) async {
-        guard !isDownloadingManual else { return }
-        isDownloadingManual = true
-        defer { isDownloadingManual = false }
-
-        let startURL = currentURL
+    ) async throws -> DownloadedFilePayload {
+        Self.pruneStaleTempDownloads()
         let cleanConfig = URLSessionConfiguration.ephemeral
         cleanConfig.httpShouldSetCookies = false
         cleanConfig.httpCookieAcceptPolicy = .never
@@ -661,61 +679,106 @@ public final class InAppBrowserController: ObservableObject {
         var finalTempURL: URL?
         var finalResponse: URLResponse?
 
-        do {
-            for _ in 0..<4 {
-                let sameOrigin = LinkResolver.isSameOrigin(targetURL, as: authServerBaseURL)
-                var req = URLRequest(url: targetURL, timeoutInterval: 60)
-                req.httpMethod = "GET"
-                if sameOrigin && !authHeaders.isEmpty {
-                    for (header, value) in authHeaders {
-                        req.setValue(value, forHTTPHeaderField: header)
-                    }
+        for _ in 0..<4 {
+            let sameOrigin = LinkResolver.isSameOrigin(targetURL, as: authServerBaseURL)
+            var req = URLRequest(url: targetURL, timeoutInterval: 60)
+            req.httpMethod = "GET"
+            if sameOrigin && !authHeaders.isEmpty {
+                for (header, value) in authHeaders {
+                    req.setValue(value, forHTTPHeaderField: header)
                 }
-                let activeSession = sameOrigin ? authSession : cleanSession
-                let (tempFileURL, resp) = try await activeSession.download(for: req)
-                if let httpResp = resp as? HTTPURLResponse,
-                   (301...308).contains(httpResp.statusCode),
-                   let loc = httpResp.value(forHTTPHeaderField: "Location"),
-                   let nextURL = URL(string: loc, relativeTo: targetURL)?.absoluteURL {
-                    try? FileManager.default.removeItem(at: tempFileURL)
-                    targetURL = nextURL
-                    continue
-                }
-                finalTempURL = tempFileURL
-                finalResponse = resp
-                break
             }
-
-            guard let tempFileURL = finalTempURL, let resp = finalResponse else {
-                errorMessage = "下载失败：重定向次数过多"
-                return
-            }
-            if let httpResp = resp as? HTTPURLResponse, !(200...299).contains(httpResp.statusCode) {
+            let activeSession = sameOrigin ? authSession : cleanSession
+            let (tempFileURL, resp) = try await activeSession.download(for: req)
+            if let httpResp = resp as? HTTPURLResponse,
+               (301...308).contains(httpResp.statusCode),
+               let loc = httpResp.value(forHTTPHeaderField: "Location"),
+               let nextURL = URL(string: loc, relativeTo: targetURL)?.absoluteURL {
                 try? FileManager.default.removeItem(at: tempFileURL)
-                errorMessage = "下载失败：服务器返回 HTTP \(httpResp.statusCode)"
-                return
+                targetURL = nextURL
+                continue
             }
-            let suggested: String = {
-                if let comps = URLComponents(url: targetURL, resolvingAgainstBaseURL: false),
-                   let p = comps.queryItems?.first(where: { $0.name == "path" })?.value,
-                   !p.isEmpty {
-                    return URL(fileURLWithPath: p).lastPathComponent
+            finalTempURL = tempFileURL
+            finalResponse = resp
+            break
+        }
+
+        guard let tempFileURL = finalTempURL, let resp = finalResponse else {
+            throw AgentBackendError.networkError("重定向次数过多")
+        }
+        if let httpResp = resp as? HTTPURLResponse, !(200...299).contains(httpResp.statusCode) {
+            try? FileManager.default.removeItem(at: tempFileURL)
+            throw AgentBackendError.httpStatus(httpResp.statusCode, "文件下载失败")
+        }
+        let suggested: String = {
+            if let comps = URLComponents(url: targetURL, resolvingAgainstBaseURL: false),
+               let p = comps.queryItems?.first(where: { $0.name == "path" })?.value,
+               !p.isEmpty {
+                return URL(fileURLWithPath: p).lastPathComponent
+            }
+            if let httpResp = resp as? HTTPURLResponse,
+               let disp = httpResp.value(forHTTPHeaderField: "Content-Disposition"),
+               let decoded = Self.extractFilenameFromContentDisposition(disp),
+               !decoded.isEmpty {
+                return decoded
+            }
+            if let name = resp.suggestedFilename, !name.isEmpty, name != "download" {
+                return name
+            }
+            let last = targetURL.lastPathComponent
+            return last.isEmpty ? "download.bin" : last
+        }()
+        let safeName = Self.sanitizeDownloadFilename(suggested)
+        let fm = FileManager.default
+        let dir = Self.downloadsDirectoryURL
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dest = dir.appendingPathComponent("\(Int(Date().timeIntervalSince1970))_\(safeName)")
+        try? fm.removeItem(at: dest)
+        try fm.moveItem(at: tempFileURL, to: dest)
+        return DownloadedFilePayload(url: dest, filename: safeName)
+    }
+
+    nonisolated public static func extractFilenameFromContentDisposition(_ header: String) -> String? {
+        // Parse RFC 5987 `filename*=UTF-8''...` first, then quoted/bare `filename=...`
+        if let range = header.range(of: "filename*=", options: .caseInsensitive) {
+            let tail = String(header[range.upperBound...]).split(separator: ";").first.map(String.init) ?? ""
+            let cleaned = tail.trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
+            if let marker = cleaned.range(of: "''") {
+                let encoded = String(cleaned[marker.upperBound...])
+                if let decoded = encoded.removingPercentEncoding, !decoded.isEmpty {
+                    return decoded
                 }
-                if let name = resp.suggestedFilename, !name.isEmpty, name != "download" {
-                    return name
-                }
-                let last = targetURL.lastPathComponent
-                return last.isEmpty ? "download.bin" : last
-            }()
-            let safeName = Self.sanitizeDownloadFilename(suggested)
-            let fm = FileManager.default
-            let dir = Self.downloadsDirectoryURL
-            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            let dest = dir.appendingPathComponent("\(Int(Date().timeIntervalSince1970))_\(safeName)")
-            try? fm.removeItem(at: dest)
-            try fm.moveItem(at: tempFileURL, to: dest)
+            }
+        }
+        if let range = header.range(of: "filename=", options: .caseInsensitive) {
+            let tail = String(header[range.upperBound...]).split(separator: ";").first.map(String.init) ?? ""
+            let cleaned = tail.trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
+            if !cleaned.isEmpty { return cleaned }
+        }
+        return nil
+    }
+
+    /// Streams the current URL directly to disk via `URLSession.download(for:)` (zero heap spike for large archives/media)
+    /// so the user can preview via QuickLook or save to the iOS Files app with one tap.
+    /// Strictly attaches credentials only to same-origin (`scheme + host + effectivePort`) targets and strips them on cross-origin redirects.
+    public func downloadCurrentURL(
+        authServerBaseURL: URL?,
+        authCookies: [HTTPCookie],
+        authHeaders: [String: String]
+    ) async {
+        guard !isDownloadingManual else { return }
+        isDownloadingManual = true
+        defer { isDownloadingManual = false }
+
+        do {
+            let payload = try await Self.downloadFileDirectly(
+                from: currentURL,
+                authServerBaseURL: authServerBaseURL,
+                authCookies: authCookies,
+                authHeaders: authHeaders
+            )
             Haptic.success()
-            downloadedFile = DownloadedFilePayload(url: dest, filename: safeName)
+            downloadedFile = payload
         } catch {
             errorMessage = "下载失败：\(error.localizedDescription)"
         }
@@ -1063,7 +1126,15 @@ public struct QuickLookPreviewSheet: UIViewControllerRepresentable {
             target: context.coordinator,
             action: #selector(Coordinator.dismissTapped)
         )
+        let shareBtn = UIBarButtonItem(
+            barButtonSystemItem: .action,
+            target: context.coordinator,
+            action: #selector(Coordinator.shareTapped(_:))
+        )
+        shareBtn.accessibilityLabel = "保存或分享文件"
+        ql.navigationItem.rightBarButtonItem = shareBtn
         let nav = UINavigationController(rootViewController: ql)
+        context.coordinator.hostController = nav
         return nav
     }
 
@@ -1072,6 +1143,8 @@ public struct QuickLookPreviewSheet: UIViewControllerRepresentable {
     public final class Coordinator: NSObject, QLPreviewControllerDataSource {
         let fileURL: URL
         let onDismiss: () -> Void
+        weak var hostController: UIViewController?
+
         init(fileURL: URL, onDismiss: @escaping () -> Void) {
             self.fileURL = fileURL
             self.onDismiss = onDismiss
@@ -1079,6 +1152,15 @@ public struct QuickLookPreviewSheet: UIViewControllerRepresentable {
 
         @objc func dismissTapped() {
             onDismiss()
+        }
+
+        @objc func shareTapped(_ sender: UIBarButtonItem) {
+            guard let host = hostController else { return }
+            let activity = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
+            if let popover = activity.popoverPresentationController {
+                popover.barButtonItem = sender
+            }
+            host.present(activity, animated: true)
         }
 
         public func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }

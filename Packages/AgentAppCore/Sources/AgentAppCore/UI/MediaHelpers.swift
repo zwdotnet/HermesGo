@@ -20,6 +20,73 @@ public struct ShareSheet: UIViewControllerRepresentable {
     public func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
+// MARK: - Native iOS 15 Multi-File Document Picker (UIDocumentPickerViewController)
+
+public struct DocumentFilePicker: UIViewControllerRepresentable {
+    public var allowsMultipleSelection: Bool
+    public let onPicked: ([URL]) -> Void
+    @Environment(\.presentationMode) private var presentationMode
+
+    public init(allowsMultipleSelection: Bool = true, onPicked: @escaping ([URL]) -> Void) {
+        self.allowsMultipleSelection = allowsMultipleSelection
+        self.onPicked = onPicked
+    }
+
+    public func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    public func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+        picker.allowsMultipleSelection = allowsMultipleSelection
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    public func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    public final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let parent: DocumentFilePicker
+
+        init(_ parent: DocumentFilePicker) {
+            self.parent = parent
+        }
+
+        public func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            parent.presentationMode.wrappedValue.dismiss()
+            guard !urls.isEmpty else { return }
+            // Copy immediately into a dedicated temp staging folder so files survive after picker inbox cleanup
+            let fm = FileManager.default
+            let stagingDir = fm.temporaryDirectory.appendingPathComponent(
+                "\(AgentAppIdentity.current.storageDirectoryName)PickedFiles",
+                isDirectory: true
+            )
+            try? fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+
+            var copied: [URL] = []
+            for src in urls {
+                let accessed = src.startAccessingSecurityScopedResource()
+                defer { if accessed { src.stopAccessingSecurityScopedResource() } }
+                let safeName = InAppBrowserController.sanitizeDownloadFilename(src.lastPathComponent)
+                let dst = stagingDir.appendingPathComponent("\(UUID().uuidString.prefix(8))_\(safeName)")
+                try? fm.removeItem(at: dst)
+                if (try? fm.copyItem(at: src, to: dst)) != nil {
+                    copied.append(dst)
+                } else {
+                    copied.append(src)
+                }
+            }
+            if !copied.isEmpty {
+                parent.onPicked(copied)
+            }
+        }
+
+        public func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            parent.presentationMode.wrappedValue.dismiss()
+        }
+    }
+}
+
 // MARK: - Image Preparation (Pixel Downscaling + Orientation Normalization)
 
 public enum ImagePreparer {

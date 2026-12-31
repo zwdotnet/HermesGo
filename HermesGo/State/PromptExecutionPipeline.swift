@@ -1,15 +1,17 @@
 import AgentAppCore
 import Foundation
 import UIKit
+import UniformTypeIdentifiers
 
 /// Owns outgoing prompt submission, idempotent outbox persistence & retries,
 /// queued prompt cancellation/editing, slash commands, stream interruption,
-/// optimistic session creation, staged image uploads, and demo reply simulation.
+/// optimistic session creation, staged image & file uploads, and demo reply simulation.
 @MainActor
 final class PromptExecutionPipeline {
     private weak var store: AppStore?
     private var uploadGeneration: UInt64 = 0
     private var submissionSequence: UInt64 = 0
+    private var isPreparingSend: Bool = false
     private var inFlightCreateSession: (contextId: UUID, serverKey: String, task: Task<String?, Never>)?
     private var pendingSubmissionTail: (seq: UInt64, contextId: UUID, serverKey: String, task: Task<Void, Never>)?
 
@@ -30,17 +32,17 @@ final class PromptExecutionPipeline {
     // MARK: - Sending & Retrying
 
     func sendCurrentMessage() async {
-        guard let store = store else { return }
+        guard let store = store, !isPreparingSend else { return }
         let trimmed = store.composer.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !store.composer.isUploadingAnyImage else {
-            store.showToast("图片仍在上传中，请稍候")
+        guard !store.composer.isUploadingAnyAttachment else {
+            store.showToast("附件仍在上传中，请稍候")
             return
         }
-        guard !store.composer.hasFailedStagedImages else {
-            store.showToast("有图片上传失败，请点击缩略图重试或移除")
+        guard !store.composer.hasFailedStagedImages && !store.composer.hasFailedStagedFiles else {
+            store.showToast("有附件上传失败，请点击重试或移除")
             return
         }
-        guard !trimmed.isEmpty || store.composer.hasReadyStagedImages else { return }
+        guard !trimmed.isEmpty || store.composer.hasReadyStagedImages || store.composer.hasReadyStagedFiles else { return }
         store.navigation.activeOverlay = .none
 
         let outgoingText = trimmed
@@ -49,8 +51,11 @@ final class PromptExecutionPipeline {
         let readyImages = store.composer.stagedImages.filter {
             $0.serverPath != nil && ($0.serverId == nil || $0.serverId == originServerKey)
         }
+        let readyFiles = store.composer.stagedFiles.filter {
+            $0.serverPath != nil && ($0.serverId == nil || $0.serverId == originServerKey)
+        }
 
-        if outgoingText.hasPrefix("/") && readyImages.isEmpty {
+        if outgoingText.hasPrefix("/") && readyImages.isEmpty && readyFiles.isEmpty {
             store.composer.clearAfterSend()
             await executeSlashCommand(outgoingText)
             return
@@ -64,10 +69,16 @@ final class PromptExecutionPipeline {
                 }
                 return ChatImageItem(imageData: item.image.jpegData(compressionQuality: 0.7))
             }
-            simulateDemoReply(for: outgoingText, images: chatImgs)
+            let fileRefs = readyFiles.compactMap { file -> String? in
+                guard let path = file.serverPath else { return nil }
+                return path.contains(where: { $0.isWhitespace }) ? "@file:\"\(path)\"" : "@file:\(path)"
+            }
+            let combinedDemoText = Self.composeTextWithFileRefs(fileRefs: fileRefs, userText: outgoingText)
+            simulateDemoReply(for: combinedDemoText, images: chatImgs)
             return
         }
 
+        isPreparingSend = true
         let submissionId = UUID().uuidString.lowercased()
         let attachmentRefs = readyImages.compactMap { item -> OutboxAttachmentRef? in
             guard let path = item.serverPath else { return nil }
@@ -89,10 +100,17 @@ final class PromptExecutionPipeline {
                 }
             }.value
         }
+
+        let initialFileRefs = readyFiles.compactMap { file -> String? in
+            guard let path = file.serverPath else { return nil }
+            return path.contains(where: { $0.isWhitespace }) ? "@file:\"\(path)\"" : "@file:\(path)"
+        }
+        let displayText = Self.composeTextWithFileRefs(fileRefs: initialFileRefs, userText: outgoingText)
+
         let nowDate = Date()
         let userMsg = ChatMessage(
             role: .user,
-            text: outgoingText,
+            text: displayText,
             timestamp: nowDate,
             images: localImages,
             sendStatus: .sending,
@@ -106,13 +124,14 @@ final class PromptExecutionPipeline {
             submissionId: submissionId,
             serverId: originServerKey,
             sessionId: store.sessionList.selectedSessionId ?? "__new__",
-            text: outgoingText,
+            text: displayText,
             attachments: attachmentRefs,
             createdAt: nowDate.timeIntervalSince1970,
             state: .sending,
             lastError: nil
         ))
         store.composer.clearAfterSend()
+        isPreparingSend = false
 
         store.timeline.isLoadingMessages = false
         let wasAlreadyStreaming = store.timeline.isStreaming
@@ -156,11 +175,21 @@ final class PromptExecutionPipeline {
             submissionId: submissionId,
             text: outgoingText,
             attachmentRefs: attachmentRefs,
+            stagedFiles: readyFiles,
             addedAssistantId: addedAssistantId,
             wasAlreadyStreaming: wasAlreadyStreaming,
             originServerKey: originServerKey,
             originContextId: originContextId
         )
+    }
+
+    private static func composeTextWithFileRefs(fileRefs: [String], userText: String) -> String {
+        guard !fileRefs.isEmpty else { return userText }
+        let prefix = fileRefs.joined(separator: "\n")
+        if userText.isEmpty {
+            return prefix
+        }
+        return "\(prefix)\n\(userText)"
     }
 
     func retryFailedMessage(_ message: ChatMessage) async {
@@ -242,6 +271,7 @@ final class PromptExecutionPipeline {
             submissionId: submissionId,
             text: message.text,
             attachmentRefs: message.attachmentRefs,
+            stagedFiles: [],
             addedAssistantId: addedAssistantId,
             wasAlreadyStreaming: wasAlreadyStreaming,
             originServerKey: originServerKey,
@@ -362,6 +392,7 @@ final class PromptExecutionPipeline {
         submissionId: String,
         text outgoingText: String,
         attachmentRefs: [OutboxAttachmentRef],
+        stagedFiles: [StagedFileAttachment],
         addedAssistantId: String?,
         wasAlreadyStreaming: Bool,
         originServerKey: String,
@@ -388,6 +419,7 @@ final class PromptExecutionPipeline {
                 submissionId: submissionId,
                 text: outgoingText,
                 attachmentRefs: attachmentRefs,
+                stagedFiles: stagedFiles,
                 addedAssistantId: addedAssistantId,
                 wasAlreadyStreaming: wasAlreadyStreaming,
                 originServerKey: originServerKey,
@@ -406,6 +438,7 @@ final class PromptExecutionPipeline {
         submissionId: String,
         text outgoingText: String,
         attachmentRefs: [OutboxAttachmentRef],
+        stagedFiles: [StagedFileAttachment],
         addedAssistantId: String?,
         wasAlreadyStreaming: Bool,
         originServerKey: String,
@@ -415,8 +448,14 @@ final class PromptExecutionPipeline {
         let targetBackend = store.backend
         let targetProfileName = store.connection.activeServer?.profileName
 
+        let previewHint: String = {
+            if !outgoingText.isEmpty { return outgoingText }
+            if let firstFile = stagedFiles.first { return "文件: \(firstFile.filename)" }
+            return "图片"
+        }()
+
         guard let runtimeInfo = await ensureLiveSession(
-            firstPromptPreview: outgoingText,
+            firstPromptPreview: previewHint,
             originServerKey: originServerKey,
             originContextId: originContextId
         ) else {
@@ -438,10 +477,47 @@ final class PromptExecutionPipeline {
             LocalDraftOutboxStore.shared.updateSessionId(entryId: msgId, sessionId: sid)
         }
 
+        // Redeem browser-staged uploads into the live session via canonical `file.attach` (`@file:...` refs)
+        var resolvedFileRefs: [String] = []
+        if !stagedFiles.isEmpty {
+            for file in stagedFiles {
+                do {
+                    let attached = try await targetBackend.attachFileToSession(
+                        runtimeSessionId: runtimeId,
+                        serverPath: file.serverPath,
+                        stagedUploadJSON: file.stagedUploadJSON,
+                        filename: file.filename,
+                        profileName: targetProfileName
+                    )
+                    resolvedFileRefs.append(attached.refText)
+                } catch {
+                    markUserMessageFailed(
+                        msgId: msgId,
+                        errorText: "挂载文件「\(file.filename)」失败: \(error.localizedDescription)",
+                        runtimeId: runtimeId,
+                        addedAssistantId: addedAssistantId,
+                        wasAlreadyStreaming: wasAlreadyStreaming,
+                        originServerKey: originServerKey,
+                        originContextId: originContextId
+                    )
+                    return
+                }
+            }
+        }
+
+        let effectiveSubmitText: String = {
+            let composed = Self.composeTextWithFileRefs(fileRefs: resolvedFileRefs, userText: outgoingText)
+            return composed.isEmpty ? "请查看我发送的图片" : composed
+        }()
+
         let stillInOriginContext = (store.connection.activeServerKey == originServerKey
             && store.sessionCoordinator.activeConversationContextId == originContextId)
 
         if stillInOriginContext {
+            if !resolvedFileRefs.isEmpty,
+               let uIdx = store.timeline.messages.lastIndex(where: { $0.id == msgId }) {
+                store.timeline.messages[uIdx].text = effectiveSubmitText
+            }
             if !wasAlreadyStreaming {
                 if store.timeline.activeTurnStartedAt == nil { store.timeline.activeTurnStartedAt = Date() }
                 if let started = store.timeline.activeTurnStartedAt {
@@ -459,7 +535,7 @@ final class PromptExecutionPipeline {
             let res = try await targetBackend.submitPrompt(
                 runtimeSessionId: runtimeId,
                 submissionId: submissionId,
-                text: outgoingText.isEmpty ? "请查看我发送的图片" : outgoingText,
+                text: effectiveSubmitText,
                 attachments: attachmentRefs,
                 profileName: targetProfileName
             )
@@ -498,6 +574,14 @@ final class PromptExecutionPipeline {
                 store.streamEngine.touchStreamActivity()
                 if let gen = res.executionGeneration { store.timeline.activeExecutionGeneration = gen }
                 if let rev = res.revision { store.timeline.activeSessionRevision = rev }
+                // Clean up any synthetic duplicate restored before `prompt.submit` returned `admissionId`
+                if let aid = res.admissionId, !aid.isEmpty {
+                    store.timeline.messages.removeAll { other in
+                        other.role == .user
+                            && other.id != msgId
+                            && other.admissionId?.caseInsensitiveCompare(aid) == .orderedSame
+                    }
+                }
                 if let uIdx = store.timeline.messages.lastIndex(where: { $0.id == msgId }) {
                     if let aid = res.admissionId {
                         store.timeline.messages[uIdx].admissionId = aid
@@ -894,6 +978,197 @@ final class PromptExecutionPipeline {
                 item.errorMessage = error.localizedDescription
             }
             store.showToast("图片上传失败，点击缩略图可重试")
+        }
+    }
+
+    // MARK: - File Uploads (Document Picker -> `/api/chat/file-upload` + `file.attach`)
+
+    private static let maxUploadFileBytes: Int = 16 * 1024 * 1024
+
+    func uploadFiles(from urls: [URL], compressImages: Bool = true) async {
+        guard let store = store else { return }
+        let targetServerKey = store.connection.activeServerKey
+        let targetGen = uploadGeneration
+        for url in urls {
+            guard uploadGeneration == targetGen,
+                  store.connection.activeServerKey == targetServerKey else {
+                break
+            }
+            await uploadFile(from: url, compressImages: compressImages)
+        }
+    }
+
+    func uploadFile(from url: URL, compressImages: Bool = true) async {
+        guard let store = store else { return }
+        let filename: String = {
+            let raw = url.lastPathComponent
+            // Strip staging prefix `<8hex>_` added by DocumentFilePicker if present
+            if raw.count > 9, let underIdx = raw.firstIndex(of: "_"), raw.distance(from: raw.startIndex, to: underIdx) == 8 {
+                let stripped = String(raw[raw.index(after: underIdx)...])
+                if !stripped.isEmpty { return stripped }
+            }
+            return raw.isEmpty ? "attachment" : raw
+        }()
+        let ext = url.pathExtension.lowercased()
+        let mimeType = Self.mimeType(forExtension: ext)
+        let maxBytes = Self.maxUploadFileBytes
+
+        let readResult: Result<Data, Error> = await Task.detached(priority: .userInitiated) {
+            do {
+                let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+                if let sizeNum = attrs[.size] as? NSNumber, sizeNum.intValue > maxBytes {
+                    return .failure(AgentBackendError.httpStatus(413, "文件「\(filename)」超过 16 MB 限制"))
+                }
+                let data = try Data(contentsOf: url)
+                if data.count > maxBytes {
+                    return .failure(AgentBackendError.httpStatus(413, "文件「\(filename)」超过 16 MB 限制"))
+                }
+                return .success(data)
+            } catch {
+                return .failure(error)
+            }
+        }.value
+
+        let fileData: Data
+        switch readResult {
+        case .success(let data):
+            fileData = data
+        case .failure(let err):
+            store.showToast(err.localizedDescription)
+            return
+        }
+
+        // Route raster images picked from the Files app into the native vision image pipeline
+        if mimeType.hasPrefix("image/"),
+           ext != "svg" && ext != "ico",
+           let uiImg = UIImage(data: fileData) {
+            try? FileManager.default.removeItem(at: url)
+            await uploadImage(uiImg, compress: compressImages)
+            return
+        }
+
+        let serverKey = store.connection.activeServerKey
+        let draftKey = store.composer.activeDraftKey
+        let item = StagedFileAttachment(
+            filename: filename,
+            fileSize: fileData.count,
+            mimeType: mimeType,
+            localFileURL: url,
+            isUploading: true,
+            serverId: serverKey,
+            draftKey: draftKey
+        )
+        store.composer.stagedFiles.append(item)
+        await performFileUpload(
+            id: item.id,
+            data: fileData,
+            filename: filename,
+            mimeType: mimeType,
+            targetServerKey: serverKey,
+            targetDraftKey: draftKey
+        )
+    }
+
+    func retryUploadStagedFile(_ item: StagedFileAttachment) async {
+        guard let store = store,
+              let idx = store.composer.stagedFiles.firstIndex(where: { $0.id == item.id }),
+              !store.composer.stagedFiles[idx].isUploading else { return }
+        guard let localURL = item.localFileURL,
+              let data = try? Data(contentsOf: localURL) else {
+            store.showToast("本地临时文件已失效，请重新选择文件")
+            return
+        }
+        let serverKey = store.connection.activeServerKey
+        let draftKey = store.composer.activeDraftKey
+        store.composer.stagedFiles[idx].isUploading = true
+        store.composer.stagedFiles[idx].errorMessage = nil
+        store.composer.stagedFiles[idx].serverId = serverKey
+        store.composer.stagedFiles[idx].draftKey = draftKey
+        await performFileUpload(
+            id: item.id,
+            data: data,
+            filename: item.filename,
+            mimeType: item.mimeType,
+            targetServerKey: serverKey,
+            targetDraftKey: draftKey
+        )
+    }
+
+    private func performFileUpload(
+        id: UUID,
+        data: Data,
+        filename: String,
+        mimeType: String,
+        targetServerKey: String,
+        targetDraftKey: String
+    ) async {
+        guard let store = store else { return }
+        let myUploadGen = uploadGeneration
+        let targetBackend = store.backend
+
+        if store.isDemoMode {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard uploadGeneration == myUploadGen, store.connection.activeServerKey == targetServerKey else { return }
+            store.composer.updateStagedFile(id: id, inDraftKey: targetDraftKey) { item in
+                item.isUploading = false
+                item.errorMessage = nil
+                item.serverPath = "/srv/workspace/uploads/\(filename)"
+            }
+            return
+        }
+
+        guard !Task.isCancelled,
+              uploadGeneration == myUploadGen,
+              store.connection.activeServerKey == targetServerKey else {
+            return
+        }
+
+        do {
+            let uploaded = try await targetBackend.uploadFile(data: data, filename: filename, mimeType: mimeType)
+            guard !Task.isCancelled,
+                  uploadGeneration == myUploadGen,
+                  store.connection.activeServerKey == targetServerKey else {
+                return
+            }
+            store.composer.updateStagedFile(id: id, inDraftKey: targetDraftKey) { item in
+                item.serverPath = uploaded.path
+                item.fileSize = uploaded.size
+                item.stagedUploadJSON = uploaded.stagedUploadJSON
+                item.errorMessage = nil
+                item.isUploading = false
+            }
+        } catch {
+            guard !Task.isCancelled,
+                  uploadGeneration == myUploadGen,
+                  store.connection.activeServerKey == targetServerKey else {
+                return
+            }
+            store.composer.updateStagedFile(id: id, inDraftKey: targetDraftKey) { item in
+                item.isUploading = false
+                item.errorMessage = error.localizedDescription
+            }
+            store.showToast("文件上传失败：\(error.localizedDescription)")
+        }
+    }
+
+    private static func mimeType(forExtension ext: String) -> String {
+        guard !ext.isEmpty else { return "application/octet-stream" }
+        if let ut = UTType(filenameExtension: ext), let mime = ut.preferredMIMEType, !mime.isEmpty {
+            return mime
+        }
+        switch ext {
+        case "pptx": return "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        case "ppt": return "application/vnd.ms-powerpoint"
+        case "docx": return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        case "doc": return "application/msword"
+        case "xlsx": return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        case "xls": return "application/vnd.ms-excel"
+        case "pdf": return "application/pdf"
+        case "md", "markdown": return "text/markdown"
+        case "csv": return "text/csv"
+        case "json": return "application/json"
+        case "zip": return "application/zip"
+        default: return "application/octet-stream"
         }
     }
 

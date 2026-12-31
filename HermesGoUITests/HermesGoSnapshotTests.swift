@@ -27,6 +27,7 @@ final class HermesGoSnapshotTests: XCTestCase {
         XCTAssertTrue(app.buttons["composer_voice_button"].exists, "On-device voice button should render in composer")
         XCTAssertTrue(app.buttons["message_branch_m-2"].exists, "Per-message branch button should render in assistant footer")
         XCTAssertTrue(app.buttons["message_bookmark_m-2"].exists, "Message bookmark button should render in assistant footer")
+        XCTAssertTrue(app.buttons["message_select_text_m-2"].exists, "Free text selection ('字') button should render in assistant footer")
         XCTAssertFalse(app.buttons["scroll_to_bottom_button"].exists)
         capture("01_chat_dark_typography")
 

@@ -208,6 +208,82 @@ public struct StagedImageAttachment: Identifiable, Equatable {
     }
 }
 
+public struct StagedFileAttachment: Identifiable, Equatable {
+    public let id: UUID
+    public var filename: String
+    public var fileSize: Int
+    public var mimeType: String
+    public var localFileURL: URL?
+    public var serverPath: String?
+    public var stagedUploadJSON: String?
+    public var isUploading: Bool
+    public var errorMessage: String?
+    public var serverId: String?
+    public var draftKey: String?
+
+    public init(
+        id: UUID = UUID(),
+        filename: String,
+        fileSize: Int = 0,
+        mimeType: String = "application/octet-stream",
+        localFileURL: URL? = nil,
+        serverPath: String? = nil,
+        stagedUploadJSON: String? = nil,
+        isUploading: Bool = true,
+        errorMessage: String? = nil,
+        serverId: String? = nil,
+        draftKey: String? = nil
+    ) {
+        self.id = id
+        self.filename = filename
+        self.fileSize = fileSize
+        self.mimeType = mimeType
+        self.localFileURL = localFileURL
+        self.serverPath = serverPath
+        self.stagedUploadJSON = stagedUploadJSON
+        self.isUploading = isUploading
+        self.errorMessage = errorMessage
+        self.serverId = serverId
+        self.draftKey = draftKey
+    }
+
+    public var formattedSize: String {
+        guard fileSize > 0 else { return "" }
+        if fileSize >= 1024 * 1024 {
+            return String(format: "%.1f MB", Double(fileSize) / (1024.0 * 1024.0))
+        } else if fileSize >= 1024 {
+            return "\(max(1, fileSize / 1024)) KB"
+        }
+        return "\(fileSize) B"
+    }
+}
+
+public struct FileUploadResult: Equatable, Sendable {
+    public let path: String
+    public let size: Int
+    public let stagedUploadJSON: String?
+
+    public init(path: String, size: Int, stagedUploadJSON: String? = nil) {
+        self.path = path
+        self.size = size
+        self.stagedUploadJSON = stagedUploadJSON
+    }
+}
+
+public struct FileAttachResult: Equatable, Sendable {
+    public let path: String
+    public let refPath: String
+    public let refText: String
+    public let name: String
+
+    public init(path: String, refPath: String, refText: String, name: String) {
+        self.path = path
+        self.refPath = refPath
+        self.refText = refText
+        self.name = name
+    }
+}
+
 public struct ChatImageItem: Identifiable, Equatable, Codable {
     public let id: String
     public let diskCacheKey: String?

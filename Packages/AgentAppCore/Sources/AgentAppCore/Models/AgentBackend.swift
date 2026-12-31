@@ -243,6 +243,14 @@ public protocol AgentBackend: AnyObject {
     func executeSlashCommand(runtimeSessionId: String, command: String, profileName: String?) async throws -> String
 
     func uploadImage(data: Data, filename: String, mimeType: String) async throws -> String
+    func uploadFile(data: Data, filename: String, mimeType: String) async throws -> FileUploadResult
+    func attachFileToSession(
+        runtimeSessionId: String,
+        serverPath: String?,
+        stagedUploadJSON: String?,
+        filename: String,
+        profileName: String?
+    ) async throws -> FileAttachResult
     func fetchImageData(from urlString: String, sessionId: String?) async throws -> Data
 
     func fetchModelOptions(refresh: Bool) async throws -> ModelOptionsResponse
@@ -278,6 +286,29 @@ public extension AgentBackend {
     }
 
     func setRealtimePingPreferred(_ preferred: Bool) {}
+
+    func uploadFile(data: Data, filename: String, mimeType: String) async throws -> FileUploadResult {
+        throw AgentBackendError.unsupported("当前后端暂不支持上传文件")
+    }
+
+    func attachFileToSession(
+        runtimeSessionId: String,
+        serverPath: String?,
+        stagedUploadJSON: String?,
+        filename: String,
+        profileName: String?
+    ) async throws -> FileAttachResult {
+        guard let path = serverPath, !path.isEmpty else {
+            throw AgentBackendError.unsupported("当前后端暂不支持挂载文件")
+        }
+        let quoted = path.contains(where: { $0.isWhitespace }) ? "\"\(path)\"" : path
+        return FileAttachResult(
+            path: path,
+            refPath: path,
+            refText: "@file:\(quoted)",
+            name: filename
+        )
+    }
 }
 
 // MARK: - Multi-Agent Backend Registry

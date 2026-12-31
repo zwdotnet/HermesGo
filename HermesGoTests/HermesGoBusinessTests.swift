@@ -1130,6 +1130,134 @@ final class HermesGoBusinessTests: XCTestCase {
         XCTAssertEqual(msg4Queued.sendStatus, .queued, "When another device is genuinely running a turn, authoritative pending snapshot MUST promote our waiting turn to queued")
         XCTAssertEqual(msg4Queued.canEditQueued, true)
         XCTAssertEqual(msg4Queued.canCancelQueued, true)
+
+        // Case E: Pending snapshot omitting `input_id`/`submission_id` arriving before `prompt.submit` returns `admission_id`
+        // MUST bind to the existing local user bubble instead of synthesizing a duplicate bubble
+        mockBackend.onEvent?("message.complete", "rt-live", 5, ["text": "回复四"])
+        mockBackend.onEvent?("session.info", "rt-live", 5, ["running": false, "pending": [] as [[String: Any]]])
+        try? await Task.sleep(nanoseconds: 30_000_000)
+
+        let dupGate = mockBackend.armSubmitGate()
+        mockBackend.submitResponses = [
+            PromptSubmitResult(status: "queued", admissionId: "adm-no-input-id", admissionIdKind: .admission, revision: 6, executionGeneration: 6)
+        ]
+        store.composer.setComposerTextSilently("检查是否重复气泡")
+        let dupSendTask = Task { await store.sendCurrentMessage() }
+        await dupGate.waitUntilArrived()
+
+        // Server pushes `session.info` with ONLY `admission_id` + `text` (no `input_id` / `submission_id`)
+        mockBackend.onEvent?("session.info", "rt-live", 6, [
+            "running": true,
+            "pending": [
+                ["admission_id": "adm-other", "status": "started", "text": "旧任务", "controls": [] as [String]],
+                ["admission_id": "adm-no-input-id", "status": "queued", "text": "检查是否重复气泡", "controls": ["replace"]]
+            ]
+        ])
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        dupGate.release(())
+        await dupSendTask.value
+
+        let matchedBubbles = store.timeline.messages.filter { $0.role == .user && $0.text == "检查是否重复气泡" }
+        XCTAssertEqual(matchedBubbles.count, 1, "Pending snapshot lacking input_id must NEVER append a duplicate user bubble")
+        XCTAssertEqual(matchedBubbles.first?.admissionId, "adm-no-input-id")
+    }
+
+    // MARK: - Parenthesized File Links, Direct Download Filename & Composer File Attachments
+
+    func testFileLinkWithParenthesesAndBracketsParsesCompletely() throws {
+        let previousBuilder = LinkResolver.fileDownloadURLBuilder
+        LinkResolver.fileDownloadURLBuilder = { fsPath, context in
+            HermesBackend.buildHermesDownloadURL(fsPath: fsPath, context: context)
+        }
+        defer { LinkResolver.fileDownloadURLBuilder = previousBuilder }
+
+        let ctx = LinkContext(
+            baseURL: URL(string: "http://192.168.1.10:9120"),
+            profileName: "default",
+            sessionId: "sess-ppt"
+        )
+        let fullPath = "/vol1/1000/download/2027元旦_实小一(6)班_班级联欢会_毛玻璃版.pptx"
+        let md = """
+        已修改完成，保存到原来的 `download` 目录。
+
+        MEDIA:\(fullPath)
+        """
+
+        // 1. Standalone MEDIA: line parses as a dedicated `.fileAttachment` block carrying the complete path
+        let blocks = MarkdownParser.parse(md)
+        let fileBlock = blocks.first { block in
+            if case .fileAttachment = block { return true }
+            return false
+        }
+        if case .fileAttachment(_, let rawRef, let extractedPath) = fileBlock {
+            XCTAssertEqual(rawRef, "MEDIA:\(fullPath)")
+            XCTAssertEqual(extractedPath, fullPath)
+        } else {
+            XCTFail("Expected standalone MEDIA:.pptx line to parse into .fileAttachment block")
+        }
+
+        // 2. Inline bare MEDIA: link with `(6)` and `[终稿]` keeps the entire filename linked (never chopped at `(`)
+        let inlineLine = "下载链接：MEDIA:\(fullPath) 请查收"
+        let attr = try XCTUnwrap(MarkdownParser.parseInlineAttributed(inlineLine, linkContext: ctx))
+        let linkedRuns = attr.runs.filter { $0.link != nil }
+        XCTAssertEqual(linkedRuns.count, 1)
+        let linkedText = String(attr[linkedRuns[0].range].characters)
+        XCTAssertEqual(linkedText, "MEDIA:\(fullPath)")
+        let linkedURL = try XCTUnwrap(linkedRuns[0].link)
+        let comps = try XCTUnwrap(URLComponents(url: linkedURL, resolvingAgainstBaseURL: false))
+        XCTAssertEqual(comps.queryItems?.first(where: { $0.name == "path" })?.value, fullPath)
+
+        // 3. Markdown link `[label](MEDIA:/...(6)...pptx)` preserves balanced parentheses
+        let mdLink = MarkdownParser.normalizeMarkdownLinks("[下载PPT](MEDIA:\(fullPath))", linkContext: ctx)
+        XCTAssertTrue(mdLink.contains("/api/fs/download?"))
+        XCTAssertTrue(mdLink.contains(".pptx"))
+
+        // 4. RFC 5987 Content-Disposition decoding preserves Chinese filename with parentheses
+        let decodedName = InAppBrowserController.extractFilenameFromContentDisposition(
+            "attachment; filename*=UTF-8''2027%E5%85%83%E6%97%A6_%E5%AE%9E%E5%B0%8F%E4%B8%80%286%29%E7%8F%AD.pptx"
+        )
+        XCTAssertEqual(decodedName, "2027元旦_实小一(6)班.pptx")
+    }
+
+    @MainActor
+    func testComposerFileUploadStagesAttachesAndSubmitsFileRef() async throws {
+        let mockBackend = ControlledMockBackend()
+        let registry = AgentBackendRegistry()
+        registry.register(.hermes, isDefault: true) { mockBackend }
+        let store = AppStore(demoMode: false, backendRegistry: registry, initialBackend: mockBackend)
+
+        let server = ServerProfile(name: "NAS", baseURLString: "http://192.168.1.62:9120", authMode: .none)
+        let tempDir = FileManager.default.temporaryDirectory
+        let sampleFileURL = tempDir.appendingPathComponent("abcd1234_季度汇报(6).pptx")
+        try Data("fake-pptx-bytes".utf8).write(to: sampleFileURL)
+        defer {
+            try? FileManager.default.removeItem(at: sampleFileURL)
+            store.deleteServer(server)
+            LocalCacheDatabase.shared.deleteServer(serverId: server.id.uuidString)
+            LocalDraftOutboxStore.shared.removeAllOutboxEntries(forServer: server.id)
+            LocalCacheDatabase.shared.flushSync()
+        }
+
+        store.connection.upsertServer(server, secret: "")
+        await store.connect(to: server, userInitiated: true)
+        store.sessionList.selectedSessionId = "sess-file"
+        store.timeline.activeRuntimeSessionId = "rt-file"
+
+        await store.uploadFiles(from: [sampleFileURL])
+        XCTAssertEqual(store.composer.stagedFiles.count, 1)
+        XCTAssertEqual(store.composer.stagedFiles.first?.filename, "季度汇报(6).pptx")
+        XCTAssertEqual(store.composer.stagedFiles.first?.isUploading, false)
+        XCTAssertNotNil(store.composer.stagedFiles.first?.serverPath)
+        XCTAssertTrue(store.composer.canSendCurrentDraft)
+
+        store.composer.setComposerTextSilently("请把第3页改成毛玻璃")
+        await store.sendCurrentMessage()
+
+        XCTAssertTrue(store.composer.stagedFiles.isEmpty)
+        XCTAssertEqual(mockBackend.uploadedFiles.count, 1)
+        XCTAssertEqual(mockBackend.uploadedFiles.first?.filename, "季度汇报(6).pptx")
+        XCTAssertEqual(mockBackend.attachedFiles.count, 1)
+        XCTAssertEqual(mockBackend.submittedPrompts.last?.text, "@file:uploads/季度汇报(6).pptx\n请把第3页改成毛玻璃")
     }
 }
 
@@ -1299,6 +1427,8 @@ final class ControlledMockBackend: AgentBackend {
     var shouldFailReplaceOnce: Bool = false
     var replacedQueuedCalls: [(admissionId: String?, kind: QueuedPromptIdKind?, replacementSubmissionId: String, newText: String)] = []
     var cancelledQueuedCalls: [(admissionId: String?, kind: QueuedPromptIdKind?, submissionId: String?)] = []
+    var uploadedFiles: [(filename: String, mimeType: String, size: Int)] = []
+    var attachedFiles: [(runtimeSessionId: String, filename: String, serverPath: String?, stagedUploadJSON: String?)] = []
 
     private func withGateLock<T>(_ body: () throws -> T) rethrows -> T {
         gateLock.lock()
@@ -1455,6 +1585,29 @@ final class ControlledMockBackend: AgentBackend {
     func interruptSession(runtimeSessionId: String, executionGeneration: Int, profileName: String?) async throws -> Int? { executionGeneration + 1 }
     func executeSlashCommand(runtimeSessionId: String, command: String, profileName: String?) async throws -> String { "ok" }
     func uploadImage(data: Data, filename: String, mimeType: String) async throws -> String { "/tmp/\(filename)" }
+    func uploadFile(data: Data, filename: String, mimeType: String) async throws -> FileUploadResult {
+        uploadedFiles.append((filename: filename, mimeType: mimeType, size: data.count))
+        return FileUploadResult(
+            path: "/srv/uploads/\(filename)",
+            size: data.count,
+            stagedUploadJSON: #"{"path":"/srv/uploads/\#(filename)","profile_home":"/srv"}"#
+        )
+    }
+    func attachFileToSession(
+        runtimeSessionId: String,
+        serverPath: String?,
+        stagedUploadJSON: String?,
+        filename: String,
+        profileName: String?
+    ) async throws -> FileAttachResult {
+        attachedFiles.append((runtimeSessionId: runtimeSessionId, filename: filename, serverPath: serverPath, stagedUploadJSON: stagedUploadJSON))
+        return FileAttachResult(
+            path: serverPath ?? "/srv/uploads/\(filename)",
+            refPath: "uploads/\(filename)",
+            refText: "@file:uploads/\(filename)",
+            name: filename
+        )
+    }
     func fetchImageData(from urlString: String, sessionId: String?) async throws -> Data { Data() }
     func fetchModelOptions(refresh: Bool) async throws -> ModelOptionsResponse { ModelOptionsResponse(providers: []) }
     func fetchUIPreferences() async throws -> UIPreferencesModelConfig {

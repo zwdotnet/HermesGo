@@ -575,7 +575,9 @@ struct MarkdownRendererView: View, Equatable {
         let linkColor = UIColor(theme.accent)
 
         let out = NSMutableAttributedString()
-        if raw.contains("://") || raw.localizedCaseInsensitiveContains("MEDIA:/") {
+        if raw.contains("://")
+            || raw.localizedCaseInsensitiveContains("MEDIA:/")
+            || raw.localizedCaseInsensitiveContains("@file:") {
             var attr = AttributedString(raw)
             MarkdownParser.applyBareURLDetection(&attr, linkContext: linkContext)
             for run in attr.runs {
@@ -629,7 +631,7 @@ struct MarkdownRendererView: View, Equatable {
             if prev.isList { base = 10 }
             else if case .heading = prev { base = 10 }
             else { base = 12 }
-        case .codeBlock, .table, .image:
+        case .codeBlock, .table, .image, .fileAttachment:
             if case .heading = prev { base = 10 }
             else { base = 14 }
         case .blockquote:
@@ -646,6 +648,8 @@ struct MarkdownRendererView: View, Equatable {
             } else if case .codeBlock = prev {
                 base = 14
             } else if case .image = prev {
+                base = 12
+            } else if case .fileAttachment = prev {
                 base = 12
             } else {
                 base = 14
@@ -770,6 +774,9 @@ struct MarkdownRendererView: View, Equatable {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
+        case .fileAttachment(_, let rawRef, let filePath):
+            fileAttachmentCardView(rawRef: rawRef, filePath: filePath)
+
         case .codeBlock(let id, let language, let code):
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
@@ -867,6 +874,111 @@ struct MarkdownRendererView: View, Equatable {
                 .fill(theme.divider)
                 .frame(height: 0.8)
                 .frame(maxWidth: .infinity)
+        }
+    }
+
+    private func fileAttachmentCardView(rawRef: String, filePath: String) -> some View {
+        let nsPath = filePath as NSString
+        let filename = nsPath.lastPathComponent.isEmpty ? filePath : nsPath.lastPathComponent
+        let dirPath = nsPath.deletingLastPathComponent
+        let ext = nsPath.pathExtension.lowercased()
+        let (iconName, badgeColor) = Self.fileIconAndColor(forExtension: ext, accent: theme.accent)
+
+        return Button {
+            Haptic.light()
+            if let resolved = LinkResolver.resolve(rawRef, context: linkContext) {
+                onOpenURL?(resolved)
+            }
+        } label: {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(badgeColor.opacity(theme.isDark ? 0.18 : 0.12))
+                    Image(systemName: iconName)
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundColor(badgeColor)
+                }
+                .frame(width: 40, height: 40)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(filename)
+                        .font(theme.font(14.5, weight: .semibold, scalable: false))
+                        .foregroundColor(theme.textPrimary)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(spacing: 6) {
+                        if !ext.isEmpty {
+                            Text(ext.uppercased())
+                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                .foregroundColor(badgeColor)
+                        }
+                        if !dirPath.isEmpty && dirPath != "." && dirPath != "/" {
+                            Text(dirPath)
+                                .font(.system(size: 11.5))
+                                .foregroundColor(theme.textTertiary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+                }
+
+                Spacer(minLength: 6)
+
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.system(size: 22))
+                    .foregroundColor(theme.accent)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(theme.surface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(theme.border, lineWidth: 0.8)
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(PressScaleButtonStyle(pressedScale: 0.985))
+        .contextMenu {
+            Button {
+                if let resolved = LinkResolver.resolve(rawRef, context: linkContext) {
+                    onOpenURL?(resolved)
+                }
+            } label: {
+                Label("下载文件", systemImage: "arrow.down.circle")
+            }
+            Button {
+                UIPasteboard.general.string = filePath
+            } label: {
+                Label("复制路径", systemImage: "doc.on.doc")
+            }
+        }
+    }
+
+    private static func fileIconAndColor(forExtension ext: String, accent: Color) -> (String, Color) {
+        switch ext {
+        case "ppt", "pptx", "key":
+            return ("rectangle.on.rectangle.angled", Color(hex: 0xF97316))
+        case "pdf":
+            return ("doc.richtext.fill", Color(hex: 0xEF4444))
+        case "doc", "docx", "pages", "rtf":
+            return ("doc.text.fill", Color(hex: 0x3B82F6))
+        case "xls", "xlsx", "csv", "numbers":
+            return ("tablecells.fill", Color(hex: 0x10B981))
+        case "zip", "tar", "gz", "tgz", "7z", "rar":
+            return ("doc.zipper", Color(hex: 0x8B5CF6))
+        case "mp3", "wav", "m4a", "aac", "ogg", "flac":
+            return ("waveform", Color(hex: 0xEC4899))
+        case "mp4", "mov", "mkv", "webm", "avi":
+            return ("film.fill", Color(hex: 0x6366F1))
+        case "md", "txt", "json", "yaml", "yml", "xml", "log", "py", "swift", "js", "ts", "sh":
+            return ("doc.plaintext.fill", accent)
+        default:
+            return ("doc.fill", accent)
         }
     }
 
