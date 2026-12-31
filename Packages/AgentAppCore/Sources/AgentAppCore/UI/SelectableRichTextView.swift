@@ -170,7 +170,7 @@ private final class InlineCodePillLayoutManager: NSLayoutManager {
                 guard segGlyphRange.length > 0 else { return }
 
                 // Skip empty fragments consisting solely of narrow no-break spaces (U+202F)
-                let segCharRange = self.characterRange(forGlyphRange: segGlyphRange, actualCharacterRange: nil)
+                let segCharRange = self.characterRange(forGlyphRange: segGlyphRange, actualGlyphRange: nil)
                 guard segCharRange.location != NSNotFound, NSMaxRange(segCharRange) <= nsText.length else { return }
                 let segStr = nsText.substring(with: segCharRange)
                 if segStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
