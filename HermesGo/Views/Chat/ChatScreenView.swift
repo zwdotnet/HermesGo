@@ -386,6 +386,13 @@ private struct ChatTopBarView: View {
                         Label("导出 Markdown", systemImage: "square.and.arrow.up")
                     }
                     if let session = sessionList.selectedSession {
+                        let isFollowed = sessionList.isPinned(session)
+                        Button {
+                            Haptic.selection()
+                            store.toggleFollowSession(session, showToast: true)
+                        } label: {
+                            Label(isFollowed ? "取消关注会话" : "关注当前会话", systemImage: isFollowed ? "pin.slash" : "pin")
+                        }
                         Divider()
                         Button(role: .destructive) {
                             onRequestDeleteSession(session)

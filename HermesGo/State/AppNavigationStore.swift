@@ -22,6 +22,7 @@ enum RootSheetDestination: Identifiable, Equatable {
     case cron
     case networkReport
     case bookmarks
+    case followedSessions
     case browser(BrowserLaunchRequest)
     case filePreview(DownloadedFilePayload)
 
@@ -37,6 +38,8 @@ enum RootSheetDestination: Identifiable, Equatable {
             return "networkReport"
         case .bookmarks:
             return "bookmarks"
+        case .followedSessions:
+            return "followedSessions"
         case .browser(let req):
             return "browser-\(req.id.uuidString)"
         case .filePreview(let file):
@@ -177,6 +180,20 @@ final class AppNavigationStore: ObservableObject {
                 presentSheet(.bookmarks)
             } else {
                 dismissSheetIfMatching { if case .bookmarks = $0 { return true } else { return false } }
+            }
+        }
+    }
+
+    var isFollowedSessionsPresented: Bool {
+        get {
+            if case .followedSessions = activeSheet { return true }
+            return false
+        }
+        set {
+            if newValue {
+                presentSheet(.followedSessions)
+            } else {
+                dismissSheetIfMatching { if case .followedSessions = $0 { return true } else { return false } }
             }
         }
     }

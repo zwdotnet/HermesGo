@@ -107,6 +107,7 @@ final class AppStore: ObservableObject {
         timeline.onStreamingChanged = { [weak self] streaming in
             guard let self = self else { return }
             self.composer.isTurnStreaming = streaming
+            self.sessionList.isCurrentSessionStreaming = streaming
             self.syncRealtimePingPreference()
         }
 
@@ -360,6 +361,15 @@ final class AppStore: ObservableObject {
 
     func openBookmarkedSession(_ record: BookmarkedMessageRecord) async {
         await sessionCoordinator.openBookmarkedSession(record)
+    }
+
+    @discardableResult
+    func toggleFollowSession(_ session: SessionSummary, showToast: Bool = false) -> Bool {
+        let nowFollowed = sessionList.togglePin(session)
+        if showToast {
+            self.showToast(nowFollowed ? "已关注会话" : "已取消关注", duration: 1.8)
+        }
+        return nowFollowed
     }
 
     func updateReadingPosition(isPinnedToBottom: Bool, anchorMessageId: String?) {

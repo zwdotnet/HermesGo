@@ -307,8 +307,7 @@ final class StreamEventEngine {
                 if !isCurrent {
                     turnStartTimes.removeValue(forKey: sid)
                     if type == "message.complete" {
-                        store.sessionList.unreadSessionIds.insert(sid)
-                        store.sessionList.locallyReadSessionAt.removeValue(forKey: sid)
+                        store.sessionList.markSessionUnread(sid)
                         if store.isInBackground && store.preferences.backgroundNotificationsEnabled {
                             let title = store.sessionList.sessions.first(where: { $0.id == sid })?.displayTitle ?? "后台会话"
                             let preview = (payload["text"] as? String) ?? ""

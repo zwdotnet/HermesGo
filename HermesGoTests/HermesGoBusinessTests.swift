@@ -1401,6 +1401,97 @@ final class HermesGoBusinessTests: XCTestCase {
         let afterStaleIds = Set(store.sessionList.groupedWorkspaces.flatMap { $0.items.map(\.id) })
         XCTAssertFalse(afterStaleIds.contains("stale-sub"))
     }
+
+    // MARK: - Followed Sessions (关注会话) Aggregation, Priority, Unpin Override & Isolation
+
+    @MainActor
+    func testFollowedSessionsPriorityRulesUnpinOverrideAndSubagentExclusion() {
+        let store = SessionListStore()
+        store.isDemoMode = true
+        store.activeServerKey = "srv-follow-1"
+        store.pinnedSessionIds = []
+        store.unpinnedSessionIds = []
+        store.runningSessionIds = []
+        store.unreadSessionIds = []
+        store.locallyReadSessionAt = [:]
+        store.followRunningSessions = true
+        store.followUnreadSessions = true
+
+        store.sessions = [
+            SessionSummary(id: "s-pinned-server", title: "服务端置顶", lastActive: 500, cwd: "/work/a/app", pinned: true),
+            SessionSummary(id: "s-running", title: "正在执行", lastActive: 400, cwd: "/work/b/app", running: true),
+            SessionSummary(id: "s-unread", title: "未读完成", lastActive: 600, cwd: "/work/c/ops", unread: true),
+            SessionSummary(id: "s-idle", title: "普通空闲", lastActive: 900, cwd: "/work/c/ops"),
+            SessionSummary(id: "s-archived", title: "已归档置顶", lastActive: 950, cwd: "/work/c/ops", pinned: true, archived: true),
+            SessionSummary(id: "s-subagent", title: "子代理运行中", source: "subagent", lastActive: 999, cwd: "/work/c/ops", pinned: true, unread: true, running: true)
+        ]
+
+        // 1. Priority order: running -> unread -> pinned; archived & subagent MUST be excluded; disambiguated workspace names preserved
+        XCTAssertEqual(store.followedSessions.map(\.id), ["s-running", "s-unread", "s-pinned-server"])
+        XCTAssertEqual(store.followedSessions[0].workspaceName, "b/app")
+        XCTAssertEqual(store.followedSessions[1].workspaceName, "ops")
+        XCTAssertEqual(store.followedSessions[2].workspaceName, "a/app")
+        XCTAssertEqual(store.followedRunningCount, 1)
+        XCTAssertEqual(store.followedUnreadCount, 1)
+
+        // 2. Unpinning a server-marked `pinned: true` session MUST remove it and survive simulated remote refresh
+        let pinnedSummary = store.sessions.first(where: { $0.id == "s-pinned-server" })!
+        XCTAssertTrue(store.isPinned(pinnedSummary))
+        XCTAssertFalse(store.togglePin(pinnedSummary))
+        XCTAssertFalse(store.isPinned(pinnedSummary))
+        XCTAssertEqual(store.followedSessions.map(\.id), ["s-running", "s-unread"])
+
+        // Simulate `/api/sessions` returning `pinned: true` again on refresh
+        store.sessions = store.sessions.map { s in
+            guard s.id == "s-pinned-server" else { return s }
+            var copy = s
+            copy.pinned = true
+            return copy
+        }
+        XCTAssertFalse(store.followedSessions.contains(where: { $0.id == "s-pinned-server" }))
+
+        // Re-pinning clears the unpin override cleanly
+        XCTAssertTrue(store.togglePin(pinnedSummary))
+        XCTAssertTrue(store.followedSessions.contains(where: { $0.id == "s-pinned-server" }))
+
+        // 3. Auto-follow rule toggles filter running & unread while keeping manual pins
+        store.followRunningSessions = false
+        XCTAssertEqual(store.followedSessions.map(\.id), ["s-unread", "s-pinned-server"])
+        store.followUnreadSessions = false
+        XCTAssertEqual(store.followedSessions.map(\.id), ["s-pinned-server"])
+        store.followRunningSessions = true
+        store.followUnreadSessions = true
+        XCTAssertEqual(store.followedSessions.map(\.id), ["s-running", "s-unread", "s-pinned-server"])
+
+        // 4. Mark all followed unread as read removes unread-only item; markSessionUnread restores it cleanly
+        store.markAllFollowedUnreadAsRead()
+        XCTAssertEqual(store.followedUnreadCount, 0)
+        XCTAssertEqual(store.followedSessions.map(\.id), ["s-running", "s-pinned-server"])
+
+        store.markSessionUnread("s-unread")
+        XCTAssertEqual(store.followedUnreadCount, 1)
+        XCTAssertTrue(store.followedSessions.contains(where: { $0.id == "s-unread" && $0.isUnread }))
+
+        // 5. Current session streaming mirrors into followedSessions without manual pin
+        store.selectedSessionId = "s-idle"
+        store.isCurrentSessionStreaming = true
+        XCTAssertTrue(store.followedSessions.contains(where: { $0.id == "s-idle" && $0.isRunning }))
+        store.isCurrentSessionStreaming = false
+        XCTAssertFalse(store.followedSessions.contains(where: { $0.id == "s-idle" }))
+
+        // 6. Cleanup on session removal purges pin/running/unread state
+        store.sessions.removeAll(where: { $0.id == "s-pinned-server" })
+        store.cleanupRemovedSession(id: "s-pinned-server")
+        XCTAssertFalse(store.followedSessions.contains(where: { $0.id == "s-pinned-server" }))
+
+        // 7. Navigation sheet state machine supports `.followedSessions` cleanly
+        let nav = AppNavigationStore()
+        nav.isFollowedSessionsPresented = true
+        XCTAssertEqual(nav.activeSheet, .followedSessions)
+        XCTAssertTrue(nav.isFollowedSessionsPresented)
+        nav.isFollowedSessionsPresented = false
+        XCTAssertNil(nav.activeSheet)
+    }
 }
 
 // MARK: - Test Doubles for HTTP Origin Auditing & Controlled Backend Timing

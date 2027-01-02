@@ -10,14 +10,37 @@ struct WorkspaceSessionGroup: Identifiable, Equatable {
     var id: String { groupKey }
 }
 
-/// Isolated sidebar session list, workspace grouping, search, pin/unread/running status domain.
-/// Precomputes `groupedWorkspaces` on mutation so SwiftUI view bodies never re-sort up to 100+ sessions per frame.
+struct FollowedSessionEntry: Identifiable, Equatable {
+    let session: SessionSummary
+    let workspaceName: String
+    let isRunning: Bool
+    let isUnread: Bool
+    let isPinned: Bool
+
+    var id: String { session.id }
+}
+
+struct SessionWorkspaceItem: Identifiable, Equatable {
+    let session: SessionSummary
+    let workspaceName: String
+
+    var id: String { session.id }
+}
+
+/// Isolated sidebar session list, workspace grouping, search, pin/unread/running & followed sessions domain.
+/// Precomputes `groupedWorkspaces` and `followedSessions` on mutation so SwiftUI view bodies never re-sort up to 100+ sessions per frame.
 @MainActor
 final class SessionListStore: ObservableObject {
     private enum Keys {
         static let pinnedIds = "hermesgo.pinnedIds.v1"
+        static let unpinnedIds = "hermesgo.unpinnedIds.v1"
         static let readSessionTimestamps = "hermesgo.readSessionTs.v1"
+        static let followedCollapsed = "hermesgo.followedCollapsed.v1"
+        static let followRunningSessions = "hermesgo.followRunning.v1"
+        static let followUnreadSessions = "hermesgo.followUnread.v1"
     }
+
+    private var isHydrating = false
 
     @Published var sessions: [SessionSummary] = [] {
         didSet { rebuildDerivedGroups() }
@@ -27,7 +50,13 @@ final class SessionListStore: ObservableObject {
     }
     @Published var workspaces: [WorkspaceOption] = []
     @Published var defaultWorkspaceCwd: String = ""
-    @Published var selectedSessionId: String?
+    @Published var selectedSessionId: String? {
+        didSet {
+            if oldValue != selectedSessionId {
+                rebuildFollowedSessions()
+            }
+        }
+    }
     @Published var isLoadingSessions: Bool = false
     @Published var isLoadingMoreSessions: Bool = false
     @Published var hasMoreActiveSessions: Bool = false
@@ -39,10 +68,48 @@ final class SessionListStore: ObservableObject {
     @Published var pinnedSessionIds: Set<String> = [] {
         didSet { rebuildDerivedGroups() }
     }
-    @Published var runningSessionIds: Set<String> = []
-    @Published var unreadSessionIds: Set<String> = []
+    @Published var runningSessionIds: Set<String> = [] {
+        didSet {
+            if oldValue != runningSessionIds {
+                rebuildFollowedSessions()
+            }
+        }
+    }
+    @Published var unreadSessionIds: Set<String> = [] {
+        didSet {
+            if oldValue != unreadSessionIds {
+                rebuildFollowedSessions()
+            }
+        }
+    }
     @Published var expandedWorkspaces: Set<String> = []
     @Published var fullyExpandedWorkspaceFolders: Set<String> = []
+    @Published var isFollowedSectionCollapsed: Bool = false {
+        didSet {
+            guard !isHydrating, !isDemoMode, oldValue != isFollowedSectionCollapsed else { return }
+            UserDefaults.standard.set(isFollowedSectionCollapsed, forKey: Keys.followedCollapsed)
+        }
+    }
+    @Published var followRunningSessions: Bool = true {
+        didSet {
+            if !isHydrating, !isDemoMode, oldValue != followRunningSessions {
+                UserDefaults.standard.set(followRunningSessions, forKey: Keys.followRunningSessions)
+            }
+            if oldValue != followRunningSessions {
+                rebuildFollowedSessions()
+            }
+        }
+    }
+    @Published var followUnreadSessions: Bool = true {
+        didSet {
+            if !isHydrating, !isDemoMode, oldValue != followUnreadSessions {
+                UserDefaults.standard.set(followUnreadSessions, forKey: Keys.followUnreadSessions)
+            }
+            if oldValue != followUnreadSessions {
+                rebuildFollowedSessions()
+            }
+        }
+    }
 
     /// Active tab mirrored from `AppNavigationStore` so `groupedWorkspaces` stays memoized.
     var activeTab: SidebarTab = .active {
@@ -53,7 +120,17 @@ final class SessionListStore: ObservableObject {
         }
     }
 
+    /// Mirrored streaming state of the currently open session (flips only on turn start/end, never on 33ms deltas).
+    var isCurrentSessionStreaming: Bool = false {
+        didSet {
+            if oldValue != isCurrentSessionStreaming {
+                rebuildFollowedSessions()
+            }
+        }
+    }
+
     @Published private(set) var groupedWorkspaces: [WorkspaceSessionGroup] = []
+    @Published private(set) var followedSessions: [FollowedSessionEntry] = []
 
     var activeServerKey: String = "default" {
         didSet {
@@ -62,6 +139,7 @@ final class SessionListStore: ObservableObject {
             }
         }
     }
+    var unpinnedSessionIds: Set<String> = []
     var locallyReadSessionAt: [String: Double] = [:]
     var isDemoMode: Bool = false
 
@@ -74,13 +152,35 @@ final class SessionListStore: ObservableObject {
         return sessions.first(where: { $0.id == id }) ?? archivedSessions.first(where: { $0.id == id })
     }
 
+    var followedUnreadCount: Int {
+        followedSessions.reduce(0) { $0 + ($1.isUnread ? 1 : 0) }
+    }
+
+    var followedRunningCount: Int {
+        followedSessions.reduce(0) { $0 + ($1.isRunning ? 1 : 0) }
+    }
+
     init() {
+        isHydrating = true
+        defer { isHydrating = false }
         let defaults = UserDefaults.standard
         if let pins = defaults.array(forKey: Keys.pinnedIds) as? [String] {
             pinnedSessionIds = Set(pins)
         }
+        if let unpins = defaults.array(forKey: Keys.unpinnedIds) as? [String] {
+            unpinnedSessionIds = Set(unpins)
+        }
         if let readMap = defaults.dictionary(forKey: Keys.readSessionTimestamps) as? [String: Double] {
             locallyReadSessionAt = readMap
+        }
+        if defaults.object(forKey: Keys.followedCollapsed) != nil {
+            isFollowedSectionCollapsed = defaults.bool(forKey: Keys.followedCollapsed)
+        }
+        if defaults.object(forKey: Keys.followRunningSessions) != nil {
+            followRunningSessions = defaults.bool(forKey: Keys.followRunningSessions)
+        }
+        if defaults.object(forKey: Keys.followUnreadSessions) != nil {
+            followUnreadSessions = defaults.bool(forKey: Keys.followUnreadSessions)
         }
     }
 
@@ -214,6 +314,84 @@ final class SessionListStore: ObservableObject {
         if groupedWorkspaces != next {
             groupedWorkspaces = next
         }
+        rebuildFollowedSessions()
+    }
+
+    private func disambiguatedWorkspaceNamesForActiveSessions(_ activeSessions: [SessionSummary]) -> [String: String] {
+        var order: [String] = []
+        var cwdsByKey: [String: String] = [:]
+        for s in activeSessions {
+            let key = Self.normalizedWorkspaceGroupKey(for: s.cwd)
+            if cwdsByKey[key] == nil {
+                order.append(key)
+                cwdsByKey[key] = (key == "__default__") ? "" : key
+            }
+        }
+        return Self.disambiguatedWorkspaceNames(for: order, rawCwdsByKey: cwdsByKey)
+    }
+
+    func rebuildFollowedSessions() {
+        let activePool = sessions.filter { !$0.isSubagentSession && $0.archived != true }
+        guard !activePool.isEmpty else {
+            if !followedSessions.isEmpty {
+                followedSessions = []
+            }
+            return
+        }
+        let wsNames = disambiguatedWorkspaceNamesForActiveSessions(activePool)
+        var entries: [FollowedSessionEntry] = []
+        for s in activePool {
+            let running = isSessionRunning(s, currentSessionStreaming: isCurrentSessionStreaming)
+            let unread = isSessionUnread(s, currentSessionStreaming: isCurrentSessionStreaming)
+            let pinned = isPinned(s)
+            guard pinned || (followRunningSessions && running) || (followUnreadSessions && unread) else { continue }
+            let key = Self.normalizedWorkspaceGroupKey(for: s.cwd)
+            let wsName = wsNames[key] ?? s.workspaceName
+            entries.append(FollowedSessionEntry(
+                session: s,
+                workspaceName: wsName,
+                isRunning: running,
+                isUnread: unread,
+                isPinned: pinned
+            ))
+        }
+        entries.sort { a, b in
+            let rankA = a.isRunning ? 0 : (a.isUnread ? 1 : 2)
+            let rankB = b.isRunning ? 0 : (b.isUnread ? 1 : 2)
+            if rankA != rankB { return rankA < rankB }
+            if a.session.sortTimestamp != b.session.sortTimestamp {
+                return a.session.sortTimestamp > b.session.sortTimestamp
+            }
+            return a.session.id < b.session.id
+        }
+        if followedSessions != entries {
+            followedSessions = entries
+        }
+    }
+
+    /// Active non-subagent sessions not currently manually followed/pinned, sorted by recency for quick-add UI.
+    func unpinnedActiveSessions(matching query: String = "") -> [SessionWorkspaceItem] {
+        let activePool = sessions.filter { !$0.isSubagentSession && $0.archived != true }
+        let wsNames = disambiguatedWorkspaceNamesForActiveSessions(activePool)
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let candidates = activePool.filter { s in
+            guard !isPinned(s) else { return false }
+            if q.isEmpty { return true }
+            let ws = wsNames[Self.normalizedWorkspaceGroupKey(for: s.cwd)] ?? s.workspaceName
+            return s.displayTitle.lowercased().contains(q)
+                || (s.preview ?? "").lowercased().contains(q)
+                || ws.lowercased().contains(q)
+        }
+        return candidates
+            .sorted { $0.sortTimestamp > $1.sortTimestamp }
+            .map { s in
+                let ws = wsNames[Self.normalizedWorkspaceGroupKey(for: s.cwd)] ?? s.workspaceName
+                return SessionWorkspaceItem(session: s, workspaceName: ws)
+            }
+    }
+
+    func toggleFollowedSectionCollapsed() {
+        isFollowedSectionCollapsed.toggle()
     }
 
     func currentWorkspaceDisplayName(for selectedCwd: String) -> String {
@@ -249,22 +427,53 @@ final class SessionListStore: ObservableObject {
     }
 
     func isPinned(_ session: SessionSummary) -> Bool {
-        pinnedSessionIds.contains(scopedKey(for: session.id))
-            || pinnedSessionIds.contains(session.id)
-            || (session.pinned == true)
-    }
-
-    func togglePin(_ session: SessionSummary) {
         let scoped = scopedKey(for: session.id)
         if pinnedSessionIds.contains(scoped) || pinnedSessionIds.contains(session.id) {
+            return true
+        }
+        if unpinnedSessionIds.contains(scoped) {
+            return false
+        }
+        return session.pinned == true
+    }
+
+    @discardableResult
+    func togglePin(_ session: SessionSummary) -> Bool {
+        let nextPinned = !isPinned(session)
+        setPinned(nextPinned, for: session)
+        return nextPinned
+    }
+
+    func setPinned(_ pinned: Bool, for session: SessionSummary) {
+        let scoped = scopedKey(for: session.id)
+        if pinned {
+            unpinnedSessionIds.remove(scoped)
+            pinnedSessionIds.insert(scoped)
+        } else {
             pinnedSessionIds.remove(scoped)
             pinnedSessionIds.remove(session.id)
-        } else {
-            pinnedSessionIds.insert(scoped)
+            let serverMarkedPinned = (session.pinned == true)
+                || (sessions.first(where: { $0.id == session.id })?.pinned == true)
+                || (archivedSessions.first(where: { $0.id == session.id })?.pinned == true)
+            if serverMarkedPinned {
+                unpinnedSessionIds.insert(scoped)
+            }
+            if let idx = sessions.firstIndex(where: { $0.id == session.id }), sessions[idx].pinned == true {
+                sessions[idx].pinned = false
+            }
+            if let idx = archivedSessions.firstIndex(where: { $0.id == session.id }), archivedSessions[idx].pinned == true {
+                archivedSessions[idx].pinned = false
+            }
         }
-        if !isDemoMode {
-            UserDefaults.standard.set(Array(pinnedSessionIds), forKey: Keys.pinnedIds)
-        }
+        persistPinSets()
+        rebuildDerivedGroups()
+    }
+
+    private func persistPinSets() {
+        guard !isDemoMode else { return }
+        let defaults = UserDefaults.standard
+        defaults.set(Array(pinnedSessionIds), forKey: Keys.pinnedIds)
+        defaults.set(Array(unpinnedSessionIds), forKey: Keys.unpinnedIds)
     }
 
     func isSessionRunning(_ session: SessionSummary, currentSessionStreaming: Bool) -> Bool {
@@ -285,6 +494,14 @@ final class SessionListStore: ObservableObject {
         return true
     }
 
+    func markSessionUnread(_ id: String) {
+        locallyReadSessionAt.removeValue(forKey: scopedKey(for: id))
+        locallyReadSessionAt.removeValue(forKey: id)
+        persistReadTimestamps()
+        unreadSessionIds.insert(id)
+        rebuildFollowedSessions()
+    }
+
     func markSessionRead(_ id: String) {
         unreadSessionIds.remove(id)
         let summaryTs = sessions.first(where: { $0.id == id })?.sortTimestamp
@@ -298,6 +515,37 @@ final class SessionListStore: ObservableObject {
         if let idx = archivedSessions.firstIndex(where: { $0.id == id }) {
             archivedSessions[idx].unread = false
         }
+        rebuildFollowedSessions()
+    }
+
+    func markAllFollowedUnreadAsRead() {
+        let unreadIds = followedSessions.filter(\.isUnread).map(\.id)
+        guard !unreadIds.isEmpty else { return }
+        let now = Date().timeIntervalSince1970
+        for id in unreadIds {
+            unreadSessionIds.remove(id)
+            let summaryTs = sessions.first(where: { $0.id == id })?.sortTimestamp ?? 0
+            locallyReadSessionAt[scopedKey(for: id)] = max(now, summaryTs)
+            if let idx = sessions.firstIndex(where: { $0.id == id }) {
+                sessions[idx].unread = false
+            }
+        }
+        persistReadTimestamps()
+        rebuildFollowedSessions()
+    }
+
+    func cleanupRemovedSession(id: String) {
+        let scoped = scopedKey(for: id)
+        pinnedSessionIds.remove(scoped)
+        pinnedSessionIds.remove(id)
+        unpinnedSessionIds.remove(scoped)
+        runningSessionIds.remove(id)
+        unreadSessionIds.remove(id)
+        locallyReadSessionAt.removeValue(forKey: scoped)
+        locallyReadSessionAt.removeValue(forKey: id)
+        persistPinSets()
+        persistReadTimestamps()
+        rebuildFollowedSessions()
     }
 
     private func persistReadTimestamps() {

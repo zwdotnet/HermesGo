@@ -238,6 +238,7 @@ final class ConnectionCoordinator {
         hasExistingAuthCookie = false
         store.sessionList.runningSessionIds.removeAll()
         store.sessionList.unreadSessionIds.removeAll()
+        store.sessionList.isCurrentSessionStreaming = false
         store.backend.disconnect(notify: false, clearCookies: true)
         store.sessionList.sessions = []
         store.sessionList.archivedSessions = []
@@ -471,6 +472,7 @@ final class ConnectionCoordinator {
         store.timeline.activeExecutionGeneration = 0
         store.sessionList.runningSessionIds.removeAll()
         store.sessionList.unreadSessionIds.removeAll()
+        store.sessionList.isCurrentSessionStreaming = false
         store.timeline.activeTurnStartedAt = nil
         lastConnectedAt = nil
         store.timeline.clearMemoryCache()

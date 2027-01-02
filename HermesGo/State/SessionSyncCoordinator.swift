@@ -362,8 +362,7 @@ final class SessionSyncCoordinator {
         }
         let finished = store.sessionList.runningSessionIds.subtracting(nextRunning)
         for sid in finished where sid != store.sessionList.selectedSessionId && sid != store.timeline.activeRuntimeSessionId {
-            store.sessionList.unreadSessionIds.insert(sid)
-            store.sessionList.locallyReadSessionAt.removeValue(forKey: sid)
+            store.sessionList.markSessionUnread(sid)
         }
         if store.timeline.isStreaming {
             if let sel = store.sessionList.selectedSessionId { nextRunning.insert(sel) }
@@ -1077,6 +1076,7 @@ final class SessionSyncCoordinator {
         if store.isDemoMode {
             store.composer.discardDraftAndAttachments(for: deletedDraftKey)
             store.sessionList.sessions.removeAll(where: { $0.id == session.id })
+            store.sessionList.cleanupRemovedSession(id: session.id)
             if store.sessionList.selectedSessionId == session.id { startNewSession() }
             return
         }
@@ -1088,6 +1088,7 @@ final class SessionSyncCoordinator {
                 LocalDraftOutboxStore.shared.removeOutboxEntry(id: entry.id)
             }
             LocalCacheDatabase.shared.deleteSession(serverId: store.connection.activeServerKey, sessionId: session.id)
+            store.sessionList.cleanupRemovedSession(id: session.id)
             store.timeline.bookmarks.removeAll(where: { $0.sessionId == session.id })
             if store.sessionList.selectedSessionId == session.id {
                 startNewSession()

@@ -108,12 +108,43 @@ final class HermesGoSnapshotTests: XCTestCase {
         let queuedGone = expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: cancelQueuedBtn)
         wait(for: [queuedGone], timeout: 4)
 
-        // 7. Light Sidebar: verify spinner, green dot, full-width folder header tap, subagent filtering + Bookmarks sheet
+        // 7. Light Sidebar: verify followed sessions, spinner, green dot, full-width folder header tap, subagent filtering + Sheets
         app.buttons["nav_drawer_button"].tap()
         XCTAssertTrue(app.buttons["session_row_demo-1"].waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["followed_session_row_demo-1"].exists, "Running/selected session should appear in followed sessions section")
+        XCTAssertTrue(app.buttons["followed_session_row_demo-2"].exists, "Background running session should appear in followed sessions section")
+        XCTAssertTrue(app.buttons["followed_session_row_demo-3"].exists, "Unread session should appear in followed sessions section")
+        XCTAssertTrue(app.buttons["followed_session_row_demo-8"].exists, "Pinned cross-workspace session should appear in followed sessions section")
+        XCTAssertFalse(app.buttons["followed_session_row_demo-subagent-1"].exists, "Subagent session must never appear in followed sessions section")
+        XCTAssertFalse(app.buttons["followed_session_row_demo-subagent-2"].exists, "Subagent session must never appear in followed sessions section")
         XCTAssertFalse(app.buttons["session_row_demo-subagent-1"].exists, "Subagent session (source=subagent) must never appear in sidebar")
         XCTAssertFalse(app.buttons["session_row_demo-subagent-2"].exists, "Subagent session (created_source=subagent) must never appear in sidebar")
         capture("06_sidebar_status")
+
+        // Verify collapse & expand of the top followed sessions section
+        let followedCollapseBtn = app.buttons["sidebar_followed_collapse_button"]
+        XCTAssertTrue(followedCollapseBtn.waitForExistence(timeout: 4))
+        followedCollapseBtn.tap()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.35))
+        XCTAssertFalse(app.buttons["followed_session_row_demo-1"].exists, "Followed sessions list should collapse when chevron is tapped")
+        followedCollapseBtn.tap()
+        XCTAssertTrue(app.buttons["followed_session_row_demo-1"].waitForExistence(timeout: 4), "Followed sessions list should expand again")
+
+        // Verify Followed Sessions management sheet & mark-all-read flow
+        let followedHeaderBtn = app.buttons["sidebar_followed_header_button"]
+        XCTAssertTrue(followedHeaderBtn.waitForExistence(timeout: 4))
+        followedHeaderBtn.tap()
+        let closeFollowedBtn = app.buttons["followed_sheet_close_button"]
+        XCTAssertTrue(closeFollowedBtn.waitForExistence(timeout: 4), "Followed sessions sheet should open")
+        XCTAssertTrue(app.buttons["followed_sheet_row_demo-8"].exists, "Cross-workspace pinned session should appear in followed sheet")
+        capture("14_followed_sessions_sheet")
+        let markAllReadBtn = app.buttons["followed_sheet_mark_all_read_button"]
+        XCTAssertTrue(markAllReadBtn.exists, "Mark all read button should appear while unread followed sessions exist")
+        markAllReadBtn.tap()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.35))
+        closeFollowedBtn.tap()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.55))
+        XCTAssertFalse(app.buttons["followed_session_row_demo-3"].exists, "Unread-only session should leave followed section after mark-all-read")
 
         let bookmarksBtn = app.buttons["sidebar_bookmarks_button"]
         XCTAssertTrue(bookmarksBtn.waitForExistence(timeout: 4))
@@ -290,6 +321,9 @@ final class HermesGoSnapshotTests: XCTestCase {
         XCTAssertTrue(settingsBtn.waitForExistence(timeout: 8), "Permanent sidebar must render alongside chat in iPad landscape")
         XCTAssertTrue(settingsBtn.isHittable)
         XCTAssertTrue(modelBtn.isHittable)
+        XCTAssertTrue(app.buttons["followed_session_row_demo-1"].exists, "Followed sessions section should render in iPad permanent sidebar")
+        XCTAssertTrue(app.buttons["followed_session_row_demo-8"].exists, "Cross-workspace pinned session should render in iPad permanent sidebar")
+        XCTAssertFalse(app.buttons["followed_session_row_demo-subagent-1"].exists, "Subagent sessions must never appear in iPad followed section")
         XCTAssertFalse(app.buttons["session_row_demo-subagent-1"].exists, "Subagent sessions must never appear in iPad permanent sidebar")
         XCTAssertFalse(app.buttons["session_row_demo-subagent-2"].exists, "Subagent sessions must never appear in iPad permanent sidebar")
         capture("13_ipad_landscape_split")

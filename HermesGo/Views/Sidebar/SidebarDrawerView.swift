@@ -18,6 +18,7 @@ struct SidebarDrawerView: View {
     @State private var themeToggleCenter: CGPoint = .zero
 
     private let maxVisibleSessionsPerFolder = 5
+    private let maxVisibleFollowedSessions = 4
 
     private var theme: AppTheme {
         AppTheme(isDark: colorScheme == .dark, typography: preferences.typography)
@@ -25,6 +26,12 @@ struct SidebarDrawerView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            // Top followed / watched sessions section (AI-HUB style)
+            followedSessionsSection
+
+            Divider()
+                .background(theme.divider)
+
             // Tab switcher: 工作区 | 已归档 + search, bookmarks & cron
             HStack(spacing: 12) {
                 ForEach(SidebarTab.allCases, id: \.self) { tab in
@@ -285,6 +292,230 @@ struct SidebarDrawerView: View {
                 Task { await store.refreshActiveSessionStatuses() }
             }
         }
+        .onChange(of: navigation.isSplitSidebarVisible) { isVisible in
+            if isVisible && navigation.isSplitLayoutActive && connection.connectionState.isConnected {
+                Task { await store.refreshActiveSessionStatuses() }
+            }
+        }
+    }
+
+    private var followedSessionsSection: some View {
+        let items = sessionList.followedSessions
+        let isCollapsed = sessionList.isFollowedSectionCollapsed || isSearchVisible
+        let showsInlineRows = !items.isEmpty && !isCollapsed
+        let displayed = Array(items.prefix(maxVisibleFollowedSessions))
+        let overflowCount = max(0, items.count - displayed.count)
+
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Button {
+                    Haptic.light()
+                    navigation.isFollowedSessionsPresented = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Text("关注会话")
+                            .font(theme.font(14.5, weight: .medium, scalable: false))
+                            .foregroundColor(theme.textSecondary)
+                        if isCollapsed && !items.isEmpty {
+                            Text("\(items.count)")
+                                .font(.system(size: 11, weight: .medium))
+                                .monospacedDigit()
+                                .foregroundColor(theme.textTertiary)
+                                .padding(.horizontal, 5.5)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(theme.surfaceElevated))
+                        }
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(theme.textTertiary)
+                    }
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("sidebar_followed_header_button")
+
+                Spacer()
+
+                if items.isEmpty {
+                    Text("暂无")
+                        .font(.system(size: 12))
+                        .foregroundColor(theme.textTertiary)
+                } else {
+                    Button {
+                        Haptic.selection()
+                        if isSearchVisible {
+                            withAnimation(MotionCurves.foldClose) {
+                                isSearchVisible = false
+                                sessionList.sessionSearchText = ""
+                                if sessionList.isFollowedSectionCollapsed {
+                                    sessionList.isFollowedSectionCollapsed = false
+                                }
+                            }
+                        } else {
+                            let collapsing = !sessionList.isFollowedSectionCollapsed
+                            withAnimation(collapsing ? MotionCurves.foldClose : MotionCurves.foldOpen) {
+                                sessionList.toggleFollowedSectionCollapsed()
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(theme.textSecondary)
+                            .rotationEffect(.degrees(isCollapsed ? -180 : 0))
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("sidebar_followed_collapse_button")
+                    .accessibilityLabel(isCollapsed ? "展开关注会话" : "收起关注会话")
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
+            .padding(.bottom, showsInlineRows ? 5 : 9)
+
+            if showsInlineRows {
+                VStack(spacing: 1) {
+                    ForEach(Array(displayed.enumerated()), id: \.element.id) { idx, item in
+                        followedSessionRow(item)
+                        if idx < displayed.count - 1 {
+                            let nextId = displayed[idx + 1].id
+                            if item.id != sessionList.selectedSessionId && nextId != sessionList.selectedSessionId {
+                                Divider()
+                                    .background(theme.divider.opacity(0.65))
+                                    .padding(.leading, 38)
+                                    .padding(.trailing, 16)
+                            }
+                        }
+                    }
+
+                    if overflowCount > 0 {
+                        Button {
+                            Haptic.light()
+                            navigation.isFollowedSessionsPresented = true
+                        } label: {
+                            HStack(spacing: 4) {
+                                Spacer()
+                                Text("查看全部 \(items.count) 条关注")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                Spacer()
+                            }
+                            .foregroundColor(theme.textTertiary)
+                            .padding(.vertical, 6)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("sidebar_followed_view_all_button")
+                    }
+                }
+                .padding(.bottom, 8)
+            }
+        }
+    }
+
+    private func followedSessionRow(_ item: FollowedSessionEntry) -> some View {
+        let isSelected = sessionList.selectedSessionId == item.id
+
+        return Button {
+            Haptic.light()
+            Task { await store.openSession(id: item.id) }
+        } label: {
+            HStack(spacing: 8) {
+                Group {
+                    if item.isRunning {
+                        ProgressView()
+                            .scaleEffect(0.55)
+                    } else if item.isUnread {
+                        Circle()
+                            .fill(theme.onlineGreen)
+                            .frame(width: 6.5, height: 6.5)
+                    } else {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundColor(theme.accent.opacity(0.9))
+                    }
+                }
+                .frame(width: 14, height: 14)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.session.displayTitle)
+                        .font(theme.font(13.5, weight: isSelected ? .medium : .regular, scalable: false))
+                        .foregroundColor(isSelected ? theme.textPrimary : theme.textPrimary.opacity(0.92))
+                        .lineLimit(1)
+
+                    HStack(spacing: 4) {
+                        Text(item.workspaceName)
+                            .font(.system(size: 11.5))
+                            .foregroundColor(theme.textTertiary)
+                            .lineLimit(1)
+                        if item.isPinned && (item.isRunning || item.isUnread) {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: 8.5))
+                                .foregroundColor(theme.accent.opacity(0.75))
+                        }
+                    }
+                }
+
+                Spacer(minLength: 6)
+
+                Text(item.session.relativeTimeString)
+                    .font(.system(size: 11.5))
+                    .monospacedDigit()
+                    .foregroundColor(theme.textTertiary)
+                    .fixedSize()
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(isSelected ? theme.selectedRow : Color.clear)
+            )
+            .padding(.horizontal, 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("followed_session_row_\(item.id)")
+        .contextMenu {
+            Button {
+                Haptic.selection()
+                store.toggleFollowSession(item.session)
+            } label: {
+                Label(item.isPinned ? "取消关注" : "固定关注", systemImage: item.isPinned ? "pin.slash" : "pin")
+            }
+            if item.isUnread {
+                Button {
+                    Haptic.selection()
+                    sessionList.markSessionRead(item.id)
+                } label: {
+                    Label("标为已读", systemImage: "checkmark.circle")
+                }
+            }
+            Button {
+                renamingSession = item.session
+                renameDraft = item.session.displayTitle
+                showRenameSheet = true
+            } label: {
+                Label("重命名", systemImage: "pencil")
+            }
+            Button {
+                Task { await store.forkSession(item.session) }
+            } label: {
+                Label("创建分支会话", systemImage: "arrow.triangle.branch")
+            }
+            Button {
+                Task { await store.archiveSession(item.session, archived: true) }
+            } label: {
+                Label("归档", systemImage: "archivebox")
+            }
+            Button(role: .destructive) {
+                sessionPendingDelete = item.session
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+        }
     }
 
     private var hostStatusHeader: some View {
@@ -460,10 +691,54 @@ struct SidebarDrawerView: View {
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("session_row_\(session.id)")
+            .contextMenu {
+                Button {
+                    Haptic.selection()
+                    store.toggleFollowSession(session)
+                } label: {
+                    Label(isPinned ? "取消关注" : "关注会话", systemImage: isPinned ? "pin.slash" : "pin")
+                }
+                if isUnread {
+                    Button {
+                        Haptic.selection()
+                        sessionList.markSessionRead(session.id)
+                    } label: {
+                        Label("标为已读", systemImage: "checkmark.circle")
+                    }
+                }
+                Button {
+                    renamingSession = session
+                    renameDraft = session.displayTitle
+                    showRenameSheet = true
+                } label: {
+                    Label("重命名", systemImage: "pencil")
+                }
+                Button {
+                    Task { await store.forkSession(session) }
+                } label: {
+                    Label("创建分支会话", systemImage: "arrow.triangle.branch")
+                }
+                Button {
+                    Task { await store.archiveSession(session, archived: session.archived != true) }
+                } label: {
+                    Label(session.archived == true ? "取消归档" : "归档", systemImage: "archivebox")
+                }
+                Button(role: .destructive) {
+                    sessionPendingDelete = session
+                } label: {
+                    Label("删除", systemImage: "trash")
+                }
+            }
 
             if isSelected {
                 HStack(spacing: 10) {
                     Menu {
+                        Button {
+                            Haptic.selection()
+                            store.toggleFollowSession(session)
+                        } label: {
+                            Label(isPinned ? "取消关注" : "关注会话", systemImage: isPinned ? "pin.slash" : "pin")
+                        }
                         Button("重命名") {
                             renamingSession = session
                             renameDraft = session.displayTitle
@@ -498,20 +773,29 @@ struct SidebarDrawerView: View {
 
                     Button {
                         Haptic.selection()
-                        sessionList.togglePin(session)
+                        store.toggleFollowSession(session)
                     } label: {
                         Image(systemName: isPinned ? "pin.fill" : "pin")
                             .font(.system(size: 12))
                             .foregroundColor(isPinned ? theme.accent : theme.textSecondary)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityIdentifier("session_pin_\(session.id)")
+                    .accessibilityLabel(isPinned ? "取消关注" : "关注会话")
                 }
             } else {
-                Text(session.relativeTimeString)
-                    .font(.system(size: 11.5))
-                    .monospacedDigit()
-                    .foregroundColor(theme.textTertiary)
-                    .fixedSize()
+                HStack(spacing: 4) {
+                    if isPinned {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 8.5))
+                            .foregroundColor(theme.accent.opacity(0.75))
+                    }
+                    Text(session.relativeTimeString)
+                        .font(.system(size: 11.5))
+                        .monospacedDigit()
+                        .foregroundColor(theme.textTertiary)
+                        .fixedSize()
+                }
             }
         }
         .padding(.horizontal, 12)

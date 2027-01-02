@@ -122,6 +122,8 @@ struct RootContainerView: View {
                 injectEnvironment(NetworkReportView())
             case .bookmarks:
                 injectEnvironment(BookmarksSheetView())
+            case .followedSessions:
+                injectEnvironment(FollowedSessionsSheetView())
             case .browser(let req):
                 InAppBrowserSheet(
                     request: req,
