@@ -47,6 +47,13 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p build
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RELEASE_CHANNEL="release"
+          else
+            RELEASE_CHANNEL="dev"
+          fi
+          BUILD_NUM="${GITHUB_RUN_NUMBER:-19}"
+          echo "Building HermesGo channel=${RELEASE_CHANNEL}, CFBundleVersion=${BUILD_NUM}"
           xcodebuild \
             -project HermesGo.xcodeproj \
             -scheme HermesGo \
@@ -57,6 +64,8 @@ jobs:
             ARCHS=arm64 \
             ONLY_ACTIVE_ARCH=NO \
             IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+            CURRENT_PROJECT_VERSION="${BUILD_NUM}" \
+            APP_RELEASE_CHANNEL="${RELEASE_CHANNEL}" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
@@ -88,6 +97,7 @@ jobs:
           cd build
           zip -qry HermesGo-iOS15-TrollStore.ipa Payload
           ls -lh HermesGo-iOS15-TrollStore.ipa
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" -c "Print :CFBundleVersion" -c "Print :AppReleaseChannel" Payload/HermesGo.app/Info.plist
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4

@@ -290,11 +290,61 @@ final class AgentAppCoreTests: XCTestCase {
         XCTAssertEqual(AppVersion.buildNumber(from: validInfo), "14")
         XCTAssertEqual(AppVersion.displayString(from: validInfo), "v0.4.0")
         XCTAssertEqual(AppVersion.fullDisplayString(from: validInfo), "v0.4.0 (14)")
+        XCTAssertFalse(AppVersion.isReleaseBuild(from: validInfo))
+        XCTAssertEqual(AppVersion.settingsDisplayString(from: validInfo), "v0.4.0 (14)")
+
+        let devInfo: [String: Any] = [
+            "CFBundleShortVersionString": "0.4.1",
+            "CFBundleVersion": "64",
+            "AppReleaseChannel": "dev"
+        ]
+        XCTAssertEqual(AppVersion.releaseChannel(from: devInfo), "dev")
+        XCTAssertFalse(AppVersion.isReleaseBuild(from: devInfo))
+        XCTAssertEqual(AppVersion.settingsDisplayString(from: devInfo), "v0.4.1 (64)")
+
+        let releaseInfo: [String: Any] = [
+            "CFBundleShortVersionString": "0.4.1",
+            "CFBundleVersion": "65",
+            "AppReleaseChannel": " RELEASE "
+        ]
+        XCTAssertEqual(AppVersion.releaseChannel(from: releaseInfo), "release")
+        XCTAssertTrue(AppVersion.isReleaseBuild(from: releaseInfo))
+        XCTAssertEqual(AppVersion.settingsDisplayString(from: releaseInfo), "v0.4.1")
+        XCTAssertEqual(AppVersion.fullDisplayString(from: releaseInfo), "v0.4.1 (65)")
 
         XCTAssertEqual(AppVersion.shortVersion(from: nil), "unknown")
         XCTAssertEqual(AppVersion.buildNumber(from: [:]), "unknown")
         XCTAssertEqual(AppVersion.displayString(from: [:]), "未知版本")
         XCTAssertEqual(AppVersion.fullDisplayString(from: ["CFBundleShortVersionString": "0.4.0"]), "v0.4.0")
+        XCTAssertEqual(AppVersion.settingsDisplayString(from: ["CFBundleShortVersionString": "0.4.0", "AppReleaseChannel": "dev"]), "v0.4.0")
+        XCTAssertEqual(AppVersion.settingsDisplayString(from: [:]), "未知版本")
+    }
+
+    @MainActor
+    func testClarifyNotificationIdentifierAndBodyFormatting() {
+        XCTAssertEqual(NotificationActionManager.clarifyCategoryId, "AGENT_CLARIFY_CATEGORY")
+        XCTAssertEqual(
+            NotificationActionManager.makeClarifyIdentifier(
+                prefix: "hermes",
+                serverId: "srv-1",
+                sessionId: "sess-42",
+                clarifyId: "clr-9"
+            ),
+            "hermes-clarify-srv-1-sess-42-clr-9"
+        )
+        XCTAssertEqual(
+            NotificationActionManager.makeClarifyNotificationBody(questionSummary: "   ", appName: "HermesGo"),
+            "Agent 向你发起提问，点击返回 HermesGo 回答。"
+        )
+        XCTAssertEqual(
+            NotificationActionManager.makeClarifyNotificationBody(questionSummary: "  请选择部署目标环境  ", appName: "HermesGo"),
+            "请选择部署目标环境"
+        )
+        let longText = String(repeating: "问", count: 200)
+        XCTAssertEqual(
+            NotificationActionManager.makeClarifyNotificationBody(questionSummary: longText, appName: "HermesGo").count,
+            160
+        )
     }
 
     // MARK: - Secret Redaction & Download Filename Sanitization

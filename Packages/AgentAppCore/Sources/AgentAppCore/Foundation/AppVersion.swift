@@ -30,6 +30,25 @@ public enum AppVersion {
         return "v\(ver) (\(build))"
     }
 
+    public static func releaseChannel(from infoDictionary: [String: Any]?) -> String {
+        (infoDictionary?["AppReleaseChannel"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+    }
+
+    public static func isReleaseBuild(from infoDictionary: [String: Any]?) -> Bool {
+        releaseChannel(from: infoDictionary) == "release"
+    }
+
+    /// User-facing version text for Settings / About screens:
+    /// - Formal release builds (`AppReleaseChannel == "release"`): `"vX.Y.Z"`
+    /// - Development / prerelease builds: `"vX.Y.Z (build)"`
+    public static func settingsDisplayString(from infoDictionary: [String: Any]?) -> String {
+        isReleaseBuild(from: infoDictionary)
+            ? displayString(from: infoDictionary)
+            : fullDisplayString(from: infoDictionary)
+    }
+
     public static var shortVersion: String {
         shortVersion(from: Bundle.main.infoDictionary)
     }
@@ -44,5 +63,13 @@ public enum AppVersion {
 
     public static var fullDisplayString: String {
         fullDisplayString(from: Bundle.main.infoDictionary)
+    }
+
+    public static var isReleaseBuild: Bool {
+        isReleaseBuild(from: Bundle.main.infoDictionary)
+    }
+
+    public static var settingsDisplayString: String {
+        settingsDisplayString(from: Bundle.main.infoDictionary)
     }
 }

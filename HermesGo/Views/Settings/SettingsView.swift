@@ -203,7 +203,7 @@ struct SettingsView: View {
                             toggleRow(
                                 icon: "bell.badge",
                                 title: "后台通知与审批回包",
-                                subtitle: "切出 App 约 30 秒内推送完成提醒与快捷审批",
+                                subtitle: "切出 App 约 30 秒内推送完成、提问与快捷审批",
                                 isOn: Binding(
                                     get: { preferences.backgroundNotificationsEnabled },
                                     set: { enabled in
@@ -273,9 +273,10 @@ struct SettingsView: View {
                         settingsGroup(title: "关于与连接") {
                             settingsRow(
                                 icon: "info.circle",
-                                title: "HermesGo \(AppVersion.displayString)",
+                                title: "HermesGo \(AppVersion.settingsDisplayString)",
                                 subtitle: aboutSubtitle,
-                                showChevron: false
+                                showChevron: false,
+                                titleAccessibilityIdentifier: "settings_version_title"
                             )
                         }
                     }
@@ -363,13 +364,26 @@ struct SettingsView: View {
         .frame(width: 38, height: 38)
     }
 
-    private func settingsRow(icon: String, title: String, subtitle: String, showChevron: Bool) -> some View {
+    private func settingsRow(
+        icon: String,
+        title: String,
+        subtitle: String,
+        showChevron: Bool,
+        titleAccessibilityIdentifier: String? = nil
+    ) -> some View {
         HStack(spacing: 14) {
             iconTile(icon)
             VStack(alignment: .leading, spacing: 3) {
-                Text(title)
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundColor(theme.textPrimary)
+                if let titleAccessibilityIdentifier = titleAccessibilityIdentifier {
+                    Text(title)
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundColor(theme.textPrimary)
+                        .accessibilityIdentifier(titleAccessibilityIdentifier)
+                } else {
+                    Text(title)
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundColor(theme.textPrimary)
+                }
                 Text(subtitle)
                     .font(.system(size: 13))
                     .foregroundColor(theme.textSecondary)

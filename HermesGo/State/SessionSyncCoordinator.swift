@@ -681,6 +681,7 @@ final class SessionSyncCoordinator {
 
     func openSessionFromNotification(serverId: String?, sessionId: String) async {
         guard let store = store else { return }
+        store.navigation.dismissSheetIfMatching { _ in true }
         if let serverId = serverId,
            !serverId.isEmpty,
            serverId != store.connection.activeServerKey,

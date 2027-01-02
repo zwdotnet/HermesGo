@@ -42,7 +42,7 @@ final class AgentControlCoordinator {
         guard let store = store else { return }
         NotificationActionManager.shared.beginBackgroundGraceTask(reason: "AgentApprovalReply")
         defer {
-            if !store.timeline.isStreaming && store.sessionList.runningSessionIds.isEmpty {
+            if !store.timeline.isStreaming && store.sessionList.runningSessionIds.isEmpty && !store.timeline.isAwaitingInteractiveInput {
                 NotificationActionManager.shared.endBackgroundGraceTask()
             }
         }
@@ -183,6 +183,50 @@ final class AgentControlCoordinator {
             )
             store.showToast("快捷审批提交失败: \(error.localizedDescription)")
         }
+    }
+
+    func resolveNotificationSessionId(for sessionId: String) -> String {
+        guard let store = store else { return sessionId }
+        if !sessionId.isEmpty,
+           sessionId == store.timeline.activeRuntimeSessionId,
+           let selected = store.sessionList.selectedSessionId,
+           !selected.isEmpty {
+            return selected
+        }
+        if !sessionId.isEmpty {
+            return sessionId
+        }
+        return store.sessionList.selectedSessionId ?? ""
+    }
+
+    static func formatClarifyNotificationSummary(_ questions: [ClarifyQuestionItem]) -> String {
+        let cleaned = questions
+            .map { $0.question.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard let first = cleaned.first else { return "" }
+        if cleaned.count == 1 {
+            return first
+        }
+        return "(\(cleaned.count) 个问题) \(first)"
+    }
+
+    func postBackgroundClarifyIfNeeded(_ req: PendingClarifyRequest) {
+        guard let store = store,
+              store.isInBackground,
+              store.preferences.backgroundNotificationsEnabled else { return }
+        NotificationActionManager.shared.beginBackgroundGraceTask(reason: "AgentClarifyWait")
+        let targetSid = resolveNotificationSessionId(for: req.sessionId)
+        let title = store.sessionList.sessions.first(where: { $0.id == targetSid || $0.id == req.sessionId })?.displayTitle
+            ?? store.sessionList.selectedSession?.displayTitle
+            ?? AgentAppIdentity.current.appName
+        let summary = Self.formatClarifyNotificationSummary(req.questions)
+        NotificationActionManager.shared.postClarifyNotification(
+            serverId: req.serverId ?? store.connection.activeServerKey,
+            sessionId: targetSid,
+            clarifyId: req.promptId ?? req.id,
+            sessionTitle: title,
+            questionSummary: summary
+        )
     }
 
     func postBackgroundApprovalIfNeeded(_ req: PendingApprovalRequest) {
@@ -495,11 +539,23 @@ final class AgentControlCoordinator {
             )
             store.timeline.pendingClarifies.removeAll(where: { $0.id == request.id })
             store.timeline.clarifyErrors.removeValue(forKey: request.id)
+            NotificationActionManager.shared.clearPendingClarifyNotification(
+                clarifyId: request.promptId ?? request.id,
+                serverId: request.serverId ?? store.connection.activeServerKey,
+                sessionId: resolveNotificationSessionId(for: request.sessionId),
+                alternateSessionIds: [request.sessionId, store.sessionList.selectedSessionId].compactMap { $0 }
+            )
             store.streamEngine.touchStreamActivity()
         } catch {
             if Self.isAlreadyResolvedPromptError(error) {
                 store.timeline.pendingClarifies.removeAll(where: { $0.id == request.id })
                 store.timeline.clarifyErrors.removeValue(forKey: request.id)
+                NotificationActionManager.shared.clearPendingClarifyNotification(
+                    clarifyId: request.promptId ?? request.id,
+                    serverId: request.serverId ?? store.connection.activeServerKey,
+                    sessionId: resolveNotificationSessionId(for: request.sessionId),
+                    alternateSessionIds: [request.sessionId, store.sessionList.selectedSessionId].compactMap { $0 }
+                )
                 store.showToast("该提问已结束或已取消")
                 return
             }

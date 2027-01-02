@@ -317,11 +317,40 @@ final class StreamEventEngine {
                                 sessionTitle: title,
                                 preview: preview
                             )
-                            if store.sessionList.runningSessionIds.isEmpty && store.timeline.pendingApprovals.isEmpty {
+                            if store.sessionList.runningSessionIds.isEmpty && !store.timeline.isAwaitingInteractiveInput {
                                 NotificationActionManager.shared.endBackgroundGraceTask()
                             }
                         }
                     }
+                }
+            } else if !isCurrent && type == "clarify.request" {
+                let promptId = (payload["prompt_id"] as? String) ?? (payload["request_id"] as? String) ?? UUID().uuidString
+                let questions = Self.parseCanonicalClarifyQuestions(from: payload, promptId: promptId)
+                if !questions.isEmpty {
+                    let req = PendingClarifyRequest(
+                        id: promptId,
+                        rpcId: nil,
+                        promptId: promptId,
+                        executionGeneration: executionGeneration,
+                        sessionId: sid,
+                        questions: questions,
+                        serverId: store.connection.activeServerKey,
+                        connectionEpoch: store.backend.connectionEpoch
+                    )
+                    store.controlCoordinator.postBackgroundClarifyIfNeeded(req)
+                }
+            } else if !isCurrent && (type == "approval.cancelled" || type == "clarify.cancelled" || type == "request.cancel") {
+                if let pid = (payload["prompt_id"] as? String) ?? (payload["request_id"] as? String) {
+                    NotificationActionManager.shared.clearPendingApprovalNotification(
+                        approvalId: pid,
+                        serverId: store.connection.activeServerKey,
+                        sessionId: sid
+                    )
+                    NotificationActionManager.shared.clearPendingClarifyNotification(
+                        clarifyId: pid,
+                        serverId: store.connection.activeServerKey,
+                        sessionId: sid
+                    )
                 }
             }
         }
@@ -511,7 +540,7 @@ final class StreamEventEngine {
                     sessionTitle: title,
                     preview: store.timeline.messages[idx].text
                 )
-                if store.sessionList.runningSessionIds.isEmpty && store.timeline.pendingApprovals.isEmpty {
+                if store.sessionList.runningSessionIds.isEmpty && !store.timeline.isAwaitingInteractiveInput {
                     NotificationActionManager.shared.endBackgroundGraceTask()
                 }
             }
@@ -545,7 +574,7 @@ final class StreamEventEngine {
                 forcedPromptType: "clarify"
             )
 
-        case "approval.cancelled", "request.cancel":
+        case "approval.cancelled", "clarify.cancelled", "request.cancel":
             if let pid = (payload["prompt_id"] as? String) ?? (payload["request_id"] as? String) {
                 store.timeline.pendingApprovals.removeAll(where: { $0.promptId == pid || $0.id == pid })
                 store.timeline.pendingClarifies.removeAll(where: { $0.promptId == pid || $0.id == pid })
@@ -553,10 +582,17 @@ final class StreamEventEngine {
                 store.timeline.submittingClarifyIds.remove(pid)
                 store.timeline.approvalErrors.removeValue(forKey: pid)
                 store.timeline.clarifyErrors.removeValue(forKey: pid)
+                let fallbackSid = sessionId ?? store.sessionList.selectedSessionId
                 NotificationActionManager.shared.clearPendingApprovalNotification(
                     approvalId: pid,
                     serverId: store.connection.activeServerKey,
-                    sessionId: sessionId ?? store.sessionList.selectedSessionId
+                    sessionId: fallbackSid
+                )
+                NotificationActionManager.shared.clearPendingClarifyNotification(
+                    clarifyId: pid,
+                    serverId: store.connection.activeServerKey,
+                    sessionId: store.controlCoordinator.resolveNotificationSessionId(for: fallbackSid ?? ""),
+                    alternateSessionIds: [sessionId, store.sessionList.selectedSessionId].compactMap { $0 }
                 )
             }
 
@@ -589,6 +625,32 @@ final class StreamEventEngine {
 
     // MARK: - Canonical Pending Prompts & Legacy Server Requests
 
+    static func parseCanonicalClarifyQuestions(from p: [String: Any], promptId: String) -> [ClarifyQuestionItem] {
+        if let rawQs = p["questions"] as? [[String: Any]], !rawQs.isEmpty {
+            return rawQs.enumerated().compactMap { idx, q -> ClarifyQuestionItem? in
+                guard let text = q["question"] as? String, !text.isEmpty else { return nil }
+                let qid = (q["qid"] as? String) ?? "\(promptId)-q\(idx)"
+                return ClarifyQuestionItem(
+                    qid: qid,
+                    question: text,
+                    choices: (q["choices"] as? [String]) ?? [],
+                    multiSelect: (q["multi_select"] as? Bool) ?? false
+                )
+            }
+        }
+        if let question = p["question"] as? String, !question.isEmpty {
+            return [
+                ClarifyQuestionItem(
+                    qid: promptId,
+                    question: question,
+                    choices: (p["choices"] as? [String]) ?? [],
+                    multiSelect: (p["multi_select"] as? Bool) ?? false
+                )
+            ]
+        }
+        return []
+    }
+
     func ingestCanonicalPendingPrompt(_ p: [String: Any], sessionId: String, forcedPromptType: String? = nil) {
         guard let store = store else { return }
         let rawPromptType = forcedPromptType
@@ -599,28 +661,7 @@ final class StreamEventEngine {
         let promptId = (p["prompt_id"] as? String) ?? (p["request_id"] as? String) ?? UUID().uuidString
         let gen = (p["execution_generation"] as? Int) ?? store.timeline.activeExecutionGeneration
         if rawPromptType.lowercased() == "clarify" {
-            var questions: [ClarifyQuestionItem] = []
-            if let rawQs = p["questions"] as? [[String: Any]], !rawQs.isEmpty {
-                questions = rawQs.enumerated().compactMap { idx, q -> ClarifyQuestionItem? in
-                    guard let text = q["question"] as? String, !text.isEmpty else { return nil }
-                    let qid = (q["qid"] as? String) ?? "\(promptId)-q\(idx)"
-                    return ClarifyQuestionItem(
-                        qid: qid,
-                        question: text,
-                        choices: (q["choices"] as? [String]) ?? [],
-                        multiSelect: (q["multi_select"] as? Bool) ?? false
-                    )
-                }
-            } else if let question = p["question"] as? String, !question.isEmpty {
-                questions = [
-                    ClarifyQuestionItem(
-                        qid: promptId,
-                        question: question,
-                        choices: (p["choices"] as? [String]) ?? [],
-                        multiSelect: (p["multi_select"] as? Bool) ?? false
-                    )
-                ]
-            }
+            let questions = Self.parseCanonicalClarifyQuestions(from: p, promptId: promptId)
             guard !questions.isEmpty else { return }
             let req = PendingClarifyRequest(
                 id: promptId,
@@ -634,6 +675,7 @@ final class StreamEventEngine {
             )
             if !store.timeline.pendingClarifies.contains(where: { $0.id == req.id }) {
                 store.timeline.pendingClarifies.append(req)
+                store.controlCoordinator.postBackgroundClarifyIfNeeded(req)
             }
         } else {
             let command = (p["command"] as? String) ?? ""
@@ -724,7 +766,10 @@ final class StreamEventEngine {
                     serverId: store.connection.activeServerKey,
                     connectionEpoch: epoch
                 )
-                store.timeline.pendingClarifies.append(req)
+                if !store.timeline.pendingClarifies.contains(where: { $0.id == req.id }) {
+                    store.timeline.pendingClarifies.append(req)
+                    store.controlCoordinator.postBackgroundClarifyIfNeeded(req)
+                }
             }
 
         default:

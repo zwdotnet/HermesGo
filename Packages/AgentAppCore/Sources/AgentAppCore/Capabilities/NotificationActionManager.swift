@@ -38,6 +38,7 @@ public final class NotificationActionManager: NSObject, UNUserNotificationCenter
     public static let shared = NotificationActionManager()
 
     public static let approvalCategoryId = "AGENT_APPROVAL_CATEGORY"
+    public static let clarifyCategoryId = "AGENT_CLARIFY_CATEGORY"
     public static let completionCategoryId = "AGENT_COMPLETION_CATEGORY"
 
     public static let actionAllowOnce = "AGENT_APPROVAL_ONCE"
@@ -67,6 +68,25 @@ public final class NotificationActionManager: NSObject, UNUserNotificationCenter
         approvalId: String
     ) -> String {
         "\(prefix)-approval-\(serverId)-\(sessionId)-\(approvalId)"
+    }
+
+    public static func makeClarifyIdentifier(
+        prefix: String = AgentAppIdentity.current.notificationPrefix,
+        serverId: String,
+        sessionId: String,
+        clarifyId: String
+    ) -> String {
+        "\(prefix)-clarify-\(serverId)-\(sessionId)-\(clarifyId)"
+    }
+
+    public static func makeClarifyNotificationBody(
+        questionSummary: String,
+        appName: String = AgentAppIdentity.current.appName
+    ) -> String {
+        let trimmed = questionSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty
+            ? "Agent 向你发起提问，点击返回 \(appName) 回答。"
+            : String(trimmed.prefix(160))
     }
 
     public func configure(isDemoMode: Bool) {
@@ -99,13 +119,19 @@ public final class NotificationActionManager: NSObject, UNUserNotificationCenter
             intentIdentifiers: [],
             options: []
         )
+        let clarifyCategory = UNNotificationCategory(
+            identifier: Self.clarifyCategoryId,
+            actions: [],
+            intentIdentifiers: [],
+            options: []
+        )
         let completionCategory = UNNotificationCategory(
             identifier: Self.completionCategoryId,
             actions: [],
             intentIdentifiers: [],
             options: []
         )
-        center.setNotificationCategories([approvalCategory, completionCategory])
+        center.setNotificationCategories([approvalCategory, clarifyCategory, completionCategory])
     }
 
     public func requestAuthorizationIfNeeded() async -> Bool {
@@ -189,6 +215,46 @@ public final class NotificationActionManager: NSObject, UNUserNotificationCenter
         }
     }
 
+    public func postClarifyNotification(
+        serverId: String,
+        sessionId: String,
+        clarifyId: String,
+        sessionTitle: String,
+        questionSummary: String
+    ) {
+        guard !isDemoMode, hasAppBundleContext else { return }
+        let identity = AgentAppIdentity.current
+        Task {
+            let allowed = await isAuthorized()
+            guard allowed else { return }
+            let content = UNMutableNotificationContent()
+            content.title = "需要确认 · \(sessionTitle)"
+            content.body = Self.makeClarifyNotificationBody(
+                questionSummary: questionSummary,
+                appName: identity.appName
+            )
+            content.sound = .default
+            content.categoryIdentifier = Self.clarifyCategoryId
+            content.userInfo = [
+                "kind": "clarify",
+                "server_id": serverId,
+                "session_id": sessionId,
+                "clarify_id": clarifyId
+            ]
+            let req = UNNotificationRequest(
+                identifier: Self.makeClarifyIdentifier(
+                    prefix: identity.notificationPrefix,
+                    serverId: serverId,
+                    sessionId: sessionId,
+                    clarifyId: clarifyId
+                ),
+                content: content,
+                trigger: nil
+            )
+            try? await UNUserNotificationCenter.current().add(req)
+        }
+    }
+
     public func postCompletionNotification(serverId: String, sessionId: String, sessionTitle: String, preview: String) {
         guard !isDemoMode, hasAppBundleContext else { return }
         let identity = AgentAppIdentity.current
@@ -226,6 +292,26 @@ public final class NotificationActionManager: NSObject, UNUserNotificationCenter
         if let srv = serverId, let sid = sessionId {
             ids.append(Self.makeApprovalIdentifier(prefix: prefix, serverId: srv, sessionId: sid, approvalId: approvalId))
         }
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ids)
+        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ids)
+    }
+
+    public func clearPendingClarifyNotification(
+        clarifyId: String,
+        serverId: String? = nil,
+        sessionId: String? = nil,
+        alternateSessionIds: [String] = []
+    ) {
+        guard !isDemoMode, hasAppBundleContext else { return }
+        let prefix = AgentAppIdentity.current.notificationPrefix
+        var idSet: Set<String> = ["\(prefix)-clarify-\(clarifyId)"]
+        if let srv = serverId {
+            let candidates = ([sessionId].compactMap { $0 } + alternateSessionIds).filter { !$0.isEmpty }
+            for sid in candidates {
+                idSet.insert(Self.makeClarifyIdentifier(prefix: prefix, serverId: srv, sessionId: sid, clarifyId: clarifyId))
+            }
+        }
+        let ids = Array(idSet)
         UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ids)
         UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ids)
     }

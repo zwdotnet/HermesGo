@@ -1492,6 +1492,119 @@ final class HermesGoBusinessTests: XCTestCase {
         nav.isFollowedSessionsPresented = false
         XCTAssertNil(nav.activeSheet)
     }
+
+    @MainActor
+    func testClarifyNotificationSummarySessionResolutionAndLifecycle() async {
+        // 1. Summary formatting covers empty, single, and multi-question clarify payloads
+        XCTAssertEqual(AgentControlCoordinator.formatClarifyNotificationSummary([]), "")
+        XCTAssertEqual(
+            AgentControlCoordinator.formatClarifyNotificationSummary([
+                ClarifyQuestionItem(qid: "q1", question: "  是否需要重启 Nginx？ ", choices: ["是", "否"], multiSelect: false)
+            ]),
+            "是否需要重启 Nginx？"
+        )
+        XCTAssertEqual(
+            AgentControlCoordinator.formatClarifyNotificationSummary([
+                ClarifyQuestionItem(qid: "q1", question: "选择日志范围", choices: ["nginx", "docker"], multiSelect: true),
+                ClarifyQuestionItem(qid: "q2", question: "保留多少天？", choices: ["7天", "30天"], multiSelect: false)
+            ]),
+            "(2 个问题) 选择日志范围"
+        )
+
+        // 2. Canonical clarify question parser handles both `questions` array and single `question`
+        let multiQs = StreamEventEngine.parseCanonicalClarifyQuestions(
+            from: [
+                "questions": [
+                    ["qid": "a", "question": "问题一", "choices": ["A", "B"], "multi_select": true],
+                    ["question": "问题二"]
+                ]
+            ],
+            promptId: "clr-1"
+        )
+        XCTAssertEqual(multiQs.count, 2)
+        XCTAssertEqual(multiQs[0].qid, "a")
+        XCTAssertTrue(multiQs[0].multiSelect)
+        XCTAssertEqual(multiQs[1].qid, "clr-1-q1")
+
+        let singleQs = StreamEventEngine.parseCanonicalClarifyQuestions(
+            from: ["question": "确认目标分支？", "choices": ["main", "dev"]],
+            promptId: "clr-2"
+        )
+        XCTAssertEqual(singleQs.count, 1)
+        XCTAssertEqual(singleQs[0].qid, "clr-2")
+        XCTAssertEqual(singleQs[0].choices, ["main", "dev"])
+
+        // 3. Runtime-to-stored session ID mapping, canonical/legacy ingestion dedupe, cancel cleanup & sheet dismissal
+        let mock = ControlledMockBackend()
+        let registry = AgentBackendRegistry()
+        registry.register(.hermes, isDefault: true) { mock }
+        let store = AppStore(demoMode: false, backendRegistry: registry, initialBackend: mock)
+
+        let server = ServerProfile(name: "ClarifyTestNAS", baseURLString: "http://192.168.1.11:9120", authMode: .none)
+        defer { store.deleteServer(server) }
+        store.connection.upsertServer(server, secret: "")
+        await store.connect(to: server, userInitiated: true)
+        store.sessionList.selectedSessionId = "stored-sess-1"
+        store.timeline.activeRuntimeSessionId = "runtime-sess-1"
+
+        XCTAssertEqual(store.controlCoordinator.resolveNotificationSessionId(for: "runtime-sess-1"), "stored-sess-1")
+        XCTAssertEqual(store.controlCoordinator.resolveNotificationSessionId(for: "other-sess-2"), "other-sess-2")
+        XCTAssertEqual(store.controlCoordinator.resolveNotificationSessionId(for: ""), "stored-sess-1")
+
+        // Canonical clarify.request ingestion + dedupe
+        mock.onEvent?(
+            "clarify.request",
+            "runtime-sess-1",
+            1,
+            ["prompt_id": "clr-live-1", "question": "是否继续执行迁移？", "choices": ["继续", "取消"]]
+        )
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(store.timeline.pendingClarifies.count, 1)
+        XCTAssertEqual(store.timeline.pendingClarifies.first?.id, "clr-live-1")
+        XCTAssertTrue(store.timeline.isAwaitingInteractiveInput)
+
+        mock.onEvent?(
+            "clarify.request",
+            "runtime-sess-1",
+            1,
+            ["prompt_id": "clr-live-1", "question": "是否继续执行迁移？"]
+        )
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(store.timeline.pendingClarifies.count, 1, "Duplicate clarify.request should be deduplicated")
+
+        // clarify.cancelled clears the pending clarify cleanly
+        mock.onEvent?("clarify.cancelled", "runtime-sess-1", 1, ["prompt_id": "clr-live-1"])
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertTrue(store.timeline.pendingClarifies.isEmpty)
+
+        // Legacy JSON-RPC clarify server request ingestion + dedupe
+        mock.onServerRequest?(
+            .string("rpc-clarify-1"),
+            "clarify",
+            [
+                "session_id": "runtime-sess-1",
+                "questions": [["qid": "q-legacy", "question": "选择配置文件？", "choices": ["prod", "staging"]]]
+            ]
+        )
+        mock.onServerRequest?(
+            .string("rpc-clarify-1"),
+            "clarify",
+            [
+                "session_id": "runtime-sess-1",
+                "questions": [["qid": "q-legacy", "question": "选择配置文件？", "choices": ["prod", "staging"]]]
+            ]
+        )
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        XCTAssertEqual(store.timeline.pendingClarifies.count, 1, "Duplicate legacy clarify request should be deduplicated")
+
+        // Opening session from notification dismisses any active modal sheet without dropping same-session clarify card
+        store.timeline.messages = [ChatMessage(id: "m-1", role: .user, text: "hi")]
+        store.navigation.isSettingsPresented = true
+        XCTAssertNotNil(store.navigation.activeSheet)
+        await store.sessionCoordinator.openSessionFromNotification(serverId: nil, sessionId: "stored-sess-1")
+        XCTAssertNil(store.navigation.activeSheet)
+        XCTAssertEqual(store.timeline.pendingClarifies.count, 1, "Opening the same session from clarify notification must keep pendingClarifies intact")
+    }
 }
 
 // MARK: - Test Doubles for HTTP Origin Auditing & Controlled Backend Timing

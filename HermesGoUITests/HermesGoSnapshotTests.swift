@@ -216,6 +216,20 @@ final class HermesGoSnapshotTests: XCTestCase {
         XCTAssertTrue(largeScaleBtn.waitForExistence(timeout: 5), "Font scale controls should render in Settings")
         largeScaleBtn.tap()
         capture("09_settings_typography")
+
+        // Scroll to bottom of Settings and verify dev build displays build number in About section
+        for _ in 0..<3 {
+            let dragUpStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.80))
+            let dragUpEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.20))
+            dragUpStart.press(forDuration: 0.02, thenDragTo: dragUpEnd)
+        }
+        let versionTitle = app.staticTexts["settings_version_title"]
+        XCTAssertTrue(versionTitle.waitForExistence(timeout: 4), "About version row should be visible at bottom of Settings")
+        XCTAssertTrue(
+            versionTitle.label.contains("(") && versionTitle.label.contains(")"),
+            "Dev build Settings row should include build number, got: \(versionTitle.label)"
+        )
+        capture("15_settings_about_version")
         app.terminate()
 
         // 11. Verify long multiline draft stays strictly clamped & clipped inside composer bounds
