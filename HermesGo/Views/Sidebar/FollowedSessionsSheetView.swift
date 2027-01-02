@@ -92,8 +92,8 @@ struct FollowedSessionsSheetView: View {
                     }
                     .accessibilityIdentifier("followed_sheet_close_button")
                 }
-                if sessionList.followedUnreadCount > 0 {
-                    ToolbarItem(placement: .confirmationAction) {
+                ToolbarItem(placement: .confirmationAction) {
+                    if sessionList.followedUnreadCount > 0 {
                         Button("全部已读") {
                             Haptic.selection()
                             sessionList.markAllFollowedUnreadAsRead()
